@@ -1,0 +1,6 @@
+name = "graphlang"
+version = "0.1.0"
+defaultTargets = ["Graphlang"]
+
+[[lean_lib]]
+name = "Graphlang"

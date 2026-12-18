@@ -1,0 +1,145 @@
+import Lean.Data.Json
+import Graphlang.Mesh.Data
+
+/-!
+# Evaluation
+
+Terms arrive as JSON and are evaluated as nodes, by fos's evaluator and nothing else
+(`evalTerminalValues` in `Graphlang.Kernel.Finite`, proved sound and complete for its five
+step rules). This file is only the translation in and out.
+
+A term is JSON, with two extra forms:
+
+- `{"ref": ["a", "b"]}` is a reference to the capability at that path;
+- `{"rows": [[left, right], …]}` is a node given directly by its rows;
+- `{"quote": x}` is `x` taken literally, for data that happens to look like the two above.
+
+JSON is written as nodes by `Mesh.Data.enc`, which is proved injective. Fractional numbers
+have no encoding and are refused.
+-/
+
+namespace Graphlang.Eval
+open Lean Fos.Core.Finite Graphlang.Mesh
+
+mutual
+  partial def termOf : Lean.Json → Except String Data.Term
+    | .null => pure .null
+    | .bool b => pure (.bool b)
+    | .num n => if n.exponent == 0 then pure (.int n.mantissa) else throw "fractional numbers cannot be evaluated"
+    | .str s => pure (.str s)
+    | .arr xs => return .arr (← itemsOf xs.toList)
+    | .obj kvs =>
+      match kvs.toList with
+      | [("ref", path)] => do
+        let .ok (p : List String) := fromJson? path | throw "a reference is a list of strings"
+        return .ref p
+      | [("quote", inner)] => quoted inner
+      | fields => return .obj (← fieldsOf fields)
+  partial def itemsOf : List Lean.Json → Except String Data.TermList
+    | [] => pure .nil
+    | x :: xs => return .cons (← termOf x) (← itemsOf xs)
+  partial def fieldsOf : List (String × Lean.Json) → Except String Data.TermFields
+    | [] => pure .nil
+    | (k, v) :: rest => return .cons k (← termOf v) (← fieldsOf rest)
+  /-- JSON taken literally: nothing inside it is a reference. -/
+  partial def quoted : Lean.Json → Except String Data.Term
+    | .arr xs => return .arr (← xs.toList.foldrM (fun x acc => return .cons (← quoted x) acc) .nil)
+    | .obj kvs => return .obj (← kvs.toList.foldrM (fun (k, v) acc => return .cons k (← quoted v) acc) .nil)
+    | .num n => if n.exponent == 0 then pure (.int n.mantissa) else throw "fractional numbers cannot be evaluated"
+    | .null => pure .null
+    | .bool b => pure (.bool b)
+    | .str s => pure (.str s)
+end
+
+/-- A term as a node. -/
+partial def nodeOf : Lean.Json → Except String FNode
+  | j@(.obj kvs) =>
+    match kvs.toList with
+    | [("rows", .arr rows)] => do
+      let pairs ← rows.toList.mapM fun row =>
+        match row with
+        | .arr #[l, r] => return (← nodeOf l, ← nodeOf r)
+        | _ => throw "a row is a pair"
+      return ofFRows pairs
+    | _ => return Data.enc (← termOf j)
+  | j => return Data.enc (← termOf j)
+
+/-- Data as a node, with nothing in it read as a reference. -/
+def dataNode (j : Lean.Json) : Except String FNode := return Data.enc (← quoted j)
+
+/-! ### Reading nodes back -/
+
+def listOf? : Nat → FNode → Option (List FNode)
+  | 0, _ => none
+  | fuel + 1, n =>
+    match fRows n with
+    | [] => some []
+    | [(x, rest)] => (listOf? fuel rest).map (x :: ·)
+    | _ => none
+
+def bitOf? (n : FNode) : Option Bool :=
+  if n = fZero then some false else if n = fOne then some true else none
+
+def natOf? (n : FNode) : Option Nat := do
+  let bits ← (← listOf? 4096 n).mapM bitOf?
+  return Data.ofBits bits
+
+def strOf? (n : FNode) : Option String := do
+  let codes ← (← listOf? 1000000 n).mapM natOf?
+  return String.ofList (codes.map Char.ofNat)
+
+def pathOf? (n : FNode) : Option (List String) := do (← listOf? 4096 n).mapM strOf?
+
+/-- A node as the JSON it was written from, if it was. -/
+partial def jsonOf? (n : FNode) : Option Lean.Json := do
+  let [(tag, payload)] := fRows n | none
+  match ← decodeFIndex tag with
+  | 0 => if payload = fZero then some .null else none
+  | 1 => (bitOf? payload).map .bool
+  | 2 =>
+    let [(sign, size)] := fRows payload | none
+    let negative ← bitOf? sign
+    let size ← natOf? size
+    some (.num ⟨if negative then -(size : Int) else size, 0⟩)
+  | 3 => (strOf? payload).map .str
+  | 4 => do
+    let items ← (← listOf? 1000000 payload).mapM jsonOf?
+    some (.arr items.toArray)
+  | 5 => do
+    let fields ← (← listOf? 1000000 payload).mapM fun f => do
+      let [(k, v)] := fRows f | none
+      some (← strOf? k, ← jsonOf? v)
+    -- Data that looks like one of the special forms is shown quoted, so it reads back as data.
+    if fields.length == 1 && ["ref", "rows", "quote"].contains (fields.map (·.1)).head! then
+      some (Lean.Json.mkObj [("quote", Lean.Json.mkObj fields)])
+    else some (Lean.Json.mkObj fields)
+  | 6 => do some (Lean.Json.mkObj [("ref", toJson (← pathOf? payload))])
+  | _ => none
+
+/-- A node as JSON: the value it encodes if reading it back gives the same node, and
+otherwise its rows. So what is shown is never a guess. -/
+partial def show_ (n : FNode) : Lean.Json :=
+  match jsonOf? n with
+  | some j =>
+    match nodeOf j with
+    | .ok m => if m = n then j else rows
+    | .error _ => rows
+  | none => rows
+where rows := Lean.Json.mkObj [("rows", Lean.Json.arr ((fRows n).map fun (l, r) => Lean.Json.arr #[show_ l, show_ r]).toArray)]
+
+/-- Every reference left anywhere in a node. -/
+partial def refsIn (n : FNode) : List (List String) :=
+  let here := match fRows n with
+    | [(tag, payload)] => if decodeFIndex tag == some 6 then (pathOf? payload).toList else []
+    | _ => []
+  if here.isEmpty then (fRows n).flatMap fun (l, r) => refsIn l ++ refsIn r else here
+
+/-- The most steps one evaluation may take. fos's evaluator explores every order in which
+steps can be taken, so this has to stay small. -/
+def maxFuel := 8
+
+/-- Evaluate a term among bound variables, by fos's evaluator. -/
+def evaluate (bound : List (List String × FNode)) (term : FNode) (fuel : Nat) : List FNode :=
+  evalTerminalValues 0 (min fuel maxFuel) noBudget (Data.environment bound) term
+
+end Graphlang.Eval

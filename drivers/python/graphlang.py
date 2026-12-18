@@ -1,0 +1,715 @@
+"""graphlang driver for Python.
+
+One kind of handle, as in docs/protocol.md section 9: a position and the grant that reached
+it. Every handle has the same operations, and requests are issued only through handles.
+
+    node = graphlang.login(port, "ada", password)
+    rows = node.step("store").step("notes").read({"language": "type", "spec": {...}})
+    node.step("sub").step("notes").subscribe(lambda event: ...)
+    node.step("cap").step("ada").step("echo").serve(lambda args, caller: args)
+    node.step("cap").step("ada").step("echo").read({"say": "hi"})
+
+Standard library only. Version 0: TCP on the loopback address, session or grant tokens of
+the instance's account authority, no signatures.
+"""
+import hashlib
+import json
+import os
+import queue
+import subprocess
+import socket
+import struct
+import threading
+import time
+import types
+
+GENESIS = "sha256:" + hashlib.sha256(b"").hexdigest()
+MAX_FRAME = 16 * 1024 * 1024
+# Messages on these paths change nothing, so one that was absorbed as a duplicate after a
+# reconnect can simply be asked again.
+READS = ("store", "node")
+REPEATABLE = (["cap", "login"], ["cap", "session"])
+
+
+def canonical(value):
+    """The form that is hashed. Matches the instance's `canonical`."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def message_hash(path, verb, body, prev, auth):
+    env = {"v": 0, "path": path, "verb": verb, "body": body, "prev": prev, "auth": auth}
+    return "sha256:" + hashlib.sha256(canonical(env).encode("utf-8")).hexdigest()
+
+
+class Key:
+    """An Ed25519 key in OpenSSH's format, used through `ssh-keygen`."""
+
+    def __init__(self, path):
+        self.path = path
+        with open(path + ".pub") as f:
+            kind, blob = f.read().split()[:2]
+        self.public = f"{kind} {blob}"
+
+    @classmethod
+    def generate(cls, path):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", path], check=True)
+        return cls(path)
+
+    def sign(self, namespace, data):
+        out = subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", self.path, "-n", namespace],
+                             input=data, capture_output=True, check=True)
+        return out.stdout.decode("ascii")
+
+
+def _step_bytes(root, prev, step):
+    return canonical({"root": root, "prev": prev, "id": step["id"], "to": step["to"],
+                      "caveats": step.get("caveats", []), "expires": step.get("expires")}).encode("utf-8")
+
+
+class Signed:
+    """A delegation chain and the key it was delegated to. Messages sent with it are signed.
+
+    A chain is `{"root": account key, "steps": [...]}`. Each step names the key it delegates
+    to and a caveat: a list of `{"path": pattern, "verbs": [...]}` entries, of which a
+    message must fit one. In a pattern `*` is one segment and a final `**` is the rest."""
+
+    def __init__(self, token, key):
+        self.token = token
+        self.key = key
+        self._id = canonical(token)
+
+    def __hash__(self):
+        return hash(self._id)
+
+    def __eq__(self, other):
+        return isinstance(other, Signed) and other._id == self._id
+
+    def extend(self, to_public, caveats, expires=None):
+        """Delegate onward, without asking anyone: a longer chain for the holder of another
+        key, which can do no more than this one and only what `caveats` leaves."""
+        prev = ""
+        for step in self.token["steps"]:
+            prev = "sha256:" + hashlib.sha256(_step_bytes(self.token["root"], prev, step)).hexdigest()
+        step = {"id": os.urandom(16).hex(), "to": to_public, "caveats": caveats}
+        if expires is not None:
+            step["expires"] = expires
+        step["sig"] = self.key.sign("graphlang-delegation", _step_bytes(self.token["root"], prev, step))
+        return {"root": self.token["root"], "steps": self.token["steps"] + [step]}
+
+
+class Refused(Exception):
+    """The instance, or a capability's handler, refused a request."""
+
+    def __init__(self, reason, detail=None):
+        super().__init__(reason if detail is None else f"{reason}: {detail}")
+        self.reason = reason
+        self.detail = detail
+
+
+class Duplicate(Exception):
+    """A message that changes something was already delivered on an earlier connection.
+    It was acted on once; its answer went to that connection."""
+
+
+class _Lost:
+    pass
+
+
+class Subscription:
+    def __init__(self, connection, path, token, callback, cursor):
+        self._connection = connection
+        self.path = path
+        self._token = token
+        self.callback = callback
+        self.cursor = cursor
+        self.goal = None
+
+    def cancel(self):
+        self._connection._cancel(self)
+
+
+class Connection:
+    def __init__(self, port, host="127.0.0.1"):
+        self.address = (host, port)
+        self.sock = None
+        self.heads = {}        # (path, auth) -> hash of this writer's last delivered message
+        self._locks = {}       # (path, auth) -> lock: one message at a time per chain
+        self._state = threading.RLock()
+        self._write = threading.Lock()
+        self._waiting = {}     # goal -> queue of replies
+        self._subs = {}        # goal -> Subscription
+        self._served = {}      # capability path -> (function, manifest, token)
+        self._closing = False
+
+    # -- the socket --------------------------------------------------------------------
+
+    def _open(self):
+        with self._state:
+            if self.sock is None:
+                sock = socket.create_connection(self.address)
+                self.sock = sock
+                threading.Thread(target=self._reader, args=(sock,), daemon=True).start()
+
+    def close(self):
+        self._closing = True
+        with self._state:
+            if self.sock is not None:
+                try:
+                    self.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                self.sock.close()
+                self.sock = None
+
+    @staticmethod
+    def _recv_exactly(sock, n):
+        data = b""
+        while len(data) < n:
+            chunk = sock.recv(n - len(data))
+            if not chunk:
+                raise ConnectionError("connection closed")
+            data += chunk
+        return data
+
+    def _send_frame(self, envelope):
+        data = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
+        if len(data) > MAX_FRAME:
+            raise ValueError("frame exceeds size limit")
+        self._open()
+        with self._write:
+            sock = self.sock
+            if sock is None:
+                raise ConnectionError("connection closed")
+            sock.sendall(struct.pack(">I", len(data)) + data)
+
+    def _reader(self, sock):
+        try:
+            while True:
+                (n,) = struct.unpack(">I", self._recv_exactly(sock, 4))
+                self._dispatch(json.loads(self._recv_exactly(sock, n).decode("utf-8")))
+        except (ConnectionError, OSError, struct.error):
+            pass
+        with self._state:
+            if self.sock is sock:
+                self.sock = None
+            waiting = list(self._waiting.values())
+            keep = bool(self._served or self._subs) and not self._closing
+        for q in waiting:
+            q.put(_Lost)
+        if keep:
+            threading.Thread(target=self._recover, daemon=True).start()
+
+    def _recover(self):
+        """What this connection serves and subscribes to goes with the connection on the
+        instance's side, so it is declared again once the instance is reachable."""
+        while not self._closing:
+            try:
+                self._open()
+                for path, (fn, stated, token) in list(self._served.items()):
+                    self.send(["manifest"] + list(path[1:]), "proof", stated, token)
+                for sub in list(self._subs.values()):
+                    with self._state:
+                        self._subs.pop(sub.goal, None)
+                    self._subscribe(sub)
+                return
+            except (ConnectionError, OSError):
+                time.sleep(1)
+
+    def _dispatch(self, env):
+        kind = env["path"][0]
+        body = env.get("body") or {}
+        if kind == "cap" and env["verb"] == "goal":
+            threading.Thread(target=self._invoked, args=(env["path"], body), daemon=True).start()
+            return
+        goal = body.get("goal")
+        with self._state:
+            q = self._waiting.get(goal)
+            sub = self._subs.get(goal)
+        if q is not None:
+            q.put(env)
+        elif sub is not None:
+            if kind == "answer":
+                sub.cursor = body["value"].get("commit", sub.cursor)
+                sub.callback(body["value"])
+            else:
+                with self._state:
+                    self._subs.pop(goal, None)
+
+    # -- sending -----------------------------------------------------------------------
+
+    def _chain(self, key):
+        with self._state:
+            return self._locks.setdefault(key, threading.Lock())
+
+    def _deliver(self, path, verb, body, auth, first_only=False, timeout=60):
+        """Send one message on its chain. Returns (goal, replies)."""
+        key = (tuple(path), auth)
+        with self._chain(key):
+            for _ in range(6):
+                prev = self.heads.get(key, GENESIS)
+                signed = isinstance(auth, Signed)
+                wire_auth = auth.token if signed else auth
+                goal = message_hash(path, verb, body, prev, wire_auth)
+                q = queue.Queue()
+                keep = False
+                with self._state:
+                    self._waiting[goal] = q
+                try:
+                    try:
+                        envelope = {"v": 0, "path": path, "verb": verb, "body": body,
+                                    "prev": prev, "auth": wire_auth}
+                        if signed:
+                            envelope["sig"] = auth.key.sign("graphlang-message", goal.encode("utf-8"))
+                        self._send_frame(envelope)
+                    except (ConnectionError, OSError):
+                        with self._state:
+                            self.sock = None
+                        time.sleep(0.2)
+                        continue
+                    replies = []
+                    lost = False
+                    while True:
+                        try:
+                            reply = q.get(timeout=timeout)
+                        except queue.Empty:
+                            raise TimeoutError(f"no answer on {'/'.join(path)}")
+                        if reply is _Lost:
+                            lost = True
+                            break
+                        replies.append(reply)
+                        if first_only or reply["path"][0] in ("end", "refuse"):
+                            break
+                    if lost:
+                        time.sleep(0.2)
+                        continue
+                    # A subscription's queue stays registered until `_subscribe` takes it over.
+                    keep = first_only and bool(replies) and replies[-1]["path"][0] == "answer"
+                finally:
+                    if not keep:
+                        with self._state:
+                            self._waiting.pop(goal, None)
+                last = replies[-1]
+                if last["path"][0] == "refuse":
+                    reason = last["body"].get("reason")
+                    detail = last["body"].get("detail")
+                    if reason == "diverged" and detail and detail.get("head") != prev:
+                        self.heads[key] = detail["head"]
+                        continue
+                    if reason not in ("unauthorized", "forbidden", "invalid_envelope", "diverged",
+                                      "bad_signature", "unsigned", "expired"):
+                        self.heads[key] = goal  # delivered, then refused by what acted on it
+                    raise Refused(reason, detail)
+                self.heads[key] = goal
+                if last["path"][0] == "end" and last["body"].get("duplicate"):
+                    if path[0] in READS or list(path) in REPEATABLE:
+                        continue
+                    raise Duplicate("/".join(path))
+                return goal, replies
+        raise ConnectionError("could not deliver the message")
+
+    def send(self, path, verb, body, auth, timeout=60):
+        """Send one message and return its answers."""
+        _, replies = self._deliver(path, verb, body, auth, timeout=timeout)
+        return [r["body"]["value"] for r in replies if r["path"][0] == "answer"]
+
+    # -- subscriptions -----------------------------------------------------------------
+
+    def _subscribe(self, sub):
+        body = {} if sub.cursor is None else {"cursor": sub.cursor}
+        goal, replies = self._deliver(list(sub.path), "goal", body, sub._token, first_only=True)
+        sub.goal = goal
+        with self._state:
+            q = self._waiting.pop(goal, None)
+            self._subs[goal] = sub
+        pending = [replies[0]]
+        while q is not None and not q.empty():
+            pending.append(q.get())
+        for env in pending:
+            if env is not _Lost and env["path"][0] == "answer":
+                sub.cursor = env["body"]["value"].get("commit", sub.cursor)
+                sub.callback(env["body"]["value"])
+        return sub
+
+    def _cancel(self, sub):
+        with self._state:
+            known = self._subs.pop(sub.goal, None)
+        if known is not None:
+            try:
+                self.send(["end"] + list(sub.path), "proof", {"goal": sub.goal}, sub._token)
+            except Refused:
+                pass
+
+    # -- capabilities ------------------------------------------------------------------
+
+    def _invoked(self, path, body):
+        entry = self._served.get(tuple(path))
+        goal = body.get("goal")
+        if entry is None:
+            return
+        fn, _, token = entry
+        reply_path = list(path)
+        try:
+            result = fn(body.get("args"), body.get("from"))
+            values = result if isinstance(result, types.GeneratorType) else [result]
+            for value in values:
+                self.send(["answer"] + reply_path, "proof", {"goal": goal, "value": value}, token)
+            self.send(["end"] + reply_path, "proof", {"goal": goal}, token)
+        except Refused as e:
+            # Either the handler refused, or the instance refused one of its answers (a
+            # broken contract, a linear goal already answered). The asker has been told in
+            # the second case, so a refusal of this refusal is not news.
+            try:
+                self.send(["refuse"] + reply_path, "proof",
+                          {"goal": goal, "reason": e.reason, "detail": e.detail}, token)
+            except (Refused, ConnectionError, OSError):
+                pass
+        except (ConnectionError, OSError):
+            pass
+        except Exception as e:  # the handler failed: the asker is told, not left waiting
+            try:
+                self.send(["refuse"] + reply_path, "proof",
+                          {"goal": goal, "reason": "handler_error", "detail": type(e).__name__}, token)
+            except (ConnectionError, OSError, Refused):
+                pass
+
+
+class Transaction:
+    """A transaction that is open: a line of commits that the store does not move to until
+    it closes. Commits and writes made through it are checked when they are made and seen
+    only through it; reads through it are ordinary reads at the end of its line.
+
+    `close` is a merge request. Whatever the transaction closes into is merged in first. If
+    something conflicts, `close` is refused as `conflict` with what is held, and each must
+    be settled with `resolve` before it can close. Then everything made inside becomes one
+    commit. `abort` drops it. Used with `with`, it closes at the end and aborts if the block
+    raises. Open transactions survive a restart of the instance; see `resume`."""
+
+    def __init__(self, root, opened):
+        self._root = root
+        self.id = opened["id"]
+        self.tip = opened.get("base")
+
+    @classmethod
+    def resume(cls, handle, transaction_id):
+        """A transaction opened earlier, by its id."""
+        return cls(Handle(handle._connection, handle._token), {"id": transaction_id})
+
+    def begin(self):
+        """A transaction inside this one. It closes into this one."""
+        return Transaction(self._root, self._root.step("cap").step("transaction").step("open").read({"in": self.id})[0])
+
+    def commit(self, scope, changes=(), moves=(), message="", base=None):
+        """Make a store commit inside the transaction. It is checked now, against the
+        transaction as it stands; `base` defaults to where the transaction stands."""
+        if base is None:
+            base = self.tip if self.tip is not None else self.head()
+        made = self._root.step("commit").step(scope).read({"in": self.id, "transaction": {
+            "base": base, "message": message, "changes": list(changes), "moves": list(moves)}})[0]
+        self.tip = made["id"]
+        return made
+
+    def head(self):
+        """The commit the transaction stands at."""
+        return self.fetch()["commit"]
+
+    def query(self, scope, body):
+        """Any store query, as the transaction sees the store."""
+        return self._root.step("store").step(scope).read(dict(body, **{"in": self.id}))[0]
+
+    def pointers(self, scope, prefix=""):
+        return self.query(scope, {"language": "pointers", "prefix": prefix})["pointers"]
+
+    def fetch(self, *keys):
+        """Walk the graph by keys from the commit the transaction stands at."""
+        handle = self._root.step("node")
+        for key in keys:
+            handle = handle.step(key)
+        return handle.read({"in": self.id})[0]
+
+    def eval(self, term):
+        return self._root.step("cap").step("eval").read({"term": term, "in": self.id})[0]["values"]
+
+    def get(self, handle):
+        return handle.read({"in": self.id})[0]
+
+    def set(self, handle, value):
+        out = handle.read({"in": self.id, "set": value})[0]
+        self.tip = None
+        return out
+
+    def transaction(self, expect=(), set=(), store=None):
+        """A one-shot transaction (see `Handle.transaction`) made inside this one."""
+        def item(handle, value):
+            if value is UNBOUND:
+                return {"path": list(handle.path[1:]), "unbound": True}
+            return {"path": list(handle.path[1:]), "value": value}
+        body = {"in": self.id, "expect": [item(h, v) for h, v in expect], "set": [item(h, v) for h, v in set]}
+        if store is not None:
+            body["store"] = store
+        out = self._root.step("cap").step("transaction").read(body)[0]
+        self.tip = out.get("commit")
+        return out
+
+    def resolve(self, scope, name=None, take="mine"):
+        """Settle one conflict held from a refused close: keep what is there now
+        (`theirs`), or put this transaction's change on top of it (`mine`)."""
+        body = {"id": self.id, "scope": scope, "take": take}
+        if name is not None:
+            body["name"] = name
+        self.tip = None
+        return self._root.step("cap").step("transaction").step("resolve").read(body)[0]["left"]
+
+    def close(self, message=None):
+        body = {"id": self.id}
+        if message is not None:
+            body["message"] = message
+        self.tip = None
+        return self._root.step("cap").step("transaction").step("close").read(body)[0]
+
+    def abort(self):
+        return self._root.step("cap").step("transaction").step("abort").read({"id": self.id})[0]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, error, trace):
+        if kind is None:
+            self.close()
+        else:
+            self.abort()
+
+
+class Handle:
+    """A position and the grant that reached it."""
+
+    def __init__(self, connection, token, path=()):
+        self._connection = connection
+        self._token = token
+        self.path = tuple(path)
+
+    def step(self, key):
+        return Handle(self._connection, self._token, self.path + (str(key),))
+
+    def read(self, body=None, timeout=60):
+        """Send a goal here. Returns the answers."""
+        return self._connection.send(list(self.path), "goal", body, self._token, timeout)
+
+    def write(self, body=None, timeout=60):
+        """Send a proof here. Returns the answers."""
+        return self._connection.send(list(self.path), "proof", body, self._token, timeout)
+
+    def narrow(self, read=None, write=None, ops=None, seconds=3600):
+        """A handle at the same position with less authority. `None` leaves a limit as it is."""
+        limits = {"seconds": seconds}
+        for name, value in (("read", read), ("write", write), ("ops", ops)):
+            if value is not None:
+                limits[name] = list(value)
+        token = Handle(self._connection, self._token, ("grant",)).write(limits)[0]["token"]
+        return Handle(self._connection, token, self.path)
+
+    def drop(self):
+        """End the grant behind this handle. Everything narrowed from it ends too."""
+        Handle(self._connection, self._token, ("revoke",)).write(None)
+
+    def subscribe(self, callback, cursor=None):
+        """Under `sub/<scope>`: call `callback` now with where the scope stands, and again
+        for every commit that touches it. Returns a subscription with `cancel()`."""
+        return self._connection._subscribe(
+            Subscription(self._connection, self.path, self._token, callback, cursor))
+
+    def _about(self):
+        if not self.path or self.path[0] != "cap":
+            raise ValueError("capabilities live under cap/")
+        return Handle(self._connection, self._token, ("manifest",) + self.path[1:])
+
+    def serve(self, function, manifest=None, value=None):
+        """Under `cap/<name…>`: answer invocations here with `function(args, caller)`. A
+        generator yields several answers. Raise `Refused` to refuse. The manifest may set
+        `mode` ("linear": answered exactly once), `readOnly` and `requires`."""
+        stated = {"manifest": manifest or {}}
+        if value is not None:
+            stated["value"] = value
+        self._connection._served[self.path] = (function, stated, self._token)
+        self._about().write(stated)
+
+    def bind(self, value=None, manifest=None):
+        """Under `cap/<name…>`: bind a variable here, with the instance as its handler.
+        Reading it answers its value; writing it replaces the value. It is kept across
+        restarts."""
+        self._about().write({"manifest": dict(manifest or {}, variable=True), "value": value})
+
+    def publish(self, value):
+        """Under `cap/<name…>`: state the current value of a capability that is bound. The
+        latest replaces the one before. `{"active": False}` switches it off."""
+        entry = self._connection._served.get(self.path)
+        if entry is not None:
+            entry[1]["value"] = value
+        self._about().write({"value": value})
+
+    def withdraw(self):
+        """Under `cap/<name…>`: take the capability away."""
+        self._connection._served.pop(self.path, None)
+        self._about().write({"tombstone": True})
+
+    def inspect(self):
+        """Under `cap/<name…>`: the capability's manifest, value and readiness."""
+        return self._about().read()[0]
+
+    def list(self):
+        """Under `cap/<prefix…>`: every capability below here."""
+        return self._about().read({"list": True})[0]["facts"]
+
+    def watch(self, callback):
+        """Under `cap/<prefix…>`: call `callback` with what is declared below here now
+        (`{"facts": [...]}`), then with each change (`{"path", "fact"}`; `fact` is None
+        when withdrawn). Returns a subscription with `cancel()`."""
+        if not self.path or self.path[0] != "cap":
+            raise ValueError("capabilities live under cap/")
+        return Handle(self._connection, self._token, ("sub", "manifest") + self.path[1:]).subscribe(callback)
+
+    def get(self):
+        """Under `cap/<name…>`: a variable's value. Refused as `unbound` if nothing is bound."""
+        return self.read()[0]
+
+    def set(self, value):
+        """Under `cap/<name…>`: replace a variable's value. Needs the right to invoke it."""
+        return self.read({"set": value})[0]
+
+    def deposit(self, amount):
+        """Under `cap/<name…>`, on a pool (a variable bound with `manifest={"pool": True}`):
+        add to what it holds."""
+        return self.read({"deposit": amount})[0]
+
+    def reserve(self, amount, seconds=None):
+        """On a pool: take an amount out under a lease, optionally released by itself after
+        `seconds`. Refused as `insufficient`, with what is available, if there is not enough."""
+        body = {"reserve": amount}
+        if seconds is not None:
+            body["seconds"] = seconds
+        return self.read(body)[0]
+
+    def consume(self, lease):
+        """On a pool: spend what a lease holds. A lease is settled once."""
+        return self.read({"consume": lease["lease"]})[0]
+
+    def release(self, lease):
+        """On a pool: put back what a lease holds."""
+        return self.read({"release": lease["lease"]})[0]
+
+    def define_role(self, name, grants=(), exports=(), obligations=(), views=()):
+        """Administrators: state a role. `grants` are patterns of paths its holders may
+        invoke, `exports` patterns they may state (below the role instance, or from the top
+        with a leading `/`), `obligations` what a group holding it must state to be ready,
+        `views` patterns they may read and inspect without being able to invoke or state.
+        Patterns may use `*`, `{scope}` and `{instance}`."""
+        Handle(self._connection, self._token, ("manifest", "role", name)).write(
+            {"manifest": {"variable": True},
+             "value": {"grants": list(grants), "exports": list(exports), "obligations": list(obligations),
+                       "views": list(views)}})
+
+    def attach(self, scope, role, instance, login):
+        """Administrators: put an account, or every member of a group, in a role, in one
+        scope, under one instance name. `login` is the account's login or the group's name."""
+        Handle(self._connection, self._token, ("manifest", "attach", scope, role, instance, login)).write(
+            {"manifest": {"variable": True}, "value": {}})
+
+    def detach(self, scope, role, instance, login):
+        Handle(self._connection, self._token, ("manifest", "attach", scope, role, instance, login)).write(
+            {"tombstone": True})
+
+    def eval(self, term, fuel=None):
+        """Evaluate a term on the instance, by fos's rules, among the variables this handle's
+        account can see. A term is JSON in which `ref("a", "b")` stands for the capability
+        at that path; each reference to a variable is replaced by its value. Returns the
+        values (usually one). A reference to a name nothing is bound to is refused as
+        `unbound`."""
+        body = {"term": term}
+        if fuel is not None:
+            body["fuel"] = fuel
+        return Handle(self._connection, self._token, ("cap", "eval")).read(body)[0]["values"]
+
+    def begin(self):
+        """Open a transaction. See `Transaction`."""
+        root = Handle(self._connection, self._token)
+        return Transaction(root, root.step("cap").step("transaction").step("open").read({})[0])
+
+    def transaction(self, expect=(), set=(), store=None):
+        """All or nothing. `expect` and `set` are lists of `(handle under cap/, value)`; use
+        `graphlang.UNBOUND` to expect that nothing is bound. If every expectation holds,
+        every write happens, together with `store` (a body as for `commit/`), in one commit.
+        Otherwise nothing happens and it is refused as `conflict`, with what is there now."""
+        def item(handle, value):
+            if value is UNBOUND:
+                return {"path": list(handle.path[1:]), "unbound": True}
+            return {"path": list(handle.path[1:]), "value": value}
+        body = {"expect": [item(h, v) for h, v in expect], "set": [item(h, v) for h, v in set]}
+        if store is not None:
+            body["store"] = store
+        return Handle(self._connection, self._token, ("cap", "transaction")).read(body)[0]
+
+    def delegate(self, to_public, caveats, seconds=None):
+        """Start a delegation chain: this account's key delegates to the key written as
+        `to_public`, leaving only what `caveats` admits. Returns the chain; use it with
+        `graphlang.signed`. The holder extends it with `Signed.extend`."""
+        body = {"to": to_public, "caveats": caveats}
+        if seconds is not None:
+            body["seconds"] = seconds
+        return Handle(self._connection, self._token, ("cap", "delegate")).read(body)[0]
+
+    def revoke_step(self, step_id):
+        """End a delegation step and everything delegated from it. For the account that
+        issued it, or anyone holding a chain it is in."""
+        Handle(self._connection, self._token, ("revoke",)).write({"id": step_id})
+
+    def group(self, operation, **args):
+        """The account authority's groups: `create(name=)`, `propose(group=, add=[], remove=[],
+        fork=)`, `approve(id=)`, `decline(id=)`, `leave(group=)`, `list()`. A group changes
+        only when everyone in the group it would make has agreed."""
+        return Handle(self._connection, self._token, ("cap", "group", operation)).read(args)[0]
+
+    def session(self):
+        """Who this handle's token is."""
+        return Handle(self._connection, self._token, ("cap", "session")).read()[0]
+
+    def close(self):
+        self._connection.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._connection.close()
+
+
+UNBOUND = object()
+
+
+def ref(*path):
+    """A reference to the capability at a path, for use inside a term given to `eval`."""
+    return {"ref": [str(p) for p in path]}
+
+
+def connect(port, token, host="127.0.0.1"):
+    """A handle on the instance's root, for a token already in hand."""
+    return Handle(Connection(port, host), token)
+
+
+def signed(port, token, key, host="127.0.0.1"):
+    """A handle on the instance's root under a delegation chain, signing with `key`."""
+    return Handle(Connection(port, host), Signed(token, key))
+
+
+def login(port, name, password, host="127.0.0.1"):
+    """Log in through the protocol. Returns a handle on the root."""
+    connection = Connection(port, host)
+    token = connection.send(["cap", "login"], "goal", {"login": name, "password": password}, None)[0]["token"]
+    return Handle(connection, token)
+
+
+def register(port, name, password, host="127.0.0.1"):
+    """Create an account. Log in afterwards."""
+    connection = Connection(port, host)
+    try:
+        return connection.send(["cap", "register"], "goal", {"login": name, "password": password}, None)[0]
+    finally:
+        connection.close()

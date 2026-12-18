@@ -13,3 +13,9 @@ Avenues I'm trying to explore:
 - using 2-adics/infinite bitstrings and operations as a model for a coinductive language
 - using operations such as geometric product for evaluation mechanism to provide clear geometric interpretation of computation
 
+## Shared semantics for fos, pudding and robo1
+
+graphlang is becoming the common core for three applications that share one architecture:
+peers exchanging nodes through granted capabilities, handlers and streams. The Lean
+formalization is in [`formal/`](./formal/README.md) and the plan and current gaps are in
+[`docs/consolidation.md`](./docs/consolidation.md).

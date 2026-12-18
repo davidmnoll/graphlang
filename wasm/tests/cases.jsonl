@@ -1,0 +1,13 @@
+{"term": 3}
+{"term": "héllo ✓"}
+{"term": {"ref": ["x"]}, "bound": [{"path": ["x"], "value": 3}]}
+{"term": {"ref": ["x"]}}
+{"term": {"a": {"ref": ["x"]}, "b": [1, {"ref": ["y", "z"]}, null, true]}, "bound": [{"path": ["x"], "value": {"k": [1, 2]}}, {"path": ["y", "z"], "value": "v"}]}
+{"term": {"a": {"ref": ["x"]}, "b": {"ref": ["missing"]}}, "bound": [{"path": ["x"], "value": -7}]}
+{"term": {"quote": {"ref": ["x"]}}, "bound": [{"path": ["x"], "value": 1}]}
+{"term": [{"ref": ["x"]}, {"ref": ["x"]}], "bound": [{"path": ["x"], "value": {"ref": ["x"]}}]}
+{"term": {"rows": [[1, 2], ["a", {"ref": ["x"]}]]}, "bound": [{"path": ["x"], "value": 5}]}
+{"term": {"ref": ["x"]}, "bound": [{"path": ["x"], "value": 1}], "fuel": 0}
+{"term": 1.5}
+{"term": {"ref": "x"}}
+{"term": {"n": 123456789012345678901234567890}}
