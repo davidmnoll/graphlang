@@ -20,13 +20,34 @@ open MarkdownFormat (Layout)
 /-- Loading imports runs their initializers, which Lean allows only after this. -/
 @[implemented_by enableInitializersExecution] opaque enableInitializers : BaseIO Unit
 
-/-- Where imports are found: the toolchain, and the build outputs of a Lake project and its packages. -/
+/-- The directories of a Lake project's packages, from its manifest: a package given by a path is
+where the path says, and one fetched with git is in the packages directory, under the directory the
+manifest names if the package is not at the top of its repository. -/
+def manifestPackages (project : System.FilePath) : IO (Array System.FilePath) := do
+  let file := project / "lake-manifest.json"
+  unless ← file.pathExists do return #[]
+  let .ok manifest := Json.parse (← IO.FS.readFile file) | return #[]
+  let packagesDir := project / ((manifest.getObjValAs? String "packagesDir").toOption.getD ".lake/packages")
+  let .ok packages := manifest.getObjValAs? (Array Json) "packages" | return #[]
+  return packages.filterMap fun package =>
+    match (package.getObjValAs? String "dir").toOption with
+    | some dir => some (project / dir)
+    | none => do
+      let name ← (package.getObjValAs? String "name").toOption
+      let name := (name.replace "«" "").replace "»" ""
+      let dir := packagesDir / name
+      match (package.getObjValAs? String "subDir").toOption with
+      | some sub => some (dir / sub)
+      | none => some dir
+
+/-- Where imports are found: the toolchain, and the build outputs of a Lake project and its packages.
+The packages are the ones in the manifest and whatever is in the packages directory. -/
 def searchPath (project : System.FilePath) : IO Unit := do
   let packages := project / ".lake" / "packages"
   let entries ← if ← packages.pathExists then packages.readDir else pure #[]
-  let dirs := #[project / ".lake" / "build" / "lib" / "lean"] ++
-    entries.map fun e => e.path / ".lake" / "build" / "lib" / "lean"
-  initSearchPath (← findSysroot) dirs.toList
+  let dirs := #[project] ++ (← manifestPackages project) ++ entries.map (·.path)
+  let dirs := dirs.foldl (fun seen dir => if seen.contains dir then seen else seen.push dir) #[]
+  initSearchPath (← findSysroot) (dirs.map (· / ".lake" / "build" / "lib" / "lean")).toList
 
 /-- Commands that change what later commands can parse. -/
 def changesParsing (k : SyntaxNodeKind) : Bool :=
