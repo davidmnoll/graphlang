@@ -509,4 +509,100 @@ theorem graphMode_box_discipline (d : Nat) :
     have h1 := h.1.1 rfl
     cases h1
 
+/-! ## 6. Spatial / Locality Modality (`PlaceMode` & 3D `SpatialGraphMode`)
+
+Models remote execution and quorum computation directly as a third orthogonal modality axis
+(ML5 / S5 spatial modal logic) composed via `ModeTheory.prod`:
+
+- `.mobile`: pure, portable values and computations valid at *every* machine (including offline
+  WASM evaluators); may be boxed inside any place and shipped over the wire.
+- `.atPlace p`: pinned to a specific machine/peer `p` (e.g. a phone camera, robot actuator, or
+  edge node hosting local ephemeral handlers).
+- `.quorum ms k`: requires threshold-`k` agreement across cluster group `ms` (`Mesh/Group`).
+-/
+
+inductive PlaceMode (P : Type) where
+  | mobile
+  | atPlace (place : P)
+  | quorum (members : List P) (threshold : Nat)
+  deriving DecidableEq, Repr
+
+namespace PlaceMode
+
+/-- Portability preorder: `.mobile` is portable to every place; pinned and quorum places are
+incomparable with other places. -/
+def le {P : Type} (a b : PlaceMode P) : Prop :=
+  a = .mobile ∨ a = b
+
+theorem le_refl {P : Type} (m : PlaceMode P) : le m m := Or.inr rfl
+
+theorem le_trans {P : Type} {a b c : PlaceMode P} (h₁ : le a b) (h₂ : le b c) : le a c := by
+  rcases h₁ with rfl | rfl
+  · exact Or.inl rfl
+  · exact h₂
+
+/-- Spatial mode theory: any place may box a `.mobile` subcomputation or stay in the same place,
+while `.mobile` cannot directly box pinned/quorum places and distinct machines cannot leak
+non-mobile handles across boundaries. -/
+def theory (P : Type) : ModeTheory (PlaceMode P) where
+  le := le
+  le_refl := le_refl
+  le_trans := le_trans
+  allowBox outer inner := inner = .mobile ∨ outer = inner
+  allowBox_refl _ := Or.inr rfl
+  allowBox_trans := by
+    intro a b c hab hbc
+    rcases hbc with rfl | rfl
+    · exact Or.inl rfl
+    · exact hab
+
+theorem any_place_allows_mobile {P : Type} (outer : PlaceMode P) :
+    (theory P).allowBox outer .mobile :=
+  Or.inl rfl
+
+theorem mobile_cannot_box_atPlace {P : Type} (p : P) :
+    ¬ (theory P).allowBox .mobile (.atPlace p) := by
+  intro h
+  rcases h with h | h <;> cases h
+
+theorem mobile_cannot_box_quorum {P : Type} (ms : List P) (k : Nat) :
+    ¬ (theory P).allowBox .mobile (.quorum ms k) := by
+  intro h
+  rcases h with h | h <;> cases h
+
+theorem distinct_places_isolated {P : Type} {p q : P} (hne : p ≠ q) :
+    ¬ (theory P).allowBox (.atPlace p) (.atPlace q) := by
+  intro h
+  rcases h with h | h
+  · cases h
+  · cases h; exact hne rfl
+
+end PlaceMode
+
+/-- Full 3D Graphlang mode: `(StructuralRules × EvalMode) × PlaceMode P`. -/
+abbrev SpatialGraphMode (P : Type) := GraphMode × PlaceMode P
+
+/-- The 3D mode theory composing substructural discipline, evaluation scope, and spatial place. -/
+def spatialGraphModeTheory (P : Type) : ModeTheory (SpatialGraphMode P) :=
+  ModeTheory.prod graphModeTheory (PlaceMode.theory P)
+
+/-- **Theorem (3D Spatial Modal Discipline):**
+1. Any machine `p` can box a `mobile` pure or linear computation.
+2. A `mobile` evaluator (such as standalone WASM) cannot directly box a computation pinned to `p`
+   or requiring a cluster quorum `(ms, k)`.
+3. Two distinct machines `p ≠ q` cannot directly unbox each other's pinned local contexts
+   (crossing places requires an explicit remote RPC returning a `mobile` value). -/
+theorem spatialMode_box_discipline {P : Type} (d : Nat) (p q : P) (hne : p ≠ q)
+    (ms : List P) (k : Nat) :
+    (spatialGraphModeTheory P).allowBox (GraphMode.eval d, .atPlace p) (GraphMode.pureData, .mobile) ∧
+    (spatialGraphModeTheory P).allowBox (GraphMode.eval d, .atPlace p) (GraphMode.linearEval d, .mobile) ∧
+    ¬ (spatialGraphModeTheory P).allowBox (GraphMode.eval d, .mobile) (GraphMode.eval d, .atPlace p) ∧
+    ¬ (spatialGraphModeTheory P).allowBox (GraphMode.eval d, .mobile) (GraphMode.eval d, .quorum ms k) ∧
+    ¬ (spatialGraphModeTheory P).allowBox (GraphMode.eval d, .atPlace p) (GraphMode.eval d, .atPlace q) := by
+  refine ⟨⟨(graphMode_box_discipline d).1, PlaceMode.any_place_allows_mobile _⟩,
+          ⟨(graphMode_box_discipline d).2.1, PlaceMode.any_place_allows_mobile _⟩,
+          fun h => PlaceMode.mobile_cannot_box_atPlace p h.2,
+          fun h => PlaceMode.mobile_cannot_box_quorum ms k h.2,
+          fun h => PlaceMode.distinct_places_isolated hne h.2⟩
+
 end Graphlang.Mesh.Modal

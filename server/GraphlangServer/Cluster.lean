@@ -51,6 +51,7 @@ structure Config where
   quorum : Nat := 1
   secret : String := ""
   prepareTtlMs : Nat := 5000
+  place : String := ""
   deriving Inhabited
 
 private def parsePort (raw : String) : Option UInt16 := do
@@ -72,7 +73,8 @@ def Config.fromEnv : IO Config := do
   let quorum := ((← IO.getEnv "GRAPHLANG_QUORUM").bind String.toNat?).getD defaultQuorum
   let secret := (← IO.getEnv "GRAPHLANG_CLUSTER_SECRET").getD ""
   let prepareTtlMs := ((← IO.getEnv "GRAPHLANG_PREPARE_TTL_MS").bind String.toNat?).getD 5000
-  return { peers, quorum := max 1 quorum, secret, prepareTtlMs := max 100 prepareTtlMs }
+  let place := ((← IO.getEnv "GRAPHLANG_PLACE").getD "").trimAscii.toString
+  return { peers, quorum := max 1 quorum, secret, prepareTtlMs := max 100 prepareTtlMs, place }
 
 /-- Send one `cap/replicate` RPC envelope to a peer over TCP, returning `some answerValue` or
 `none` if the peer is unreachable, refused, or timed out. -/
@@ -208,6 +210,50 @@ def forwardInvoke (cfg : Config) (targetPort : UInt16) (goal : String)
     ("callerLogin", toJson callerLogin)]
   match ← sendPeerRpc targetPort cfg.secret "forward" payload 10000 with
   | none => return .error "handler_gone"
+  | some val =>
+    if (val.getObjValAs? Bool "ok").toOption == some true then
+      return .ok ((val.getObjVal? "value").toOption.getD .null)
+    else
+      return .error ((val.getObjValAs? String "reason").toOption.getD "refused")
+
+/-- Exchange `(place, port)` identity with all peers (`op = "hello"`), returning discovered
+`(peerPlace, peerPort)` pairs. -/
+def announcePlace (cfg : Config) (selfPlace : String) (selfPort : UInt16) :
+    IO (List (String × UInt16)) := do
+  if cfg.peers.isEmpty || selfPort == 0 then return []
+  let payload := Json.mkObj [("place", toJson selfPlace), ("port", toJson selfPort.toNat)]
+  let tasks ← cfg.peers.mapM fun port =>
+    IO.asTask (prio := .dedicated) do
+      let res ← sendPeerRpc port cfg.secret "hello" payload 1000
+      return (port, res)
+  let mut discovered : List (String × UInt16) := []
+  for t in tasks do
+    match t.get with
+    | .ok (port, some val) =>
+      if let .ok pname := val.getObjValAs? String "place" then
+        unless pname.isEmpty do
+          discovered := (pname, port) :: discovered
+    | _ => pure ()
+  return discovered
+
+/-- Execute a spatial modal box (`place: {"at": ...}` or `{"quorum": k}`) on a remote cluster
+peer (`op = "eval_at"`), shipping only mobile JSON across the wire. -/
+def remoteEval (cfg : Config) (targetPort : UInt16)
+    (callerId callerLogin : String) (callerAdmin : Bool) (allowPinned : Bool)
+    (term : Json) (mode : String) (linear affine : List (List String)) (fuel : Nat) :
+    IO (Except String Json) := do
+  let payload := Json.mkObj [
+    ("callerId", toJson callerId),
+    ("callerLogin", toJson callerLogin),
+    ("callerAdmin", toJson callerAdmin),
+    ("allowPinned", toJson allowPinned),
+    ("term", term),
+    ("mode", toJson mode),
+    ("linear", toJson linear),
+    ("affine", toJson affine),
+    ("fuel", toJson fuel)]
+  match ← sendPeerRpc targetPort cfg.secret "eval_at" payload 10000 with
+  | none => return .error "place_unreachable"
   | some val =>
     if (val.getObjValAs? Bool "ok").toOption == some true then
       return .ok ((val.getObjVal? "value").toOption.getD .null)

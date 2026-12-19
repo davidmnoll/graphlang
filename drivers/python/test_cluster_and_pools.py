@@ -31,7 +31,7 @@ def wait_until(pred, timeout=5.0, interval=0.05, msg="condition timed out"):
     raise AssertionError(msg)
 
 
-def start_node(binary, root, port, peer_ports, quorum=2):
+def start_node(binary, root, port, peer_ports, quorum=2, place=""):
     env = dict(
         os.environ,
         GRAPHLANG_PASSWORD=PW,
@@ -40,6 +40,7 @@ def start_node(binary, root, port, peer_ports, quorum=2):
         GRAPHLANG_QUORUM=str(quorum),
         GRAPHLANG_CLUSTER_SECRET=CLUSTER_SECRET,
         GRAPHLANG_PREPARE_TTL_MS="500",
+        GRAPHLANG_PLACE=place,
     )
     proc = subprocess.Popen([binary], cwd=root, env=env, stdout=subprocess.DEVNULL)
     deadline = time.monotonic() + 5.0
@@ -83,7 +84,7 @@ def main(binary):
     try:
         for i in range(3):
             peers = [p for j, p in enumerate(PORTS) if j != i]
-            procs[i] = start_node(binary, roots[i], PORTS[i], peers, quorum=2)
+            procs[i] = start_node(binary, roots[i], PORTS[i], peers, quorum=2, place=f"node{i+1}")
 
         with (
             graphlang.connect(PORTS[0], token) as n1,
@@ -166,6 +167,120 @@ def main(binary):
                 raise AssertionError("revoked delegation still worked on peer Node 2!")
             except graphlang.Refused as e:
                 assert e.reason == "forbidden", e.reason
+
+            # 2d. Live Spatial Modality (`PlaceMode`: mobile, atPlace, quorum) across the 3-node cluster!
+            # Register a live ephemeral sensor pinned ONLY to Node 2, and a local handler on Node 1.
+            n1_local_conn = graphlang.connect(PORTS[0], token)
+            n1_local_conn.step("cap").step("ada").step("node1_local").serve(
+                lambda args, caller: {"place": "node1", "tick": 7}
+            )
+            n2_sensor_conn = graphlang.connect(PORTS[1], token)
+            n2_sensor_conn.step("cap").step("ada").step("node2_sensor").serve(
+                lambda args, caller: {"place": "node2", "temp": 22, "caller": caller["login"]}
+            )
+            n1.step("cap").step("ada").step("shared_tag").bind("cluster-v1")
+            wait_until(
+                lambda: n2.step("cap").step("ada").step("shared_tag").get() == "cluster-v1"
+                and n3.step("cap").step("ada").step("shared_tag").get() == "cluster-v1",
+                msg="shared_tag did not replicate to all 3 nodes",
+            )
+            # Single distributed program run from Node 1 combining:
+            #   - `place="mobile"` reading a pure durable variable
+            #   - `place={"at": "node2"}` executing Node 2's pinned sensor remotely
+            #   - `place={"at": "node1"}` executing Node 1's own pinned local handler
+            #   - `place={"quorum": 2}` reading durable state agreed across >= 2 replicas
+            spatial_res = n1.eval_modal(
+                {
+                    "portable": graphlang.box(
+                        graphlang.ref("ada", "shared_tag"),
+                        mode="structural",
+                        place="mobile",
+                    ),
+                    "remote_sensor": graphlang.box(
+                        graphlang.ref("ada", "node2_sensor"),
+                        mode="structural",
+                        place={"at": "node2"},
+                    ),
+                    "local_tick": graphlang.box(
+                        graphlang.ref("ada", "node1_local"),
+                        mode="structural",
+                        place={"at": "node1"},
+                    ),
+                    "agreed": graphlang.box(
+                        graphlang.ref("ada", "shared_tag"),
+                        mode="structural",
+                        place={"quorum": 2},
+                    ),
+                },
+                mode="structural",
+            )
+            assert spatial_res["status"] == "terminated", spatial_res
+            assert spatial_res["values"] == [
+                {
+                    "portable": "cluster-v1",
+                    "remote_sensor": {"place": "node2", "temp": 22, "caller": "ada"},
+                    "local_tick": {"place": "node1", "tick": 7},
+                    "agreed": "cluster-v1",
+                }
+            ], spatial_res
+
+            # Spatial discipline negative checks (ModalSystem.spatialMode_box_discipline):
+            # (a) `place="mobile"` cannot invoke a pinned local handler -> place_violation
+            try:
+                n1.eval_modal(
+                    graphlang.box(graphlang.ref("ada", "node1_local"), mode="structural", place="mobile"),
+                    mode="structural",
+                )
+                raise AssertionError("mobile box invoked pinned local handler!")
+            except graphlang.Refused as e:
+                assert e.reason == "place_violation", e.reason
+
+            # (b) `place="mobile"` cannot nest `place={"at": "node2"}` -> place_violation
+            try:
+                n1.eval_modal(
+                    graphlang.box(
+                        graphlang.box(graphlang.ref("ada", "node2_sensor"), place={"at": "node2"}),
+                        mode="structural",
+                        place="mobile",
+                    ),
+                    mode="structural",
+                )
+                raise AssertionError("mobile box nested at(node2)!")
+            except graphlang.Refused as e:
+                assert e.reason == "place_violation", e.reason
+
+            # (c) `place={"at": "node1"}` cannot directly invoke a handler pinned to `node2` -> place_violation
+            try:
+                n1.eval_modal(
+                    graphlang.box(graphlang.ref("ada", "node2_sensor"), mode="structural", place={"at": "node1"}),
+                    mode="structural",
+                )
+                raise AssertionError("at(node1) box directly invoked handler pinned to node2!")
+            except graphlang.Refused as e:
+                assert e.reason == "place_violation", e.reason
+
+            # (d) `place={"quorum": 2}` cannot invoke a pinned single-node handler -> place_violation
+            try:
+                n1.eval_modal(
+                    graphlang.box(graphlang.ref("ada", "node2_sensor"), mode="structural", place={"quorum": 2}),
+                    mode="structural",
+                )
+                raise AssertionError("quorum box invoked pinned handler!")
+            except graphlang.Refused as e:
+                assert e.reason == "place_violation", e.reason
+
+            # (e) Unknown place name -> unknown_place
+            try:
+                n1.eval_modal(
+                    graphlang.box(graphlang.ref("ada", "shared_tag"), mode="structural", place={"at": "ghost_node"}),
+                    mode="structural",
+                )
+                raise AssertionError("unknown place succeeded!")
+            except graphlang.Refused as e:
+                assert e.reason == "unknown_place", e.reason
+
+            n1_local_conn.close()
+            n2_sensor_conn.close()
 
             sub2.cancel()
             sub3.cancel()
@@ -261,7 +376,7 @@ def main(binary):
             assert n3.step("cap").step("ada").step("wallet").get()["balance"] == 125
 
             # Restart Node 1 -> automatic catchup from peers
-            procs[0] = start_node(binary, roots[0], PORTS[0], [PORTS[1], PORTS[2]], quorum=2)
+            procs[0] = start_node(binary, roots[0], PORTS[0], [PORTS[1], PORTS[2]], quorum=2, place="node1")
             with graphlang.connect(PORTS[0], token) as n1_restarted:
                 wait_until(
                     lambda: "while-node1-down" in n1_restarted.step("store").step("public").read(ANY)[0]["rows"]
@@ -296,7 +411,17 @@ def main(binary):
                 assert "split-brain" not in n1_restarted.step("store").step("public").read(ANY)[0]["rows"]
                 assert n1_restarted.step("cap").step("ada").step("wallet").get()["balance"] == 125
 
-        print("cluster replication, cross-instance subs, pool concurrency & crash-recovery tests passed")
+                # Spatial quorum(2) read must also fail with no_quorum on the isolated minority node!
+                try:
+                    n1_restarted.eval_modal(
+                        graphlang.box(graphlang.ref("ada", "shared_tag"), mode="structural", place={"quorum": 2}),
+                        mode="structural",
+                    )
+                    raise AssertionError("isolated minority node satisfied spatial quorum(2)!")
+                except graphlang.Refused as e:
+                    assert e.reason == "no_quorum", e.reason
+
+        print("cluster replication, spatial modalities, cross-instance subs, pool concurrency & crash-recovery tests passed")
     finally:
         for p in procs:
             if p is not None:

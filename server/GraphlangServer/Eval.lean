@@ -227,10 +227,43 @@ partial def hasBox : Lean.Json → Bool
     | fields => fields.any fun (_, v) => hasBox v
   | _ => false
 
-/-- Evaluate all nested `{"box": {"mode": ..., "linear": ..., "affine": ..., "term": ...}}`
-subtrees bottom-up, enforcing `allowBoxMode` (no mode escalation) and per-box substructural
-`linear`/`affine` resource bounds. Returns `.error msg` on invalid box or mode escalation,
-`.ok none` on resource constraint rejection, or `.ok (some reducedJson)` on success. -/
+/-- Spatial / locality modality specification for a modal box (`ModalSystem.PlaceMode`):
+- `.local_`: current node (default)
+- `.mobile`: pure portable computation (no pinned local handlers, cannot nest `atPlace`/`quorum`)
+- `.atPlace name`: execute at named cluster peer `name`, returning a mobile value
+- `.quorum k`: execute across cluster replicas and require `k` agreeing results -/
+inductive PlaceSpec where
+  | local_
+  | mobile
+  | atPlace (name : String)
+  | quorum (k : Nat)
+  deriving BEq, Repr
+
+def evalModeName : EvalMode → String
+  | .opaqueLookup => "opaque"
+  | .structural => "structural"
+  | .workspace _ => "workspace"
+
+def parsePlaceSpec : Lean.Json → Except String PlaceSpec
+  | .null => pure .local_
+  | .str "mobile" => pure .mobile
+  | .str "local" => pure .local_
+  | j@(.obj _) =>
+    if let .ok name := j.getObjValAs? String "at" then
+      if name.isEmpty then throw "place 'at' must be a non-empty string"
+      else pure (.atPlace name)
+    else if let .ok k := j.getObjValAs? Nat "quorum" then
+      if k == 0 then throw "place 'quorum' threshold must be at least 1"
+      else pure (.quorum k)
+    else
+      throw "invalid place spec (expected \"mobile\", {\"at\": name}, or {\"quorum\": k})"
+  | _ => throw "invalid place spec (expected \"mobile\", {\"at\": name}, or {\"quorum\": k})"
+
+/-- Evaluate all nested `{"box": {"mode": ..., "place": ..., "linear": ..., "affine": ..., "term": ...}}`
+subtrees bottom-up in a pure mobile evaluator (such as standalone WASM), enforcing
+`allowBoxMode` (no mode escalation), `PlaceMode.mobile_cannot_box_atPlace` / `quorum`
+(pinned/quorum places are rejected in standalone mobile mode), and per-box substructural
+`linear`/`affine` resource bounds. -/
 partial def evalBoxes (outerMode : EvalMode) (bound : List (List String × FNode)) (fuel : Nat) :
     Lean.Json → Except String (Option Lean.Json)
   | .arr xs => do
@@ -250,6 +283,15 @@ partial def evalBoxes (outerMode : EvalMode) (bound : List (List String × FNode
         | .ok _ => throw "box mode must be a string (opaque, structural, or workspace)"
       unless allowBoxMode outerMode innerMode do
         throw "mode_escalation: inner modal box cannot widen outer evaluation mode"
+      let innerPlace ← match boxSpec.getObjVal? "place" with
+        | .error _ | .ok .null => pure .mobile
+        | .ok pj => parsePlaceSpec pj
+      match innerPlace with
+      | .mobile | .local_ => pure ()
+      | .atPlace name =>
+        throw s!"place_violation: cannot execute pinned place '{name}' inside mobile evaluator"
+      | .quorum k =>
+        throw s!"place_violation: cannot execute quorum({k}) place inside mobile evaluator"
       let innerLin : List (List String) ← match boxSpec.getObjVal? "linear" with
         | .error _ | .ok .null => pure []
         | .ok lv => fromJson? lv

@@ -889,10 +889,11 @@ def ref(*path):
     return {"ref": [str(p) for p in path]}
 
 
-def box(term, mode=None, linear=None, affine=None):
+def box(term, mode=None, linear=None, affine=None, place=None):
     """A nested modal boundary (`ModalSystem.Term.box`) inside a term given to `eval`.
     `mode` may narrow (`workspace` -> `structural` -> `opaque`) and never escalate;
-    `linear`/`affine` scope substructural resources discharged inside the box."""
+    `linear`/`affine` scope substructural resources discharged inside the box;
+    `place` sets the spatial modality: `"mobile"`, `{"at": "<place>"}`, or `{"quorum": k}`."""
     spec = {"term": term}
     if mode is not None:
         spec["mode"] = mode
@@ -900,6 +901,8 @@ def box(term, mode=None, linear=None, affine=None):
         spec["linear"] = [list(p) for p in linear]
     if affine:
         spec["affine"] = [list(p) for p in affine]
+    if place is not None:
+        spec["place"] = place
     return {"box": spec}
 
 

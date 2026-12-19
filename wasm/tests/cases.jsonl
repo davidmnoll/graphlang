@@ -23,3 +23,5 @@
 {"term": {"public": {"ref": ["x"]}, "sealed": {"box": {"mode": "structural", "linear": [["tok"]], "term": {"used": {"ref": ["tok"]}}}}}, "bound": [{"path": ["x"], "value": 7}, {"path": ["tok"], "value": "once"}], "mode": "structural"}
 {"term": {"sealed": {"box": {"mode": "structural", "linear": [["tok"]], "term": [{"ref": ["tok"]}, {"ref": ["tok"]}]}}}, "bound": [{"path": ["tok"], "value": "once"}], "mode": "structural"}
 {"term": {"box": {"mode": "structural", "term": {"ref": ["x"]}}}, "bound": [{"path": ["x"], "value": 1}], "mode": "opaque"}
+{"term": {"box": {"place": "mobile", "mode": "structural", "term": {"x": {"ref": ["x"]}}}}, "bound": [{"path": ["x"], "value": 9}]}
+{"term": {"box": {"place": {"at": "node2"}, "term": 1}}}

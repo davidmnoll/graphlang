@@ -289,6 +289,10 @@ structure Instance where
   cluster : Cluster.Config
   /-- Port this instance is listening on (0 until `serve` binds). -/
   selfPort : IO.Ref UInt16
+  /-- Spatial place name of this instance (`GRAPHLANG_PLACE`, or `node:<port>`). -/
+  selfPlace : IO.Ref String
+  /-- Discovered `(placeName -> peerPort)` map across the cluster (`ModalSystem.PlaceMode`). -/
+  peerPlaces : IO.Ref (Std.HashMap String UInt16)
   /-- Replication entries already applied on this node (for idempotency and catchup). -/
   replicated : IO.Ref (Std.HashSet String)
   replLog : IO.Ref (Array Cluster.ReplicationEntry)
@@ -457,7 +461,8 @@ def Instance.new (root : System.FilePath) : IO Instance := do
   return ⟨root, ← IO.mkRef chains, ← IO.mkRef seqs, ← Std.Mutex.new (), ← IO.mkRef {}, ← IO.mkRef #[],
     ← IO.mkRef {}, ← IO.mkRef ⟨[], []⟩, ← IO.mkRef #[], ← IO.mkRef {}, ← IO.mkRef revoked,
     ← IO.mkRef (issued.foldl (fun m (k, v) => m.insert k v) {}), ← Std.Mutex.new (),
-    ← IO.mkRef (← loadTxs root), cluster, ← IO.mkRef 0, ← IO.mkRef replSeen, ← IO.mkRef replEntries,
+    ← IO.mkRef (← loadTxs root), cluster, ← IO.mkRef 0, ← IO.mkRef cluster.place, ← IO.mkRef {},
+    ← IO.mkRef replSeen, ← IO.mkRef replEntries,
     ← IO.mkRef {}, ← Std.Mutex.new ()⟩
 
 /-- Atomically commit metadata pointer moves (delegations, open transactions, or chain heads)
@@ -1230,16 +1235,229 @@ def Instance.ask (inst : Instance) (callerId callerLogin : String) (goal : Strin
   handler.push (← inst.finish path id)
   return .error "timeout"
 
-private def parseEvalMode : String → Except String Fos.Core.Finite.EvalMode
-  | "opaque" => pure .opaqueLookup
-  | "structural" => pure .structural
-  | "workspace" => pure (.workspace 1)
-  | other => throw s!"unknown evaluation mode: {other}"
+/-- Exchange `(place, port)` identity with configured peers so spatial boxes (`place: {"at": ...}`)
+can route directly to named cluster nodes. -/
+def Instance.discoverPeers (inst : Instance) : IO Unit := do
+  if inst.cluster.peers.isEmpty then return
+  let selfPlace ← inst.selfPlace.get
+  let selfPort ← inst.selfPort.get
+  let found ← Cluster.announcePlace inst.cluster selfPlace selfPort
+  inst.peerPlaces.modify fun m =>
+    found.foldl (fun acc (name, p) => acc.insert name p) m
+
+mutual
+/-- Evaluate one spatial modal box locally on this instance. Enforces `ModalSystem.PlaceMode`:
+- When `allowPinnedHandlers = false` (`.mobile` or `.quorum`), referencing any live pinned handler
+  fails with `place_violation` (and nested boxes cannot widen out of `.mobile`).
+- When `allowPinnedHandlers = true` (`.local_` or `.atPlace self`), local connection-bound handlers
+  may be invoked (checking permissions, readiness, contracts, and linearity), while handlers pinned
+  to a *different* cluster node fail with `place_violation` (`PlaceMode.distinct_places_isolated`). -/
+partial def Instance.evalBoxLocally (inst : Instance)
+    (callerId callerLogin : String) (callerAdmin : Bool) (permits : List String → Bool)
+    (goal : String) (allowPinnedHandlers : Bool)
+    (mode : Fos.Core.Finite.EvalMode) (lin aff : List (List String))
+    (termJson : Lean.Json) (fuel : Nat)
+    (overrideVars : Option (List (List String × Fos.Core.Finite.FNode)) := none) :
+    IO (Except (String × String) Lean.Json) := do
+  let outerPlace : Eval.PlaceSpec := if allowPinnedHandlers then .local_ else .mobile
+  let resolvedJson ←
+    if Eval.hasBox termJson then
+      match ← inst.resolveSpatialBoxes callerId callerLogin callerAdmin permits goal mode outerPlace fuel overrideVars termJson with
+      | .ok j => pure j
+      | .error e => return .error e
+    else pure termJson
+  let termNode ← match Eval.nodeOf resolvedJson with
+    | .ok n => pure n
+    | .error msg => return .error ("invalid_term", msg)
+  let facts ← inst.facts.get
+  let groups ← inst.groups
+  let see := fun p => maySee groups facts callerAdmin callerId callerLogin p && permits ("cap" :: p)
+  let variables := match overrideVars with
+    | some vs => vs
+    | none =>
+      facts.toList.filterMap fun (_, f) =>
+        if f.variable && see f.path then
+          (Eval.dataNode f.value).toOption.map fun v => (f.path, v)
+        else none
+  let effFuel := if fuel == 0 then (Eval.refsIn termNode).length + 1 else fuel
+  let rawLeft :=
+    if mode == .opaqueLookup then
+      match Eval.evaluateModal .opaqueLookup variables [] [] termNode effFuel with
+      | .terminated vs | .suspended vs | .budgetExhausted vs => vs.flatMap Eval.refsIn
+      | .rejectedByConstraints => []
+    else
+      (Eval.evaluate variables termNode effFuel).flatMap Eval.refsIn
+  let left := rawLeft.eraseDups
+  let mut bound := variables
+  let mut extraLin : List (List String) := []
+  let mut ansFrames : List Fos.Core.Finite.FNode := []
+  for p in left do
+    if see p then
+      if let some f := facts[capKey p]? then
+        if f.conn.isSome || f.remotePort.isSome then
+          unless allowPinnedHandlers do
+            return .error ("place_violation", s!"mobile/quorum box cannot invoke pinned handler '{"/".intercalate p}'")
+          let some handler := f.conn
+            | return .error ("place_violation", s!"handler '{"/".intercalate p}' is pinned to another place")
+          unless mayInvoke groups facts callerAdmin callerId callerLogin f.path && permits ("cap" :: f.path) do
+            return .error ("forbidden", "/".intercalate f.path)
+          if (f.manifest.getObjValAs? Bool "readOnly").toOption == some true then
+            return .error ("read_only", "/".intercalate f.path)
+          unless f.ready do
+            return .error ("not_ready", "/".intercalate f.path)
+          if let some inputs := fieldsIn f.manifest "inputs" then
+            if (DepCheck.checkContract [] inputs .null).isNone then
+              return .error ("contract", "/".intercalate f.path)
+          let isLin := (f.manifest.getObjValAs? String "mode").toOption == some "linear" || lin.contains f.path
+          if isLin then
+            if rawLeft.count f.path != 1 then
+              return .error ("rejected_by_constraints", "/".intercalate f.path)
+            extraLin := f.path :: extraLin
+          else if aff.contains f.path then
+            if rawLeft.count f.path > 1 then
+              return .error ("rejected_by_constraints", "/".intercalate f.path)
+          let contIsLin := !lin.isEmpty || !extraLin.isEmpty
+          match ← inst.ask callerId callerLogin goal f handler contIsLin ansFrames with
+          | .ok value =>
+            if let .ok typedV := DepCheck.typedNodeOf value then
+              ansFrames := typedV :: ansFrames
+            match Eval.dataNode value with
+            | .ok node => bound := (f.path, node) :: bound
+            | .error msg => return .error ("invalid_answer", msg)
+          | .error reason =>
+            return .error (reason, "/".intercalate f.path)
+  let allLin := (lin ++ extraLin).eraseDups
+  match Eval.evaluateModal mode bound allLin aff termNode effFuel with
+  | .terminated (v :: _) => return .ok (Eval.show_ v)
+  | .suspended (v :: _) =>
+    if mode == .opaqueLookup then return .ok (Eval.show_ v)
+    else return .error ("unbound", "")
+  | .budgetExhausted _ => return .error ("out_of_fuel", "")
+  | .rejectedByConstraints | .terminated [] | .suspended [] =>
+    return .error ("rejected_by_constraints", "")
+
+/-- Resolve all nested `{"box": {"mode": ..., "place": ..., "linear": ..., "affine": ..., "term": ...}}`
+subtrees bottom-up across the live cluster, enforcing `ModalSystem.spatialMode_box_discipline`:
+- `place: "mobile"` — pure portable evaluation (forbids pinned handlers and nested pinned/quorum places).
+- `place: "local"` — current node (default).
+- `place: {"at": "<name>"}` — executes on the named cluster peer (`Cluster.remoteEval`) and returns a mobile value.
+- `place: {"quorum": k}` — evaluates across this node and peers in parallel, succeeding iff `≥ k` replicas agree. -/
+partial def Instance.resolveSpatialBoxes (inst : Instance)
+    (callerId callerLogin : String) (callerAdmin : Bool) (permits : List String → Bool)
+    (goal : String) (outerMode : Fos.Core.Finite.EvalMode) (outerPlace : Eval.PlaceSpec)
+    (fuel : Nat) (overrideVars : Option (List (List String × Fos.Core.Finite.FNode))) :
+    Lean.Json → IO (Except (String × String) Lean.Json)
+  | .arr xs => do
+    let mut out : Array Lean.Json := #[]
+    for x in xs do
+      match ← inst.resolveSpatialBoxes callerId callerLogin callerAdmin permits goal outerMode outerPlace fuel overrideVars x with
+      | .ok v => out := out.push v
+      | .error e => return .error e
+    return .ok (.arr out)
+  | j@(.obj kvs) =>
+    match kvs.toList with
+    | [("quote", _)] | [("ref", _)] => return .ok j
+    | [("box", boxSpec)] => do
+      let innerMode ← match boxSpec.getObjVal? "mode" with
+        | .error _ | .ok .null => pure outerMode
+        | .ok (.str s) =>
+          match Eval.parseEvalMode s with
+          | .ok m => pure m
+          | .error msg => return .error ("invalid_term", msg)
+        | .ok _ => return .error ("invalid_term", "box mode must be a string")
+      unless Eval.allowBoxMode outerMode innerMode do
+        return .error ("mode_escalation", "inner modal box cannot widen outer evaluation mode")
+      let innerPlace ← match boxSpec.getObjVal? "place" with
+        | .error _ | .ok .null => pure outerPlace
+        | .ok pj =>
+          match Eval.parsePlaceSpec pj with
+          | .ok ps => pure ps
+          | .error msg => return .error ("invalid_term", msg)
+      if outerPlace == .mobile && innerPlace != .mobile then
+        return .error ("place_violation", "mobile box cannot nest a pinned or quorum place")
+      let innerLin : List (List String) ← match boxSpec.getObjVal? "linear" with
+        | .error _ | .ok .null => pure []
+        | .ok lv =>
+          match fromJson? (α := List (List String)) lv with
+          | .ok ps => pure ps
+          | .error _ => return .error ("invalid_term", "box linear must be a list of paths")
+      let innerAff : List (List String) ← match boxSpec.getObjVal? "affine" with
+        | .error _ | .ok .null => pure []
+        | .ok av =>
+          match fromJson? (α := List (List String)) av with
+          | .ok ps => pure ps
+          | .error _ => return .error ("invalid_term", "box affine must be a list of paths")
+      let innerTerm := (boxSpec.getObjVal? "term").toOption.getD .null
+      let innerFuel := (boxSpec.getObjValAs? Nat "fuel").toOption.getD fuel
+      let res ← match innerPlace with
+        | .mobile =>
+          inst.evalBoxLocally callerId callerLogin callerAdmin permits goal false innerMode innerLin innerAff innerTerm innerFuel overrideVars
+        | .local_ =>
+          inst.evalBoxLocally callerId callerLogin callerAdmin permits goal true innerMode innerLin innerAff innerTerm innerFuel overrideVars
+        | .atPlace target => do
+          let selfPlace ← inst.selfPlace.get
+          if target == selfPlace then
+            inst.evalBoxLocally callerId callerLogin callerAdmin permits goal true innerMode innerLin innerAff innerTerm innerFuel overrideVars
+          else
+            let mut portOpt := (← inst.peerPlaces.get)[target]?
+            if portOpt.isNone then
+              inst.discoverPeers
+              portOpt := (← inst.peerPlaces.get)[target]?
+            match portOpt with
+            | none => pure (.error ("unknown_place", s!"unknown cluster place '{target}'"))
+            | some peerPort =>
+              match ← Cluster.remoteEval inst.cluster peerPort callerId callerLogin callerAdmin true
+                  innerTerm (Eval.evalModeName innerMode) innerLin innerAff innerFuel with
+              | .ok v => pure (.ok v)
+              | .error reason => pure (.error (reason, s!"remote place '{target}' failed: {reason}"))
+        | .quorum k => do
+          let localRes ← inst.evalBoxLocally callerId callerLogin callerAdmin permits goal false innerMode innerLin innerAff innerTerm innerFuel overrideVars
+          let peerTasks ← inst.cluster.peers.mapM fun peerPort =>
+            IO.asTask (prio := .dedicated) do
+              Cluster.remoteEval inst.cluster peerPort callerId callerLogin callerAdmin false
+                innerTerm (Eval.evalModeName innerMode) innerLin innerAff innerFuel
+          let mut okValues : List Lean.Json := []
+          let mut placeViolations : Nat := 0
+          match localRes with
+          | .ok v => okValues := v :: okValues
+          | .error (r, _) => if r == "place_violation" then placeViolations := placeViolations + 1
+          for t in peerTasks do
+            match t.get with
+            | .ok (.ok v) => okValues := v :: okValues
+            | .ok (.error r) => if r == "place_violation" then placeViolations := placeViolations + 1
+            | .error _ => pure ()
+          -- Count agreeing canonical JSON outputs across replicas.
+          let mut counts : Std.HashMap String (Lean.Json × Nat) := {}
+          for v in okValues do
+            let ck := canonical v
+            let n := (counts[ck]?.map (·.2)).getD 0
+            counts := counts.insert ck (v, n + 1)
+          let winner := counts.toList.find? fun (_, (_, n)) => n ≥ k
+          match winner with
+          | some (_, (v, _)) => pure (.ok v)
+          | none =>
+            if okValues.isEmpty && placeViolations > 0 then
+              pure (.error ("place_violation", "quorum box cannot invoke pinned handlers"))
+            else
+              pure (.error ("no_quorum", s!"quorum({k}) not reached"))
+      match res with
+      | .ok v => return .ok (Lean.Json.mkObj [("quote", v)])
+      | .error e => return .error e
+    | fields => do
+      let mut out : List (String × Lean.Json) := []
+      for (k, v) in fields do
+        match ← inst.resolveSpatialBoxes callerId callerLogin callerAdmin permits goal outerMode outerPlace fuel overrideVars v with
+        | .ok v' => out := out ++ [(k, v')]
+        | .error e => return .error e
+      return .ok (Lean.Json.mkObj out)
+  | other => return .ok other
+end
 
 /-- Evaluate a term among the variables the asker can see. Supports optional `mode`
-(`opaque` / `structural` / `workspace`), `linear`, and `affine` resource constraints. Where
-the term refers to a capability a connection answers for, contracts, readiness, permissions,
-and linear multiplicity are checked BEFORE invoking the handler. -/
+(`opaque` / `structural` / `workspace`), `linear`, `affine`, and spatial modal boxes
+(`place: "mobile" | "local" | {"at": "<place>"} | {"quorum": k}`). Where the term refers
+to a capability a connection answers for, contracts, readiness, permissions, and linear
+multiplicity are checked BEFORE invoking the handler. -/
 def Instance.eval (inst : Instance) (conn : Conn) (actor : Actor) (goalPath : List String)
     (goal : String) (args : Lean.Json) : IO (Array Lean.Json) := do
   let rawTerm := (args.getObjVal? "term").toOption.getD .null
@@ -1286,125 +1504,128 @@ def Instance.eval (inst : Instance) (conn : Conn) (actor : Actor) (goalPath : Li
   let boxed := Eval.hasBox rawTerm
   let outerMode := modeOpt.getD .structural
   let boxFuel := (args.getObjValAs? Nat "fuel").toOption.getD Eval.maxFuel
-  let resolvedTermJson ← if boxed then
-      match Eval.evalBoxes outerMode variables boxFuel rawTerm with
-      | .error msg =>
-        if msg.startsWith "mode_escalation" then
-          return ← inst.refuse goalPath goal "mode_escalation" msg
-        else if msg == "out_of_fuel" then
-          return ← inst.refuse goalPath goal "out_of_fuel"
-        else
-          return ← inst.refuse goalPath goal "invalid_term" msg
-      | .ok none => return ← inst.refuse goalPath goal "rejected_by_constraints"
-      | .ok (some j) => pure j
-    else pure rawTerm
-  let term ← match Eval.nodeOf resolvedTermJson with
-    | .ok term => pure term
-    | .error message => return ← inst.refuse goalPath goal "invalid_term" message
-  let fuel := (args.getObjValAs? Nat "fuel").toOption.getD ((Eval.refsIn term).length + 1)
-  let useModal := boxed || modeOpt.isSome || !reqLinear.isEmpty || !reqAffine.isEmpty
-  let checkExpected := fun (values : List Fos.Core.Finite.FNode) (frames : List Fos.Core.Finite.FNode) =>
-    match expectedTypeOpt with
-    | none => true
-    | some spec =>
-      values.all fun v =>
-        match DepCheck.checkValue spec frames (Eval.show_ v) with
-        | .ok true => true
-        | _ => false
-  let finish := fun (bound : List (List String × Fos.Core.Finite.FNode))
-      (extraLinear : List (List String)) (ansFrames : List Fos.Core.Finite.FNode) => do
-    let allLinear := (reqLinear ++ extraLinear).eraseDups
-    if useModal || !allLinear.isEmpty then
-      let mode := modeOpt.getD .structural
-      match Eval.evaluateModal mode bound allLinear reqAffine term fuel with
-      | .terminated values =>
-        unless checkExpected values ansFrames do
-          return ← inst.refuse goalPath goal "type_error" "continuation result failed dependent type check"
-        inst.done goalPath goal (Lean.Json.mkObj
-          [("status", "terminated"), ("values", Lean.Json.arr (values.map Eval.show_).toArray)])
-      | .suspended values =>
-        let left := (values.flatMap Eval.refsIn).eraseDups
-        if mode == .opaqueLookup then
+  let runAfterBoxes (resolvedTermJson : Lean.Json) : IO (Array Lean.Json) := do
+    let term ← match Eval.nodeOf resolvedTermJson with
+      | .ok term => pure term
+      | .error message => return ← inst.refuse goalPath goal "invalid_term" message
+    let fuel := (args.getObjValAs? Nat "fuel").toOption.getD ((Eval.refsIn term).length + 1)
+    let useModal := boxed || modeOpt.isSome || !reqLinear.isEmpty || !reqAffine.isEmpty
+    let checkExpected := fun (values : List Fos.Core.Finite.FNode) (frames : List Fos.Core.Finite.FNode) =>
+      match expectedTypeOpt with
+      | none => true
+      | some spec =>
+        values.all fun v =>
+          match DepCheck.checkValue spec frames (Eval.show_ v) with
+          | .ok true => true
+          | _ => false
+    let finish := fun (bound : List (List String × Fos.Core.Finite.FNode))
+        (extraLinear : List (List String)) (ansFrames : List Fos.Core.Finite.FNode) => do
+      let allLinear := (reqLinear ++ extraLinear).eraseDups
+      if useModal || !allLinear.isEmpty then
+        let mode := modeOpt.getD .structural
+        match Eval.evaluateModal mode bound allLinear reqAffine term fuel with
+        | .terminated values =>
           unless checkExpected values ansFrames do
             return ← inst.refuse goalPath goal "type_error" "continuation result failed dependent type check"
           inst.done goalPath goal (Lean.Json.mkObj
-            [("status", "suspended"), ("values", Lean.Json.arr (values.map Eval.show_).toArray),
-             ("unbound", toJson left)])
-        else
-          inst.refuse goalPath goal "unbound" (toJson left)
-      | .budgetExhausted _ => inst.refuse goalPath goal "out_of_fuel"
-      | .rejectedByConstraints => inst.refuse goalPath goal "rejected_by_constraints"
-    else
-      let values := Eval.evaluate bound term fuel
-      if values.isEmpty then return ← inst.refuse goalPath goal "out_of_fuel"
-      let left := (values.flatMap Eval.refsIn).eraseDups
-      unless left.isEmpty do return ← inst.refuse goalPath goal "unbound" (toJson left)
-      unless checkExpected values ansFrames do
-        return ← inst.refuse goalPath goal "type_error" "continuation result failed dependent type check"
-      inst.done goalPath goal (Lean.Json.mkObj [("values", Lean.Json.arr (values.map Eval.show_).toArray)])
-  -- In opaque mode, do not descend into subterms to trigger handlers unless the whole term is a ref.
-  let rawLeft :=
-    if modeOpt == some .opaqueLookup then
-      match Eval.evaluateModal .opaqueLookup variables [] [] term fuel with
-      | .terminated vs | .suspended vs | .budgetExhausted vs => vs.flatMap Eval.refsIn
-      | .rejectedByConstraints => []
-    else
-      (Eval.evaluate variables term fuel).flatMap Eval.refsIn
-  let left := rawLeft.eraseDups
-  -- What the asker cannot see is, to them, not bound.
-  let handled := left.filterMap fun p =>
-    if see p then (facts[capKey p]?).bind fun f => f.conn.map fun c => (f, c) else none
-  if handled.isEmpty || handled.length != left.length then return ← finish variables [] []
-  let mut linearHandlers : List (List String) := []
-  for (f, _) in handled do
-    unless mayInvoke groups facts actor.admin actor.id actor.login f.path && actor.permits ("cap" :: f.path) do
-      return ← inst.refuse goalPath goal "forbidden" (toJson f.path)
-    if (f.manifest.getObjValAs? Bool "readOnly").toOption == some true then
-      return ← inst.refuse goalPath goal "read_only" (toJson f.path)
-    unless f.ready do return ← inst.refuse goalPath goal "not_ready" (factJson facts see f)
-    -- Check input contract before invoking any effect handler.
-    if let some inputs := fieldsIn f.manifest "inputs" then
-      if (DepCheck.checkContract [] inputs .null).isNone then
-        return ← inst.refuse goalPath goal "contract" (toJson f.path)
-    -- A linear effect handler may be referenced at most once in the term (no silent duplication).
-    let isLin := (f.manifest.getObjValAs? String "mode").toOption == some "linear" || reqLinear.contains f.path
-    if isLin then
-      if rawLeft.count f.path != 1 then
-        return ← inst.refuse goalPath goal "rejected_by_constraints" (toJson f.path)
-      linearHandlers := f.path :: linearHandlers
-    else if reqAffine.contains f.path then
-      if rawLeft.count f.path > 1 then
-        return ← inst.refuse goalPath goal "rejected_by_constraints" (toJson f.path)
-  -- If the continuation captures any linear variable or handler, handlers must resume it exact once.
-  let contIsLinear := !reqLinear.isEmpty || !linearHandlers.isEmpty
-  -- The answers come back on other connections, possibly this one, so the wait must not
-  -- hold this connection's reader. What follows runs when they have arrived.
-  discard <| IO.asTask (prio := .dedicated) do
-    let mut bound := variables
-    let mut ansRows : List (Fos.Core.Finite.FNode × Fos.Core.Finite.FNode) := []
-    let mut ansFrames : List Fos.Core.Finite.FNode := []
-    let mut failed : Option (Array Lean.Json) := none
-    for (f, handler) in handled do
-      match ← inst.ask actor.id actor.login goal f handler contIsLinear ansFrames with
-      | .ok value =>
-        -- Push the typed handler answer onto the continuation frame stack (`v :: fs`).
-        if let .ok typedV := DepCheck.typedNodeOf value then
-          ansFrames := typedV :: ansFrames
-          ansRows := (typedV, Data.enc (.str ("/".intercalate f.path))) :: ansRows
-        match Eval.dataNode value with
-        | .ok node => bound := (f.path, node) :: bound
-        | .error message =>
-          failed := some (← inst.refuse goalPath goal "invalid_answer" message)
+            [("status", "terminated"), ("values", Lean.Json.arr (values.map Eval.show_).toArray)])
+        | .suspended values =>
+          let left := (values.flatMap Eval.refsIn).eraseDups
+          if mode == .opaqueLookup then
+            unless checkExpected values ansFrames do
+              return ← inst.refuse goalPath goal "type_error" "continuation result failed dependent type check"
+            inst.done goalPath goal (Lean.Json.mkObj
+              [("status", "suspended"), ("values", Lean.Json.arr (values.map Eval.show_).toArray),
+               ("unbound", toJson left)])
+          else
+            inst.refuse goalPath goal "unbound" (toJson left)
+        | .budgetExhausted _ => inst.refuse goalPath goal "out_of_fuel"
+        | .rejectedByConstraints => inst.refuse goalPath goal "rejected_by_constraints"
+      else
+        let values := Eval.evaluate bound term fuel
+        if values.isEmpty then return ← inst.refuse goalPath goal "out_of_fuel"
+        let left := (values.flatMap Eval.refsIn).eraseDups
+        unless left.isEmpty do return ← inst.refuse goalPath goal "unbound" (toJson left)
+        unless checkExpected values ansFrames do
+          return ← inst.refuse goalPath goal "type_error" "continuation result failed dependent type check"
+        inst.done goalPath goal (Lean.Json.mkObj [("values", Lean.Json.arr (values.map Eval.show_).toArray)])
+    -- In opaque mode, do not descend into subterms to trigger handlers unless the whole term is a ref.
+    let rawLeft :=
+      if modeOpt == some .opaqueLookup then
+        match Eval.evaluateModal .opaqueLookup variables [] [] term fuel with
+        | .terminated vs | .suspended vs | .budgetExhausted vs => vs.flatMap Eval.refsIn
+        | .rejectedByConstraints => []
+      else
+        (Eval.evaluate variables term fuel).flatMap Eval.refsIn
+    let left := rawLeft.eraseDups
+    -- What the asker cannot see is, to them, not bound.
+    let handled := left.filterMap fun p =>
+      if see p then (facts[capKey p]?).bind fun f => f.conn.map fun c => (f, c) else none
+    if handled.isEmpty || handled.length != left.length then return ← finish variables [] []
+    let mut linearHandlers : List (List String) := []
+    for (f, _) in handled do
+      unless mayInvoke groups facts actor.admin actor.id actor.login f.path && actor.permits ("cap" :: f.path) do
+        return ← inst.refuse goalPath goal "forbidden" (toJson f.path)
+      if (f.manifest.getObjValAs? Bool "readOnly").toOption == some true then
+        return ← inst.refuse goalPath goal "read_only" (toJson f.path)
+      unless f.ready do return ← inst.refuse goalPath goal "not_ready" (factJson facts see f)
+      -- Check input contract before invoking any effect handler.
+      if let some inputs := fieldsIn f.manifest "inputs" then
+        if (DepCheck.checkContract [] inputs .null).isNone then
+          return ← inst.refuse goalPath goal "contract" (toJson f.path)
+      -- A linear effect handler may be referenced at most once in the term (no silent duplication).
+      let isLin := (f.manifest.getObjValAs? String "mode").toOption == some "linear" || reqLinear.contains f.path
+      if isLin then
+        if rawLeft.count f.path != 1 then
+          return ← inst.refuse goalPath goal "rejected_by_constraints" (toJson f.path)
+        linearHandlers := f.path :: linearHandlers
+      else if reqAffine.contains f.path then
+        if rawLeft.count f.path > 1 then
+          return ← inst.refuse goalPath goal "rejected_by_constraints" (toJson f.path)
+    -- If the continuation captures any linear variable or handler, handlers must resume it exact once.
+    let contIsLinear := !reqLinear.isEmpty || !linearHandlers.isEmpty
+    -- The answers come back on other connections, possibly this one, so the wait must not
+    -- hold this connection's reader. What follows runs when they have arrived.
+    discard <| IO.asTask (prio := .dedicated) do
+      let mut bound := variables
+      let mut ansRows : List (Fos.Core.Finite.FNode × Fos.Core.Finite.FNode) := []
+      let mut ansFrames : List Fos.Core.Finite.FNode := []
+      let mut failed : Option (Array Lean.Json) := none
+      for (f, handler) in handled do
+        match ← inst.ask actor.id actor.login goal f handler contIsLinear ansFrames with
+        | .ok value =>
+          -- Push the typed handler answer onto the continuation frame stack (`v :: fs`).
+          if let .ok typedV := DepCheck.typedNodeOf value then
+            ansFrames := typedV :: ansFrames
+            ansRows := (typedV, Data.enc (.str ("/".intercalate f.path))) :: ansRows
+          match Eval.dataNode value with
+          | .ok node => bound := (f.path, node) :: bound
+          | .error message =>
+            failed := some (← inst.refuse goalPath goal "invalid_answer" message)
+            break
+        | .error reason =>
+          failed := some (← inst.refuse goalPath goal reason (toJson f.path))
           break
-      | .error reason =>
-        failed := some (← inst.refuse goalPath goal reason (toJson f.path))
-        break
-    let finalFrames :=
-      if ansRows.isEmpty then ansFrames
-      else Fos.Core.Finite.ofFRows ansRows :: ansFrames
-    for out in ← (match failed with | some out => pure out | none => finish bound linearHandlers finalFrames) do
-      conn.push out
-  return #[]
+      let finalFrames :=
+        if ansRows.isEmpty then ansFrames
+        else Fos.Core.Finite.ofFRows ansRows :: ansFrames
+      for out in ← (match failed with | some out => pure out | none => finish bound linearHandlers finalFrames) do
+        conn.push out
+    return #[]
+  if boxed then
+    -- Spatial boxes may perform remote RPCs or call handlers on this connection; run off `turn` & reader loop!
+    let varOverride := if within.isSome then some variables else none
+    discard <| IO.asTask (prio := .dedicated) do
+      match ← inst.resolveSpatialBoxes actor.id actor.login actor.admin actor.permits goal outerMode .local_ boxFuel varOverride rawTerm with
+      | .error (reason, detail) =>
+        let outs ← inst.refuse goalPath goal reason (if detail.isEmpty then .null else toJson detail)
+        for out in outs do conn.push out
+      | .ok resolvedJson =>
+        let outs ← runAfterBoxes resolvedJson
+        for out in outs do conn.push out
+    return #[]
+  else
+    runAfterBoxes rawTerm
 
 /-- All of it, or none of it: what is expected of variables is checked, and if it holds,
 every write, to variables and to the store, goes into one commit (atomically with `cc.moves`). -/
@@ -2302,6 +2523,28 @@ def Instance.handleReplicate (inst : Instance) (path : List String) (goal : Stri
     match ← inst.ask callerId callerLogin fgoal fact handler false [] fargs with
     | .ok val => inst.done path goal (Lean.Json.mkObj [("ok", true), ("value", val)])
     | .error reason => inst.done path goal (Lean.Json.mkObj [("ok", false), ("reason", reason)])
+  | "hello" =>
+    let peerPlace := (payload.getObjValAs? String "place").toOption.getD ""
+    let peerPort := ((payload.getObjValAs? Nat "port").toOption.getD 0).toUInt16
+    if !peerPlace.isEmpty && peerPort != 0 then
+      inst.peerPlaces.modify (·.insert peerPlace peerPort)
+    let selfPlace ← inst.selfPlace.get
+    let selfPort ← inst.selfPort.get
+    inst.done path goal (Lean.Json.mkObj [("ok", true), ("place", selfPlace), ("port", selfPort.toNat)])
+  | "eval_at" =>
+    let callerId := (payload.getObjValAs? String "callerId").toOption.getD ""
+    let callerLogin := (payload.getObjValAs? String "callerLogin").toOption.getD ""
+    let callerAdmin := (payload.getObjValAs? Bool "callerAdmin").toOption.getD false
+    let allowPinned := (payload.getObjValAs? Bool "allowPinned").toOption.getD false
+    let termJson := (payload.getObjVal? "term").toOption.getD .null
+    let modeStr := (payload.getObjValAs? String "mode").toOption.getD "structural"
+    let mode := (Eval.parseEvalMode modeStr).toOption.getD .structural
+    let lin := (payload.getObjValAs? (List (List String)) "linear").toOption.getD []
+    let aff := (payload.getObjValAs? (List (List String)) "affine").toOption.getD []
+    let fuel := (payload.getObjValAs? Nat "fuel").toOption.getD Eval.maxFuel
+    match ← inst.evalBoxLocally callerId callerLogin callerAdmin (fun _ => true) goal allowPinned mode lin aff termJson fuel none with
+    | .ok val => inst.done path goal (Lean.Json.mkObj [("ok", true), ("value", val)])
+    | .error (reason, _) => inst.done path goal (Lean.Json.mkObj [("ok", false), ("reason", reason)])
   | "catchup" =>
     let known := (payload.getObjValAs? (Array String) "known").toOption.getD #[]
     let knownSet := Std.HashSet.ofArray known
@@ -2453,12 +2696,16 @@ def serve (port : UInt16) (root : System.FilePath) : IO Unit := Async.block do
   let slots ← Semaphore.new 256
   let inst ← Instance.new root
   inst.selfPort.set port
+  let placeName := if inst.cluster.place.isEmpty then s!"node:{port}" else inst.cluster.place
+  inst.selfPlace.set placeName
   inst.loadFacts
   inst.refresh [] []
   unless inst.cluster.peers.isEmpty do
     discard <| IO.asTask (prio := .dedicated) do
+      inst.discoverPeers
       inst.catchUpFromPeers
       IO.sleep 400
+      inst.discoverPeers
       inst.catchUpFromPeers
   let next ← IO.mkRef 0
   IO.println s!"graphlang instance listening on {← listener.getSockName}"

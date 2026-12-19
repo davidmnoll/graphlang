@@ -6,7 +6,8 @@ GraphLang lets a single program combine **five orthogonal modality axes** on the
 |---|---|---|---|
 | **Substructural mode** | `linear` (exact once), `affine` (at most once), `relevant` (at least once), `persistent`/`unrestricted` (any #) | How many times a variable, capability, handler, or record field may be used | `Mesh/ModalSystem`, `Mesh/ModalDependent`, `Mesh/TypedHandler` |
 | **Evaluation mode** | `opaque` ⊑ `structural` ⊑ `workspace` | Whether a node is matched whole-object (`opaque`), reduced inside rows (`structural`), or executed as a rule workspace (`workspace`) | `Mesh/ModalSystem.ModalStep`, `Mesh/ModalPreservation` |
-| **Nested modal boxes** | `{"box": {"mode": ..., "linear": ..., "affine": ..., "term": ...}}` | Locally narrow evaluation mode (`workspace → structural → opaque`, never escalate) and scope linear/affine discharge inside a subexpression | `Mesh/ModalSystem.ModeTheory`, `Eval.evalBoxes` |
+| **Nested modal boxes** | `{"box": {"mode": ..., "place": ..., "linear": ..., "affine": ..., "term": ...}}` | Locally narrow evaluation mode (`workspace → structural → opaque`), scope linear/affine discharge, and select spatial locality (`mobile`, `local`, `{"at": place}`, `{"quorum": k}`) | `Mesh/ModalSystem.ModeTheory`, `Eval.evalBoxes`, `Node.resolveSpatialBoxes` |
+| **Spatial locality (`PlaceMode`)** | `"mobile"`, `"local"`, `{"at": "<place>"}`, `{"quorum": k}` | Control where a subcomputation executes (pure portable anywhere, pinned to a named machine, or agreed across `k` replicas) without leaking local handles across machines | `Mesh/ModalSystem.PlaceMode`, `Cluster.remoteEval` |
 | **Dependent type/contract gate** | `inputs`/`outcomes` telescopes, `outcomeType`, `expectedType` | Dependent modal type checking (`MDep.check`) on handler inputs, handler answers, and continuation results | `Mesh/ModalDependent`, `Mesh/ContractBridge`, `DepCheck` |
 | **Lifetime & Consensus** | `durable` vs `ephemeral` (leased/connection-bound); `quorum` (`1/1`, CFT majority, `n/n`) | Whether a binding survives restart and how many cluster replicas must agree | `Mesh/Group`, `Cluster.lean` |
 
@@ -127,11 +128,68 @@ Start 3 instances sharing an initialized `.pudding` account authority directory:
 export GRAPHLANG_CLUSTER_SECRET="your-shared-secret"
 export GRAPHLANG_QUORUM=2   # CFT majority over 3 nodes (or 3 for unanimity)
 
-GRAPHLANG_PORT=55461 GRAPHLANG_PEERS=55462,55463 graphlang-node &
-GRAPHLANG_PORT=55462 GRAPHLANG_PEERS=55461,55463 graphlang-node &
-GRAPHLANG_PORT=55463 GRAPHLANG_PEERS=55461,55462 graphlang-node &
+GRAPHLANG_PLACE=node1 GRAPHLANG_PORT=55461 GRAPHLANG_PEERS=55462,55463 graphlang-node &
+GRAPHLANG_PLACE=node2 GRAPHLANG_PORT=55462 GRAPHLANG_PEERS=55461,55463 graphlang-node &
+GRAPHLANG_PLACE=node3 GRAPHLANG_PORT=55463 GRAPHLANG_PEERS=55461,55462 graphlang-node &
 ```
 
 - Commits, durable variables/pools, chain heads, delegations/revocations, and live ephemeral capability presence replicate across peers automatically.
 - `sub/<scope>` and `sub/manifest/<prefix>` subscribers receive live push events regardless of which node originated the change.
 - Live capabilities on Peer 1 are queryable (`store/<scope>` with `"includeLive": true`) and invocable (`cap/<path>`) from clients connected to Peer 2.
+
+---
+
+## 4. Spatial Modalities in Practice (`place="mobile"` / `{"at": ...}` / `{"quorum": k}`)
+
+Remote execution is a first-class third modality axis (`SpatialGraphMode P = (StructuralRules × EvalMode) × PlaceMode P` in `formal/Graphlang/Mesh/ModalSystem.lean`), executed directly by `graphlang-node` and `graphlang.wasm`:
+
+```python
+import graphlang
+
+with graphlang.login(55461, "ada", "correct horse battery staple") as node1:
+    result = node1.eval_modal(
+        {
+            # Pure portable subcomputation: forbidden from touching pinned handlers
+            "portable": graphlang.box(
+                graphlang.ref("ada", "shared_tag"),
+                mode="structural",
+                place="mobile",
+            ),
+            # Runs on `node2`, invoking a live sensor handler pinned ONLY to `node2`,
+            # returning a mobile JSON value back to `node1`
+            "remote_sensor": graphlang.box(
+                graphlang.ref("ada", "node2_sensor"),
+                mode="structural",
+                place={"at": "node2"},
+            ),
+            # Evaluates across replicas in parallel and succeeds iff >= 2 agree
+            "agreed": graphlang.box(
+                graphlang.ref("ada", "shared_tag"),
+                mode="structural",
+                place={"quorum": 2},
+            ),
+        },
+        mode="structural",
+    )
+```
+
+### Spatial safety enforced at runtime (matching `spatialMode_box_discipline`)
+- `place="mobile"` (and standalone `graphlang.wasm`) refuses pinned handlers and nested `{"at": ...}` / `{"quorum": k}` boxes with `place_violation`.
+- `place={"at": "node1"}` refuses handlers pinned to a *different* machine (`node2`) with `place_violation` — crossing machines requires an explicit `{"at": "node2"}` box that ships mobile JSON.
+- `place={"quorum": k}` refuses pinned single-node handlers (`place_violation`) and refuses minority partitions (`no_quorum`).
+
+---
+
+## 5. Architecture: Lean 4 Core vs Thin Client Drivers
+
+Everything in GraphLang's core is written in **Lean 4** (zero core logic is in Python):
+
+| Layer | Implementation | Role |
+|---|---|---|
+| Kernel, modalities, proofs | `formal/` (**Lean 4**) | 5-rule modal kernel, `ModalSystem` (`PlaceMode`), `ModalDependent`, `Group`, zero `sorry`/axioms |
+| Sorted-set Merkle filestore | `engine/` (**Lean 4** + tiny `file.c`) | Persistent `.pudding/store.pudding` log, SQL/Datalog/row queries, atomic transactions |
+| Live node & cluster server | `server/` (**Lean 4**) | `graphlang-node` binary: TCP/WebSocket protocol, `MDep.check`, 2PC quorum replication, spatial RPCs |
+| Standalone WASM evaluator | `wasm/` (**Lean 4 → C → Emscripten**) | `graphlang.wasm` pure mobile evaluator |
+| Client drivers | `drivers/python`, `drivers/ts`, `drivers/rust`, `server/GraphlangServer/Client.lean` | Thin wire clients connecting over TCP/WebSocket to `graphlang-node` (which owns the on-disk filestore) |
+
+From Lean itself, you can either connect to a running `graphlang-node` via `GraphlangServer.Client`, or embed `GraphlangEngine` directly against a local `.pudding` filestore with no network hop.
