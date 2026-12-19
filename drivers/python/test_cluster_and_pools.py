@@ -39,6 +39,7 @@ def start_node(binary, root, port, peer_ports, quorum=2):
         GRAPHLANG_PEERS=",".join(str(p) for p in peer_ports),
         GRAPHLANG_QUORUM=str(quorum),
         GRAPHLANG_CLUSTER_SECRET=CLUSTER_SECRET,
+        GRAPHLANG_PREPARE_TTL_MS="500",
     )
     proc = subprocess.Popen([binary], cwd=root, env=env, stdout=subprocess.DEVNULL)
     deadline = time.monotonic() + 5.0
@@ -125,6 +126,47 @@ def main(binary):
             )
             assert n2.step("cap").step("ada").step("last_slot").get()["balance"] == 1
             assert n3.step("cap").step("ada").step("last_slot").get()["balance"] == 1
+
+            # 2b. Cross-node ephemeral capability presence & invocation forwarding!
+            ephem_conn = graphlang.connect(PORTS[0], token)
+            ephem_conn.step("cap").step("ada").step("remote_echo").serve(
+                lambda args, caller: {"echo": args.get("msg"), "via": caller["login"]},
+                manifest={"stream": {"kind": "cues", "direction": "recv"}},
+            )
+            wait_until(
+                lambda: any(
+                    isinstance(e, dict) and e.get("path") == ["ada", "remote_echo"]
+                    and e.get("fact") and e["fact"].get("online") is True
+                    for e in n2_facts
+                ),
+                msg=f"Node 2 did not receive live remote presence from Node 1: {n2_facts}",
+            )
+            # Rider on Node 2 invokes handler hosted on Node 1!
+            fwd_res = n2.step("cap").step("ada").step("remote_echo").read({"msg": "hello-across-nodes"})
+            assert fwd_res == [{"echo": "hello-across-nodes", "via": "ada"}], fwd_res
+            # Closing handler on Node 1 withdraws presence on Node 2
+            ephem_conn.close()
+            wait_until(
+                lambda: any(
+                    isinstance(e, dict) and e.get("path") == ["ada", "remote_echo"] and e.get("fact") is None
+                    for e in n2_facts
+                ),
+                msg="Node 2 did not receive remote withdrawal after Node 1 handler closed",
+            )
+
+            # 2c. Cross-node delegation revocation (revoke on Node 1 -> immediately revoked on Node 2!)
+            del_key = graphlang.Key.generate(os.path.join(base_dir, "del_key"))
+            del_chain = n1.delegate(del_key.public, [{"path": ["cap", "ada", "**"]}], seconds=3600)
+            with graphlang.signed(PORTS[1], del_chain, del_key) as delegated_n2:
+                assert delegated_n2.step("cap").step("ada").step("last_slot").get()["balance"] == 1
+            n1.revoke_step(del_chain["steps"][0]["id"])
+            try:
+                with graphlang.signed(PORTS[1], del_chain, del_key) as revoked_n2:
+                    revoked_n2.step("cap").step("ada").step("last_slot").get()
+                raise AssertionError("revoked delegation still worked on peer Node 2!")
+            except graphlang.Refused as e:
+                assert e.reason == "forbidden", e.reason
+
             sub2.cancel()
             sub3.cancel()
             fsub2.cancel()

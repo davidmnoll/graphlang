@@ -36,7 +36,7 @@ def parsePathsField (request : Json) (key : String) : Except String (Option (Lis
 
 def run (input : String) : Except String Json := do
   let request ← Json.parse input
-  let term ← nodeOf ((request.getObjVal? "term").toOption.getD .null)
+  let rawTerm := (request.getObjVal? "term").toOption.getD .null
   let entries := match request.getObjVal? "bound" with
     | .ok (.arr xs) => xs.toList
     | _ => []
@@ -44,22 +44,34 @@ def run (input : String) : Except String Json := do
     let path ← entry.getObjValAs? (List String) "path"
     let value ← dataNode ((entry.getObjVal? "value").toOption.getD .null)
     return (path, value)
-  let fuel := (request.getObjValAs? Nat "fuel").toOption.getD ((refsIn term).length + 1)
   let modeOpt ← match request.getObjVal? "mode" with
     | .error _ => pure none
-    | .ok (.str s) => pure (some (← parseMode s))
+    | .ok (.str s) => pure (some (← parseEvalMode s))
     | .ok _ => throw "mode must be a string (opaque, structural, or workspace)"
   let linearOpt ← parsePathsField request "linear"
   let affineOpt ← parsePathsField request "affine"
-  if modeOpt.isNone && linearOpt.isNone && affineOpt.isNone then
+  let boxed := hasBox rawTerm
+  let outerMode := modeOpt.getD .structural
+  let initialFuel := (request.getObjValAs? Nat "fuel").toOption.getD maxFuel
+  let resolvedJson ← if boxed then
+      match ← evalBoxes outerMode bound initialFuel rawTerm with
+      | none =>
+        return Json.mkObj [
+          ("status", Json.str "rejectedByConstraints"),
+          ("values", Json.arr #[]),
+          ("unbound", Json.arr #[])]
+      | some j => pure j
+    else pure rawTerm
+  let term ← nodeOf resolvedJson
+  let fuel := (request.getObjValAs? Nat "fuel").toOption.getD ((refsIn term).length + 1)
+  if !boxed && modeOpt.isNone && linearOpt.isNone && affineOpt.isNone then
     let values := evaluate bound term fuel
     let left := (values.flatMap refsIn).eraseDups
     return Json.mkObj [("values", Json.arr (values.map show_).toArray), ("unbound", toJson left)]
   else
-    let mode := modeOpt.getD .structural
     let lin := linearOpt.getD []
     let aff := affineOpt.getD []
-    let (status, values) := match evaluateModal mode bound lin aff term fuel with
+    let (status, values) := match evaluateModal outerMode bound lin aff term fuel with
       | .terminated vs => ("terminated", vs)
       | .suspended vs => ("suspended", vs)
       | .budgetExhausted vs => ("budgetExhausted", vs)

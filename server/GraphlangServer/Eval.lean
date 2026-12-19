@@ -110,7 +110,7 @@ partial def jsonOf? (n : FNode) : Option Lean.Json := do
       let [(k, v)] := fRows f | none
       some (← strOf? k, ← jsonOf? v)
     -- Data that looks like one of the special forms is shown quoted, so it reads back as data.
-    if fields.length == 1 && ["ref", "rows", "quote"].contains (fields.map (·.1)).head! then
+    if fields.length == 1 && ["ref", "rows", "quote", "box"].contains (fields.map (·.1)).head! then
       some (Lean.Json.mkObj [("quote", Lean.Json.mkObj fields)])
     else some (Lean.Json.mkObj fields)
   | 6 => do some (Lean.Json.mkObj [("ref", toJson (← pathOf? payload))])
@@ -198,5 +198,88 @@ def evaluateModal (mode : EvalMode) (bound : List (List String × FNode))
       .budgetExhausted (dedupFNodes (frontier.map Prod.fst))
     else
       .rejectedByConstraints
+
+/-! ### Nested runtime modal boxes (`ModalSystem.EvalModeOrder.theory.allowBox`) -/
+
+def parseEvalMode : String → Except String EvalMode
+  | "opaque" => pure .opaqueLookup
+  | "structural" => pure .structural
+  | "workspace" => pure (.workspace 1)
+  | other => throw s!"unknown evaluation mode: {other}"
+
+def evalModeRank : EvalMode → Nat
+  | .opaqueLookup => 0
+  | .structural => 1
+  | .workspace d => d + 1
+
+/-- Mirrors `Graphlang.Mesh.Modal.EvalModeOrder.theory.allowBox`: inner mode may narrow
+(`workspace → structural → opaque`), never escalate (`opaque ↛ structural/workspace`). -/
+def allowBoxMode (outer inner : EvalMode) : Bool :=
+  evalModeRank inner ≤ evalModeRank outer
+
+/-- Check whether a JSON term contains any nested `{"box": {...}}` modal boundaries. -/
+partial def hasBox : Lean.Json → Bool
+  | .arr xs => xs.any hasBox
+  | .obj kvs =>
+    match kvs.toList with
+    | [("box", _)] => true
+    | [("quote", _)] => false
+    | fields => fields.any fun (_, v) => hasBox v
+  | _ => false
+
+/-- Evaluate all nested `{"box": {"mode": ..., "linear": ..., "affine": ..., "term": ...}}`
+subtrees bottom-up, enforcing `allowBoxMode` (no mode escalation) and per-box substructural
+`linear`/`affine` resource bounds. Returns `.error msg` on invalid box or mode escalation,
+`.ok none` on resource constraint rejection, or `.ok (some reducedJson)` on success. -/
+partial def evalBoxes (outerMode : EvalMode) (bound : List (List String × FNode)) (fuel : Nat) :
+    Lean.Json → Except String (Option Lean.Json)
+  | .arr xs => do
+    let mut out : Array Lean.Json := #[]
+    for x in xs do
+      match ← evalBoxes outerMode bound fuel x with
+      | none => return none
+      | some v => out := out.push v
+    return some (.arr out)
+  | j@(.obj kvs) =>
+    match kvs.toList with
+    | [("quote", _)] | [("ref", _)] => return some j
+    | [("box", boxSpec)] => do
+      let innerMode ← match boxSpec.getObjVal? "mode" with
+        | .error _ | .ok .null => pure outerMode
+        | .ok (.str s) => parseEvalMode s
+        | .ok _ => throw "box mode must be a string (opaque, structural, or workspace)"
+      unless allowBoxMode outerMode innerMode do
+        throw "mode_escalation: inner modal box cannot widen outer evaluation mode"
+      let innerLin : List (List String) ← match boxSpec.getObjVal? "linear" with
+        | .error _ | .ok .null => pure []
+        | .ok lv => fromJson? lv
+      let innerAff : List (List String) ← match boxSpec.getObjVal? "affine" with
+        | .error _ | .ok .null => pure []
+        | .ok av => fromJson? av
+      let innerJson := (boxSpec.getObjVal? "term").toOption.getD .null
+      -- Recursively resolve any deeper boxes nested inside this box under `innerMode`
+      let some resolvedInner ← evalBoxes innerMode bound fuel innerJson | return none
+      let innerNode ← nodeOf resolvedInner
+      let innerFuel := (boxSpec.getObjValAs? Nat "fuel").toOption.getD (max fuel ((refsIn innerNode).length + 1))
+      match evaluateModal innerMode bound innerLin innerAff innerNode innerFuel with
+      | .terminated (v :: _) =>
+        -- Quote the resulting value so outer evaluation treats the sealed box output as data!
+        return some (Lean.Json.mkObj [("quote", show_ v)])
+      | .suspended (v :: _) =>
+        -- In opaque mode, a suspended nested structure is intentionally preserved as literal data!
+        if innerMode == .opaqueLookup then
+          return some (Lean.Json.mkObj [("quote", show_ v)])
+        else
+          return some (show_ v)
+      | .budgetExhausted _ => throw "out_of_fuel"
+      | .rejectedByConstraints | .terminated [] | .suspended [] => return none
+    | fields => do
+      let mut out : List (String × Lean.Json) := []
+      for (k, v) in fields do
+        match ← evalBoxes outerMode bound fuel v with
+        | none => return none
+        | some v' => out := out ++ [(k, v')]
+      return some (Lean.Json.mkObj out)
+  | other => return some other
 
 end Graphlang.Eval

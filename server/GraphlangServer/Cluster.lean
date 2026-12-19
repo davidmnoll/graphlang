@@ -50,6 +50,7 @@ structure Config where
   peers : List UInt16 := []
   quorum : Nat := 1
   secret : String := ""
+  prepareTtlMs : Nat := 5000
   deriving Inhabited
 
 private def parsePort (raw : String) : Option UInt16 := do
@@ -70,7 +71,8 @@ def Config.fromEnv : IO Config := do
   let defaultQuorum := if peers.isEmpty then 1 else total / 2 + 1
   let quorum := ((← IO.getEnv "GRAPHLANG_QUORUM").bind String.toNat?).getD defaultQuorum
   let secret := (← IO.getEnv "GRAPHLANG_CLUSTER_SECRET").getD ""
-  return { peers, quorum := max 1 quorum, secret }
+  let prepareTtlMs := ((← IO.getEnv "GRAPHLANG_PREPARE_TTL_MS").bind String.toNat?).getD 5000
+  return { peers, quorum := max 1 quorum, secret, prepareTtlMs := max 100 prepareTtlMs }
 
 /-- Send one `cap/replicate` RPC envelope to a peer over TCP, returning `some answerValue` or
 `none` if the peer is unreachable, refused, or timed out. -/
@@ -153,15 +155,63 @@ def applyPeers (cfg : Config) (entry : ReplicationEntry) : IO Nat := do
       acks := acks + 1
   return acks
 
-/-- Fetch missed `ReplicationEntry`s from a peer. -/
+/-- Fetch missed `ReplicationEntry`s, plus replicated `revoked` and `issued` delegation state,
+from a peer. -/
 def fetchCatchup (cfg : Config) (port : UInt16) (known : Array String) :
-    IO (Option (Array ReplicationEntry)) := do
+    IO (Option (Array ReplicationEntry × List String × List (String × String))) := do
   let payload := Json.mkObj [("known", toJson known)]
   match ← sendPeerRpc port cfg.secret "catchup" payload 2000 with
   | some val =>
-    match val.getObjValAs? (Array ReplicationEntry) "entries" with
-    | .ok entries => return some entries
-    | .error _ => return none
+    let entries := (val.getObjValAs? (Array ReplicationEntry) "entries").toOption.getD #[]
+    let revoked := (val.getObjValAs? (List String) "revoked").toOption.getD []
+    let issued := (val.getObjValAs? (List (String × String)) "issued").toOption.getD []
+    return some (entries, revoked, issued)
   | none => return none
+
+/-- Broadcast a delegation issuance or revocation (`kind = "issue" | "revoke"`) to all peers. -/
+def broadcastMeta (cfg : Config) (kind id owner : String) : IO Unit := do
+  if cfg.peers.isEmpty then return
+  let payload := Json.mkObj [("kind", toJson kind), ("id", toJson id), ("owner", toJson owner)]
+  let tasks ← cfg.peers.mapM fun port =>
+    IO.asTask (prio := .dedicated) do
+      discard <| sendPeerRpc port cfg.secret "meta" payload 1500
+  for t in tasks do
+    discard <| pure t.get
+
+/-- Broadcast an ephemeral live capability announcement or withdrawal to all peers. -/
+def broadcastPresence (cfg : Config) (action : String) (selfPort : UInt16)
+    (path : List String) (owner login : String) (manifest value : Json) : IO Unit := do
+  if cfg.peers.isEmpty || selfPort == 0 then return
+  let payload := Json.mkObj [
+    ("action", toJson action),
+    ("port", toJson selfPort.toNat),
+    ("path", toJson path),
+    ("owner", toJson owner),
+    ("login", toJson login),
+    ("manifest", manifest),
+    ("value", value)]
+  let tasks ← cfg.peers.mapM fun port =>
+    IO.asTask (prio := .dedicated) do
+      discard <| sendPeerRpc port cfg.secret "presence" payload 1000
+  for t in tasks do
+    discard <| pure t.get
+
+/-- Forward a `cap/<path>` invocation to the peer hosting the live connection-bound handler. -/
+def forwardInvoke (cfg : Config) (targetPort : UInt16) (goal : String)
+    (path : List String) (args : Json) (callerId callerLogin : String) :
+    IO (Except String Json) := do
+  let payload := Json.mkObj [
+    ("goal", toJson goal),
+    ("path", toJson path),
+    ("args", args),
+    ("callerId", toJson callerId),
+    ("callerLogin", toJson callerLogin)]
+  match ← sendPeerRpc targetPort cfg.secret "forward" payload 10000 with
+  | none => return .error "handler_gone"
+  | some val =>
+    if (val.getObjValAs? Bool "ok").toOption == some true then
+      return .ok ((val.getObjVal? "value").toOption.getD .null)
+    else
+      return .error ((val.getObjValAs? String "reason").toOption.getD "refused")
 
 end Graphlang.Cluster

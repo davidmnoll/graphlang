@@ -376,6 +376,52 @@ def test_effect_handler_and_modal_checks(ada):
     except graphlang.Refused as e:
         assert e.reason == "contract_broken", e.reason
 
+    # 9. Nested runtime modal boxes (`graphlang.box` / `ModalSystem.EvalModeOrder.allowBox`)
+    ada.step("cap").step("ada").step("secret_tok").bind("one-shot-key")
+    # 9a) Structural outer term with nested opaque box AND closed linear box!
+    boxed_res = ada.eval_modal(
+        {
+            "expanded": graphlang.ref("ada", "x"),
+            "kept_opaque": graphlang.box({"nested": graphlang.ref("ada", "x")}, mode="opaque"),
+            "sealed_secret": graphlang.box(
+                {"key": graphlang.ref("ada", "secret_tok")},
+                mode="structural",
+                linear=[["ada", "secret_tok"]],
+            ),
+        },
+        mode="structural",
+    )
+    assert boxed_res["status"] == "terminated", boxed_res
+    assert boxed_res["values"] == [{
+        "expanded": 42,
+        "kept_opaque": {"nested": {"quote": {"ref": ["ada", "x"]}}},
+        "sealed_secret": {"key": "one-shot-key"},
+    }], boxed_res
+
+    # 9b) Inner linear box duplicating its linear token is rejected
+    try:
+        ada.eval_modal(
+            graphlang.box(
+                [graphlang.ref("ada", "secret_tok"), graphlang.ref("ada", "secret_tok")],
+                mode="structural",
+                linear=[["ada", "secret_tok"]],
+            ),
+            mode="structural",
+        )
+        raise AssertionError("nested linear box duplicating token was accepted")
+    except graphlang.Refused as e:
+        assert e.reason == "rejected_by_constraints", e.reason
+
+    # 9c) Mode escalation (`structural` box inside `opaque` outer mode) is forbidden!
+    try:
+        ada.eval_modal(
+            graphlang.box(graphlang.ref("ada", "x"), mode="structural"),
+            mode="opaque",
+        )
+        raise AssertionError("mode escalation (structural inside opaque) was accepted")
+    except graphlang.Refused as e:
+        assert e.reason == "mode_escalation", e.reason
+
 
 def main(binary):
     root = tempfile.mkdtemp(prefix="graphlang-station-")

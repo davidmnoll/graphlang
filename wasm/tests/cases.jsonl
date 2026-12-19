@@ -19,3 +19,7 @@
 {"term": {"a": {"ref": ["x"]}}, "bound": [{"path": ["x"], "value": 3}], "mode": "opaque"}
 {"term": {"ref": ["x"]}, "bound": [{"path": ["x"], "value": 3}], "mode": "opaque"}
 {"term": {"a": {"ref": ["x"]}}, "bound": [{"path": ["x"], "value": 3}], "mode": "structural"}
+{"term": {"evaluated": {"ref": ["x"]}, "kept_opaque": {"box": {"mode": "opaque", "term": {"nested": {"ref": ["x"]}}}}}, "bound": [{"path": ["x"], "value": 42}], "mode": "structural"}
+{"term": {"public": {"ref": ["x"]}, "sealed": {"box": {"mode": "structural", "linear": [["tok"]], "term": {"used": {"ref": ["tok"]}}}}}, "bound": [{"path": ["x"], "value": 7}, {"path": ["tok"], "value": "once"}], "mode": "structural"}
+{"term": {"sealed": {"box": {"mode": "structural", "linear": [["tok"]], "term": [{"ref": ["tok"]}, {"ref": ["tok"]}]}}}, "bound": [{"path": ["tok"], "value": "once"}], "mode": "structural"}
+{"term": {"box": {"mode": "structural", "term": {"ref": ["x"]}}}, "bound": [{"path": ["x"], "value": 1}], "mode": "opaque"}

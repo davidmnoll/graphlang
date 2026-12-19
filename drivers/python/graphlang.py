@@ -889,6 +889,20 @@ def ref(*path):
     return {"ref": [str(p) for p in path]}
 
 
+def box(term, mode=None, linear=None, affine=None):
+    """A nested modal boundary (`ModalSystem.Term.box`) inside a term given to `eval`.
+    `mode` may narrow (`workspace` -> `structural` -> `opaque`) and never escalate;
+    `linear`/`affine` scope substructural resources discharged inside the box."""
+    spec = {"term": term}
+    if mode is not None:
+        spec["mode"] = mode
+    if linear:
+        spec["linear"] = [list(p) for p in linear]
+    if affine:
+        spec["affine"] = [list(p) for p in affine]
+    return {"box": spec}
+
+
 def connect(port, token, host="127.0.0.1"):
     """A handle on the instance's root, for a token already in hand."""
     return Handle(Connection(port, host), token)
