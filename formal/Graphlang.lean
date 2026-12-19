@@ -62,10 +62,13 @@ import Graphlang.Mesh.Grant
 import Graphlang.Mesh.Handle
 import Graphlang.Mesh.Handler
 import Graphlang.Mesh.Modality
+import Graphlang.Mesh.Module
+import Graphlang.Mesh.Network
 import Graphlang.Mesh.Protocol
 import Graphlang.Mesh.Query
 import Graphlang.Mesh.Rows
 import Graphlang.Mesh.Stream
+import Graphlang.Mesh.Submission
 import Graphlang.Mesh.Occurrence
 import Graphlang.Mesh.Graph
 import Graphlang.Mesh.Types
