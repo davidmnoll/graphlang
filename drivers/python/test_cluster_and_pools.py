@@ -1,0 +1,270 @@
+"""Multi-instance quorum replication, cross-instance live subscriptions,
+linearizable pool concurrency stress tests, and hard-crash recovery tests.
+
+Usage: python3 test_cluster_and_pools.py PATH_TO_graphlang-node
+"""
+import concurrent.futures
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+import graphlang
+
+EMPTY = "0" * 64
+ANY = {"language": "type", "spec": {"shapes": ["any"], "refined": False}}
+PORTS = [55461, 55462, 55463]
+CLUSTER_SECRET = "cluster-test-shared-secret-2026"
+PW = "correct horse battery staple"
+
+
+def wait_until(pred, timeout=5.0, interval=0.05, msg="condition timed out"):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return
+        time.sleep(interval)
+    raise AssertionError(msg)
+
+
+def start_node(binary, root, port, peer_ports, quorum=2):
+    env = dict(
+        os.environ,
+        GRAPHLANG_PASSWORD=PW,
+        GRAPHLANG_PORT=str(port),
+        GRAPHLANG_PEERS=",".join(str(p) for p in peer_ports),
+        GRAPHLANG_QUORUM=str(quorum),
+        GRAPHLANG_CLUSTER_SECRET=CLUSTER_SECRET,
+    )
+    proc = subprocess.Popen([binary], cwd=root, env=env, stdout=subprocess.DEVNULL)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            with graphlang.login(port, "ada", PW) as h:
+                h.ping()
+                return proc
+        except Exception:
+            time.sleep(0.08)
+    proc.terminate()
+    raise RuntimeError(f"graphlang-node on port {port} did not become ready")
+
+
+def main(binary):
+    base_dir = tempfile.mkdtemp(prefix="graphlang-cluster-")
+    roots = [os.path.join(base_dir, f"node{i+1}") for i in range(3)]
+    for r in roots:
+        os.makedirs(r, exist_ok=True)
+
+    # Initialize account authority once on node1 (admin `ada` + 8 distinct customers `cust0`..`cust7`),
+    # then clone `.pudding` into node2 & node3 so all 3 cluster replicas share identical accounts & keys.
+    init_env = dict(os.environ, GRAPHLANG_PASSWORD=PW)
+    subprocess.run([binary, "add-admin", "ada"], cwd=roots[0], env=init_env, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([binary, "open"], cwd=roots[0], env=init_env, check=True, stdout=subprocess.DEVNULL)
+    token = subprocess.run(
+        [binary, "token", "ada"], cwd=roots[0], env=init_env, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    cust_tokens = []
+    for ci in range(8):
+        cname = f"cust{ci}"
+        subprocess.run([binary, "add-admin", cname], cwd=roots[0], env=init_env, check=True, stdout=subprocess.DEVNULL)
+        ctok = subprocess.run(
+            [binary, "token", cname], cwd=roots[0], env=init_env, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        cust_tokens.append(ctok)
+    for dst in roots[1:]:
+        shutil.copytree(os.path.join(roots[0], ".pudding"), os.path.join(dst, ".pudding"), dirs_exist_ok=True)
+
+    procs = [None, None, None]
+    try:
+        for i in range(3):
+            peers = [p for j, p in enumerate(PORTS) if j != i]
+            procs[i] = start_node(binary, roots[i], PORTS[i], peers, quorum=2)
+
+        with (
+            graphlang.connect(PORTS[0], token) as n1,
+            graphlang.connect(PORTS[1], token) as n2,
+            graphlang.connect(PORTS[2], token) as n3,
+        ):
+            # 1. Cross-instance commit replication & live sub/<scope> fanout
+            n2_events = []
+            n3_events = []
+            sub2 = n2.step("sub").step("public").subscribe(n2_events.append)
+            sub3 = n3.step("sub").step("public").subscribe(n3_events.append)
+            wait_until(lambda: len(n2_events) >= 1 and len(n3_events) >= 1, msg="initial sub handshake")
+            base_n2, base_n3 = len(n2_events), len(n3_events)
+
+            n1.step("commit").step("public").read({"transaction": {
+                "base": EMPTY, "message": "from node1",
+                "changes": [{"scope": "public", "add": ["from-node-1"], "remove": []}],
+            }})
+
+            wait_until(
+                lambda: len(n2_events) > base_n2 and len(n3_events) > base_n3,
+                msg=f"cross-instance sub fanout missed: n2={n2_events}, n3={n3_events}",
+            )
+            assert "from-node-1" in n2.step("store").step("public").read(ANY)[0]["rows"]
+            assert "from-node-1" in n3.step("store").step("public").read(ANY)[0]["rows"]
+
+            # 2. Cross-instance durable pool replication & live sub/manifest fanout
+            n2_facts = []
+            fsub2 = n2.step("sub").step("manifest").step("ada").subscribe(n2_facts.append)
+            wait_until(lambda: len(n2_facts) >= 1, msg="initial manifest sub handshake")
+
+            slot_pool_n1 = n1.step("cap").step("ada").step("last_slot")
+            slot_pool_n1.bind({"balance": 1}, manifest={"pool": True})
+            wait_until(
+                lambda: any(
+                    isinstance(e, dict) and e.get("path") == ["ada", "last_slot"]
+                    for e in n2_facts
+                ),
+                msg=f"cross-instance manifest sub missed pool bind: {n2_facts}",
+            )
+            assert n2.step("cap").step("ada").step("last_slot").get()["balance"] == 1
+            assert n3.step("cap").step("ada").step("last_slot").get()["balance"] == 1
+            sub2.cancel()
+            sub3.cancel()
+            fsub2.cancel()
+
+            # 3a. Linearizable last-slot booking race (8 distinct simultaneous customers across Node 1, 2, 3!)
+            barrier = threading.Barrier(8)
+
+            def race_last_slot(idx):
+                port = PORTS[idx % 3]
+                with graphlang.connect(port, cust_tokens[idx]) as c:
+                    barrier.wait()
+                    try:
+                        res = c.step("cap").step("ada").step("last_slot").reserve(1)
+                        return ("ok", res["lease"])
+                    except graphlang.Refused as e:
+                        return ("refused", e.reason)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                results = list(ex.map(race_last_slot, range(8)))
+            wins = [r for r in results if r[0] == "ok"]
+            losses = [r for r in results if r[0] == "refused"]
+            assert len(wins) == 1, f"expected strictly 1 winner on last slot, got {len(wins)}: {results}"
+            assert len(losses) == 7 and all(r[1] in ("insufficient", "conflict") for r in losses), losses
+            for idx, node in enumerate((n1, n2, n3), start=1):
+                st = node.step("cap").step("ada").step("last_slot").get()
+                assert (st["balance"], st["held"], st["spent"]) == (0, 1, 0), (f"node{idx}", st)
+
+            # 3b. Multi-slot concurrent booking race (8 distinct customers across all 3 replicas for 5 slots)
+            n1.step("cap").step("ada").step("five_slots").bind({"balance": 5}, manifest={"pool": True})
+            barrier2 = threading.Barrier(8)
+
+            def race_five(idx):
+                port = PORTS[idx % 3]
+                with graphlang.connect(port, cust_tokens[idx]) as c:
+                    barrier2.wait()
+                    for _ in range(10):
+                        try:
+                            res = c.step("cap").step("ada").step("five_slots").reserve(1)
+                            return ("ok", res["lease"])
+                        except graphlang.Refused as e:
+                            if e.reason == "conflict":
+                                time.sleep(0.03 * (1 + (idx % 3)))
+                                continue
+                            return ("refused", e.reason)
+                    return ("refused", "conflict")
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                results5 = list(ex.map(race_five, range(8)))
+            wins5 = [r for r in results5 if r[0] == "ok"]
+            assert len(wins5) == 5, f"expected strictly 5 winners for 5 slots, got {len(wins5)}: {results5}"
+            for idx, node in enumerate((n1, n2, n3), start=1):
+                st = node.step("cap").step("ada").step("five_slots").get()
+                assert (st["balance"], st["held"], st["spent"]) == (0, 5, 0), (f"node{idx}", st)
+
+            # 4. Payment callback retry after hard SIGKILL crash of Node 1 -> credited EXACT ONCE!
+            n1.step("cap").step("ada").step("wallet").bind({"balance": 0}, manifest={"pool": True})
+            raw1 = graphlang.Connection(PORTS[0])
+            wallet_path = ["cap", "ada", "wallet"]
+            chain_key = (tuple(wallet_path), token)
+            prev_before_deposit = raw1.heads.get(chain_key, graphlang.GENESIS)
+            deposit_body = {"deposit": 100}
+            dep_res = raw1.send(wallet_path, "goal", deposit_body, token)
+            assert dep_res[0]["balance"] == 100, dep_res
+            raw1.close()
+
+            # Hard-kill Node 1 immediately (SIGKILL)!
+            os.kill(procs[0].pid, signal.SIGKILL)
+            procs[0].wait(timeout=5)
+            procs[0] = None
+
+            # Client fails over to Node 2 and replays the EXACT SAME deposit envelope!
+            raw2 = graphlang.Connection(PORTS[1])
+            raw2.heads[chain_key] = prev_before_deposit
+            try:
+                raw2.send(wallet_path, "goal", deposit_body, token)
+                raise AssertionError("replayed wallet deposit was credited a second time after failover!")
+            except graphlang.Duplicate:
+                pass
+            finally:
+                raw2.close()
+            assert n2.step("cap").step("ada").step("wallet").get()["balance"] == 100
+            assert n3.step("cap").step("ada").step("wallet").get()["balance"] == 100
+
+            # 5. Quorum (2/3) continues while Node 1 is down; restarted Node 1 catches up!
+            head_n2 = n2.step("node").read()[0]["commit"]
+            n2.step("commit").step("public").read({"transaction": {
+                "base": head_n2, "message": "while node1 down",
+                "changes": [{"scope": "public", "add": ["while-node1-down"], "remove": []}],
+            }})
+            n2.step("cap").step("ada").step("wallet").deposit(25)
+            assert n2.step("cap").step("ada").step("wallet").get()["balance"] == 125
+            assert n3.step("cap").step("ada").step("wallet").get()["balance"] == 125
+
+            # Restart Node 1 -> automatic catchup from peers
+            procs[0] = start_node(binary, roots[0], PORTS[0], [PORTS[1], PORTS[2]], quorum=2)
+            with graphlang.connect(PORTS[0], token) as n1_restarted:
+                wait_until(
+                    lambda: "while-node1-down" in n1_restarted.step("store").step("public").read(ANY)[0]["rows"]
+                    and n1_restarted.step("cap").step("ada").step("wallet").get()["balance"] == 125,
+                    timeout=5.0,
+                    msg="restarted Node 1 failed to catch up missed commits & wallet deposit",
+                )
+
+                # 6. Minority partition safety: kill Node 2 & Node 3 -> Node 1 refuses writes with no_quorum!
+                for idx in (1, 2):
+                    os.kill(procs[idx].pid, signal.SIGKILL)
+                    procs[idx].wait(timeout=5)
+                    procs[idx] = None
+
+                head_iso = n1_restarted.step("node").read()[0]["commit"]
+                try:
+                    n1_restarted.step("commit").step("public").read({"transaction": {
+                        "base": head_iso, "message": "split brain attempt",
+                        "changes": [{"scope": "public", "add": ["split-brain"], "remove": []}],
+                    }})
+                    raise AssertionError("isolated minority node accepted store commit!")
+                except graphlang.Refused as e:
+                    assert e.reason == "no_quorum", e.reason
+
+                try:
+                    n1_restarted.step("cap").step("ada").step("wallet").deposit(999)
+                    raise AssertionError("isolated minority node accepted wallet deposit!")
+                except graphlang.Refused as e:
+                    assert e.reason == "no_quorum", e.reason
+
+                # Local state must be completely untouched by refused minority writes
+                assert "split-brain" not in n1_restarted.step("store").step("public").read(ANY)[0]["rows"]
+                assert n1_restarted.step("cap").step("ada").step("wallet").get()["balance"] == 125
+
+        print("cluster replication, cross-instance subs, pool concurrency & crash-recovery tests passed")
+    finally:
+        for p in procs:
+            if p is not None:
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+        shutil.rmtree(base_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

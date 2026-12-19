@@ -1,7 +1,8 @@
 # Consolidating fos, pudding and robo1 into graphlang
 
-Status on 2026-12-18. Nothing in fos, pudding or robo1 has been changed. The formalization
-is in [`formal/`](../formal/README.md); the Rust core in `rs/core` is still a stub.
+Status on 2026-12-19. Nothing in fos, pudding or robo1 has been changed. The formalization
+is in [`formal/`](../formal/README.md); the obsolete Rust core stub (`rs/`) has been removed
+in favor of compiling Lean directly to C and WebAssembly via Emscripten (`wasm/`).
 
 ## What the three projects share
 
@@ -40,8 +41,15 @@ The term model is the same in fos and graphlang, so the fos kernel is graphlang'
 | Goals and proofs, linear and persistent | `Mesh/Goal` | proved (new) |
 | Scopes, registration, dispatch | `Mesh/Handler` | proved (new) |
 | Query across peers | `Mesh/Query` | proved (new) |
-| Modalities | `Mesh/Modality` | proved (new) |
-| Identity-indexed contracts | `Mesh/Contract` | proved (new) |
+| Modalities, mode preorders, substructural discipline & `ModalStep` | `Mesh/Modality`, `Mesh/ModalSystem` | proved |
+| Executable modal function types & `ModalStep` subject reduction | `Mesh/ModalPreservation` | proved (zero `sorry`) |
+| Coinductive streams ↔ `Fos.ObservationModel` (`omega`) & productivity | `Mesh/Stream`, `Mesh/StreamObservation` | proved (zero `sorry`) |
+| Mesh protocols (grants, chains, streams, groups, modes) as kernel rows | `Mesh/KernelEncoding` | proved (zero `sorry`) |
+| Linear & modal dependent types | `Mesh/Linear`, `Mesh/ModalDependent` | proved |
+| Typed effect handlers & checked continuations | `Mesh/TypedHandler` | proved; wired into `server/` via `DepCheck` |
+| First-class groups, generalized quorums & client/server groups | `Mesh/Group`, `server/GraphlangServer/Cluster` | proved; 2-phase quorum replication + cross-instance `sub/` fanout running |
+| Unified lenses & storage-as-`Source` (`Kernel/Storage` ↔ `Store/Lens` ↔ `Store/Model`) | `Mesh/UnifiedStorage` | proved |
+| Identity-indexed contracts ↔ modal dependent types | `Mesh/Contract`, `Mesh/ContractBridge` | proved; unified into `DepCheck` (`MDep.check`) in `server/` |
 | Handles: one kind, reach and drop | `Mesh/Handle` | proved (new) |
 | Shared protocol: envelope, receiver, path conventions | `Mesh/Protocol` | proved (new); wire format in [`protocol.md`](./protocol.md) |
 
@@ -66,16 +74,47 @@ Three things to settle:
   the count (`canon_keyed`). fos's carry module (`Foundations/Carry`) gives the key its
   shape: `n` copies have the bit-path addresses `WAddr n`, and one more copy is a binary
   carry. `Mesh/Occurrence` ties the two together.
-  The copied code does not follow the rule yet: pudding's `Merkle.canonical` sorts but
-  keeps repeats, so node hashes will change; fos's `LawfulStore.get_put_self` and
-  `addrStore_preserves_multiplicity_and_shares` ask for the opposite; and fos's `FNode` is
-  an ordered list with repeats.
-- **Two store interfaces and two lens definitions** (`Store/Store`, `Store/Lens` from
-  pudding; `Kernel/Storage` from fos) now sit side by side.
-- **Consensus.** fos has proved quorum, Paxos and Byzantine quorum safety over rows
-  (`Kernel/Distributed`). Pudding has unanimous approval in Lean and group replication in
-  Python. Unanimity is the quorum of everyone, so pudding's rule should come out as a
-  special case, but nothing joins them yet.
+  The on-disk engine (`engine/GraphlangEngine/Log.lean`, `Log.putNode`) now writes through
+  `Mesh/Stored.setNodeOf`, collapsing exact duplicate `(Stored × Stored)` rows while
+  proving collision safety (`setNodeOf_mem_links`) and matching `setHash` under
+  collision-free hashing (`setNodeOf_hash_eq_setHash`).
+- **Sidecar metadata collapsed into atomic store commits (2026-12-19).** `.graphlang/chains.json`,
+  `.graphlang/delegations.json`, and `.graphlang/transactions.json` are no longer written.
+  Main-store commits (`commit/`, `cap/transaction`, `cap/transaction/close`, durable variable/pool
+  writes) atomically bundle the updated `graphlang.chains` head in the same `Repo.commit` via
+  `History.publish` `extraMoves`, closing the crash-before-persist double-execution window.
+  Non-head-advancing metadata (`graphlang.delegations`, `graphlang.transactions`, and chain heads
+  for non-committing durable messages) is committed to an internal sorted-set Merkle store
+  (`.pudding/meta`), with read-only fallback for legacy `.graphlang/*.json` files.
+- **Live capabilities queryable alongside stored scopes (2026-12-19).** `store/<scope>` queries
+  (`type`, `sql`, `datalog`) accept `"includeLive": true` to project visible live session
+  capabilities into `Capability.mk` values via `View.extend` (so a single Datalog/SQL query can
+  join stored routing rules with live connected sessions). `store/<scope>` also supports
+  `language: "facts"` and `language: "pointers"` with `"includeLive": true`.
+- **Multi-instance quorum replication & cross-instance subscriptions (2026-12-19).**
+  `server/GraphlangServer/Cluster.lean` and `Node.lean` (`cap/replicate`) wire `Mesh/Group`'s
+  threshold quorum policy (`GRAPHLANG_PEERS`, `GRAPHLANG_QUORUM`, `GRAPHLANG_CLUSTER_SECRET`)
+  into a 2-phase `prepare` → atomic local commit → `apply` protocol with startup `catchup`.
+  - Incoming replicated commits immediately fan out to live `sub/<scope>` and
+    `sub/manifest/<prefix>` subscribers on every replica.
+  - Replicated commits bundle `graphlang.chains` heads, so payment/deposit retries after a hard
+    leader crash (`SIGKILL`) are absorbed as `Duplicate` on failover replicas.
+  - Cross-replica pool/variable mutations verify canonical `expectFacts` under atomic `replTurn`
+    locks held until `inst.facts` updates, verified under multi-customer concurrent booking races
+    and minority partition `no_quorum` tests (`drivers/python/test_cluster_and_pools.py`).
+- **Two store interfaces and two lens definitions (joined 2026-12-19).** `Mesh/UnifiedStorage`
+  embeds `Kernel/Storage.LawfulLens` functorially into `Store/Lens.Lens` (`toPuddingLens_id`,
+  `toPuddingLens_comp`), lifts any `Kernel/Storage.GraphStore` snapshot to `Mesh/Source`
+  (`graphStoreSource`), proves both `GraphStore` writes and `PuddingDB.Log.Model` appends
+  preserve all existing `Source.Inhabits` typings, and connects `Model.Good` node hashes to
+  `Mesh/Stored.setHash`.
+- **Consensus and groups (joined 2026-12-19).** `Mesh/Group` states groups as `Source` nodes
+  and proves one generalized threshold quorum theorem (`group_quorum_agreement`), deriving
+  singleton authority (`n = 1, k = 1`), pudding unanimity (`k = n`, `unanimity_agreement`),
+  CFT majority (`2k > n`), and BFT supermajority (`n = 3f + 1, k = 2f + 1`) as corollaries.
+  Client/server is modeled as an asymmetric 2-role group (`clientServerGroup`) whose server
+  role can be upgraded to a replicated cluster without changing any client's permissions
+  (`upgrade_server_to_cluster_preserves_clients`).
 
 ## The three ways an application integrates
 
@@ -218,6 +257,6 @@ older experimental Lean project (Lean 4.23, Mathlib) and is untouched.
 2. Formalize robo1's `Run` state machine and leases; they are the largest requirement with
    no counterpart yet.
 3. Bring pudding's permission proofs across once their dependencies are separated.
-4. Rebuild `rs/core` against the formal definitions, with differential tests against Lean
-   as fos does for its Rust evaluator.
+4. Use the Lean → C → Emscripten WebAssembly build (`wasm/`) as the portable runtime first;
+   only introduce a separate Rust implementation later if lower-level runtime control is needed.
 5. Only then start moving the applications.

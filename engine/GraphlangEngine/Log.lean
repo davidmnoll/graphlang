@@ -1,5 +1,6 @@
 import GraphlangEngine.File
 import Graphlang.Store.Record
+import Graphlang.Mesh.Stored
 import Std.Data.HashMap
 
 /-! An append-only file of content-addressed nodes. Links are distances back in the file.
@@ -255,9 +256,10 @@ def Log.putAtom (log : Log) (a : Atom) : IO Stored := do
     return ⟨.at offset, h⟩
   return ⟨.at (← log.append h fun self => (Record.atom a).encode self), h⟩
 
-/-- Store a node once. `older` may suggest a node to fall back to, which never affects the hash. -/
+/-- Store a node once using the sorted-set row rule (`Mesh.Stored.setNodeOf`). `older` may
+suggest a node to fall back to, which never affects the hash. -/
 def Log.putNode (log : Log) (edges : List (Stored × Stored)) (older : Option Nat := none) : IO Stored := do
-  let (h, links) := nodeOf edges
+  let (h, links) := Graphlang.Mesh.Stored.setNodeOf edges
   if let some offset ← log.locate h then
     if (← log.atom? (.at offset)).isSome || (← log.node offset).edges != links then
       corrupt "two different values have the same hash"

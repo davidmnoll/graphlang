@@ -153,8 +153,12 @@ private def withLock (root : System.FilePath) (action : IO α) : IO α := do
   lock.lock
   try action finally lock.unlock
 
-/-- All publishers, embedded or remote, read the current version again under the same OS lock. -/
-def publish (root : System.FilePath) (author : String) (tx : Transaction) : IO (Except Rejection String) :=
+/-- All publishers, embedded or remote, read the current version again under the same OS lock.
+Optional `extraMoves` (server-internal atomic metadata such as chain heads) are applied against
+`head` in the exact same atomic `Repo.commit` without participating in user-level `base` conflict
+checks. -/
+def publish (root : System.FilePath) (author : String) (tx : Transaction)
+    (extraMoves : Array Move := #[]) : IO (Except Rejection String) :=
   withLock root do
     let head ← Version.current root
     let some base ← head.find? tx.base | return .error .unknownBase
@@ -163,10 +167,15 @@ def publish (root : System.FilePath) (author : String) (tx : Transaction) : IO (
     | .error (.invalid message) => return .error (.invalid message)
     | .error (.conflict scopes) => return .error (.conflict head.id scopes.toArray)
     | .ok (changes, moves) =>
-      if changes.isEmpty && moves.isEmpty then return .ok head.id
+      let mut extra : Array Move := #[]
+      for m in extraMoves do
+        let cur ← head.pointer? m.scope m.name
+        if cur != m.target then
+          extra := extra.push m
+      if changes.isEmpty && moves.isEmpty && extra.isEmpty then return .ok head.id
       -- The lock is still held, so this opens the version that the plan was made for.
       let log ← Log.open (currentPath root) (writable := true)
-      let commit ← Repo.commit log author tx.message changes.toArray moves.toArray (base.commit.map (·.link))
+      let commit ← Repo.commit log author tx.message changes.toArray (moves.toArray ++ extra) (base.commit.map (·.link))
       return .ok (hexId commit.hash)
 
 /-! ### graphlang: commits that are not the current version

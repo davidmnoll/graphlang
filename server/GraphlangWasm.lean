@@ -21,6 +21,19 @@ standing in the values, or `{"error": "…"}`.
 namespace Graphlang.Wasm
 open Lean Graphlang.Eval
 
+def parseMode : String → Except String Fos.Core.Finite.EvalMode
+  | "opaque" => pure .opaqueLookup
+  | "structural" => pure .structural
+  | "workspace" => pure (.workspace 1)
+  | other => throw s!"unknown evaluation mode: {other}"
+
+def parsePathsField (request : Json) (key : String) : Except String (Option (List (List String))) :=
+  match request.getObjVal? key with
+  | .error _ => pure none
+  | .ok j => do
+    let paths : List (List String) ← fromJson? j
+    return some paths
+
 def run (input : String) : Except String Json := do
   let request ← Json.parse input
   let term ← nodeOf ((request.getObjVal? "term").toOption.getD .null)
@@ -32,9 +45,31 @@ def run (input : String) : Except String Json := do
     let value ← dataNode ((entry.getObjVal? "value").toOption.getD .null)
     return (path, value)
   let fuel := (request.getObjValAs? Nat "fuel").toOption.getD ((refsIn term).length + 1)
-  let values := evaluate bound term fuel
-  let left := (values.flatMap refsIn).eraseDups
-  return Json.mkObj [("values", Json.arr (values.map show_).toArray), ("unbound", toJson left)]
+  let modeOpt ← match request.getObjVal? "mode" with
+    | .error _ => pure none
+    | .ok (.str s) => pure (some (← parseMode s))
+    | .ok _ => throw "mode must be a string (opaque, structural, or workspace)"
+  let linearOpt ← parsePathsField request "linear"
+  let affineOpt ← parsePathsField request "affine"
+  if modeOpt.isNone && linearOpt.isNone && affineOpt.isNone then
+    let values := evaluate bound term fuel
+    let left := (values.flatMap refsIn).eraseDups
+    return Json.mkObj [("values", Json.arr (values.map show_).toArray), ("unbound", toJson left)]
+  else
+    let mode := modeOpt.getD .structural
+    let lin := linearOpt.getD []
+    let aff := affineOpt.getD []
+    let (status, values) := match evaluateModal mode bound lin aff term fuel with
+      | .terminated vs => ("terminated", vs)
+      | .suspended vs => ("suspended", vs)
+      | .budgetExhausted vs => ("budgetExhausted", vs)
+      | .rejectedByConstraints => ("rejectedByConstraints", [])
+    let left := (values.flatMap refsIn).eraseDups
+    return Json.mkObj [
+      ("status", Json.str status),
+      ("values", Json.arr (values.map show_).toArray),
+      ("unbound", toJson left)
+    ]
 
 @[export graphlang_eval]
 def eval (input : String) : String :=

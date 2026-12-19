@@ -970,6 +970,18 @@ private theorem genOne : cls (.atState generator 1) = one := by
 theorem omega_row : Has omega one omega :=
   ⟨_,_,state_row.mpr ⟨0,1,2,rfl,rfl,rfl⟩,genOne,rfl⟩
 
+theorem omega_row_iff (l r : NodeClass) : Has omega l r ↔ l = one ∧ r = omega := by
+  constructor
+  · rintro ⟨_, _, row, rfl, rfl⟩
+    obtain ⟨i, u, v, h, rfl, rfl⟩ := state_row.mp row
+    cases i with
+    | zero =>
+      cases h
+      exact ⟨genOne, rfl⟩
+    | succ _ => cases h
+  · rintro ⟨rfl, rfl⟩
+    exact omega_row
+
 theorem omega_projection (n : Nat) : Projection model.toCoalgebra omega (List.replicate n true) omega := by
   induction n with
   | zero => exact .here _

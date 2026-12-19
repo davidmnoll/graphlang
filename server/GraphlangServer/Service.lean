@@ -41,12 +41,17 @@ private def query (role : Pudding.Auth.Role) (args : Lean.Json) (view : View) : 
 
 /-- Commit a transaction with permission to change every place it lands in. -/
 private def commitWith {σ : Type} {c : Pudding.Auth.Current σ} (root : System.FilePath) (tx : Transaction)
-    (permission : Pudding.Auth.CommitTo c (Pudding.Auth.placesOf tx)) : IO (Except Rejection String) :=
-  publish root permission.user tx
+    (permission : Pudding.Auth.CommitTo c (Pudding.Auth.placesOf tx))
+    (extraMoves : Array Repo.Move := #[]) : IO (Except Rejection String) :=
+  publish root permission.user tx extraMoves
 
 /-- Answer one request. Its token's authority is what the account may do now, narrowed by the token's
-grant if it is one; `grant` makes a narrower token, and `revoke` ends the one it is sent with. -/
-def handle (root : System.FilePath) (args : Lean.Json) : IO Lean.Json := do
+grant if it is one; `grant` makes a narrower token, and `revoke` ends the one it is sent with.
+Optional `extraMoves` are bundled atomically into `commit` (server-internal metadata such as chain
+heads), and optional `extraValues` are indexed into the query `View` via `View.extend` (e.g., live
+connected capability facts). -/
+def handle (root : System.FilePath) (args : Lean.Json)
+    (extraMoves : Array Repo.Move := #[]) (extraValues : Array Value := #[]) : IO Lean.Json := do
   let .ok op := args.getObjValAs? String "op" | return err "invalid_request"
   if op == "login" then
     let .ok name := args.getObjValAs? String "login" | return err "invalid_request"
@@ -91,7 +96,7 @@ def handle (root : System.FilePath) (args : Lean.Json) : IO Lean.Json := do
     return ← Pudding.Auth.reading root fun _ c => do
       let some current ← Pudding.Auth.authenticate root token (database := true) | return err "unauthorized"
       let some permission := c.commitTo? current.user.id current.limits (Pudding.Auth.placesOf tx) | return err "forbidden"
-      match ← commitWith root tx permission with
+      match ← commitWith root tx permission extraMoves with
       | .ok id => return Lean.Json.mkObj [("id", toJson id)]
       | .error .unknownBase => return err "unknown_base"
       | .error (.invalid msg) => return err "invalid_transaction" (toJson msg)
@@ -118,8 +123,10 @@ def handle (root : System.FilePath) (args : Lean.Json) : IO Lean.Json := do
   -- accounts as they are when it starts.
   let visible ← Pudding.Auth.reading root fun _ c => pure (c.visible actor.user.id actor.limits)
   -- graphlang: a request may narrow itself to one scope (`within`). It never widens what is visible.
+  -- Internal chain-head pointers (`graphlang.chains`) stay hidden from unscoped queries.
   let within := (args.getObjValAs? String "within").toOption
-  let visible := fun scope => visible scope && within.all (· == scope)
+  let visible := fun scope => visible scope && within.all (· == scope) &&
+    (scope != "graphlang.chains" || within == some "graphlang.chains")
   if op == "pointer" then
     let .ok scope := args.getObjValAs? String "scope" | return err "invalid_request"
     let .ok name := args.getObjValAs? String "name" | return err "invalid_request"
@@ -138,7 +145,8 @@ def handle (root : System.FilePath) (args : Lean.Json) : IO Lean.Json := do
     return Lean.Json.mkObj [("commit", toJson view)]
   if op == "query" then
     let rules ← Translate.rules version
-    let view := Translate.translated (← version.view visible) (rules.map (·.2))
+    let baseView := Translate.translated (← version.view visible) (rules.map (·.2))
+    let view := if extraValues.isEmpty then baseView else baseView.extend extraValues
     match ← query actor.user.role args view with
     | .ok result =>
       let result := result.setObjVal! "commit" (toJson id)

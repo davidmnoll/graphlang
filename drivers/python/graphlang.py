@@ -27,8 +27,8 @@ GENESIS = "sha256:" + hashlib.sha256(b"").hexdigest()
 MAX_FRAME = 16 * 1024 * 1024
 # Messages on these paths change nothing, so one that was absorbed as a duplicate after a
 # reconnect can simply be asked again.
-READS = ("store", "node")
-REPEATABLE = (["cap", "login"], ["cap", "session"])
+READS = ("store", "node", "sub")
+REPEATABLE = (["cap", "login"], ["cap", "session"], ["cap", "ping"], ["cap", "eval"])
 
 
 def canonical(value):
@@ -252,6 +252,26 @@ class Connection:
         self._served = {}      # capability path -> (function, manifest, token)
         self._flows = {}       # goal -> _Flow, for invocations being answered here
         self._closing = False
+        self._hb_stop = threading.Event()
+        self._hb_thread = None
+
+    def start_heartbeat(self, token, interval=1.0):
+        """Send periodic `cap/ping` goals so idle-timeout servers know this connection is alive."""
+        self.stop_heartbeat()
+        stop = threading.Event()
+        self._hb_stop = stop
+        def _loop():
+            while not stop.wait(interval) and not self._closing:
+                try:
+                    self.send(["cap", "ping"], "goal", None, token, timeout=max(2.0, interval * 2))
+                except Exception:
+                    pass
+        t = threading.Thread(target=_loop, daemon=True)
+        self._hb_thread = t
+        t.start()
+
+    def stop_heartbeat(self):
+        self._hb_stop.set()
 
     # -- the socket --------------------------------------------------------------------
 
@@ -264,6 +284,7 @@ class Connection:
 
     def close(self):
         self._closing = True
+        self._hb_stop.set()
         with self._state:
             if self.sock is not None:
                 try:
@@ -324,8 +345,13 @@ class Connection:
                         self._subs.pop(sub.goal, None)
                     self._subscribe(sub)
                 return
-            except (ConnectionError, OSError):
-                time.sleep(1)
+            except Refused as e:
+                if e.reason == "taken":
+                    time.sleep(0.2)
+                    continue
+                return
+            except (ConnectionError, OSError, TimeoutError):
+                time.sleep(0.3)
 
     def _dispatch(self, env):
         kind = env["path"][0]
@@ -366,7 +392,7 @@ class Connection:
         with self._state:
             return self._locks.setdefault(key, threading.Lock())
 
-    def _deliver(self, path, verb, body, auth, first_only=False, timeout=60):
+    def _deliver(self, path, verb, body, auth, first_only=False, timeout=60, repeatable=False):
         """Send one message on its chain. Returns (goal, replies)."""
         key = (tuple(path), auth)
         with self._chain(key):
@@ -426,15 +452,19 @@ class Connection:
                     raise Refused(reason, detail)
                 self.heads[key] = goal
                 if last["path"][0] == "end" and last["body"].get("duplicate"):
-                    if path[0] in READS or list(path) in REPEATABLE:
+                    self.heads[key] = last["body"].get("head", goal)
+                    if (repeatable
+                            or path[0] in READS
+                            or (path[0] == "manifest" and verb == "goal")
+                            or list(path) in REPEATABLE):
                         continue
                     raise Duplicate("/".join(path))
                 return goal, replies
         raise ConnectionError("could not deliver the message")
 
-    def send(self, path, verb, body, auth, timeout=60):
+    def send(self, path, verb, body, auth, timeout=60, repeatable=False):
         """Send one message and return its answers."""
-        _, replies = self._deliver(path, verb, body, auth, timeout=timeout)
+        _, replies = self._deliver(path, verb, body, auth, timeout=timeout, repeatable=repeatable)
         return [r["body"]["value"] for r in replies if r["path"][0] == "answer"]
 
     # -- subscriptions -----------------------------------------------------------------
@@ -715,7 +745,7 @@ class Handle:
 
     def get(self):
         """Under `cap/<name…>`: a variable's value. Refused as `unbound` if nothing is bound."""
-        return self.read()[0]
+        return self._connection.send(list(self.path), "goal", None, self._token, repeatable=True)[0]
 
     def set(self, value):
         """Under `cap/<name…>`: replace a variable's value. Needs the right to invoke it."""
@@ -763,16 +793,40 @@ class Handle:
         Handle(self._connection, self._token, ("manifest", "attach", scope, role, instance, login)).write(
             {"tombstone": True})
 
-    def eval(self, term, fuel=None):
+    def eval(self, term, fuel=None, mode=None, linear=None, affine=None, expected_type=None):
         """Evaluate a term on the instance, by fos's rules, among the variables this handle's
-        account can see. A term is JSON in which `ref("a", "b")` stands for the capability
-        at that path; each reference to a variable is replaced by its value. Returns the
-        values (usually one). A reference to a name nothing is bound to is refused as
-        `unbound`."""
+        account can see. Optional `mode` ("opaque", "structural", "workspace"), `linear`,
+        `affine`, and `expected_type` enforce modal and dependent type constraints."""
+        return self.eval_modal(
+            term, fuel=fuel, mode=mode, linear=linear, affine=affine, expected_type=expected_type
+        )["values"]
+
+    def eval_modal(self, term, fuel=None, mode=None, linear=None, affine=None, expected_type=None):
+        """Evaluate a term and return the full modal evaluation response (`values`, plus
+        `status` and `unbound` when modal/linear constraints are active)."""
         body = {"term": term}
         if fuel is not None:
             body["fuel"] = fuel
-        return Handle(self._connection, self._token, ("cap", "eval")).read(body)[0]["values"]
+        if mode is not None:
+            body["mode"] = mode
+        if linear is not None:
+            body["linear"] = [list(p) for p in linear]
+        if affine is not None:
+            body["affine"] = [list(p) for p in affine]
+        if expected_type is not None:
+            body["expectedType"] = expected_type
+        return Handle(self._connection, self._token, ("cap", "eval")).read(body)[0]
+
+    def ping(self):
+        """Lightweight liveness check (`cap/ping`) that refreshes server idle timers."""
+        return Handle(self._connection, self._token, ("cap", "ping")).read()[0]
+
+    def start_heartbeat(self, interval=1.0):
+        """Periodically send `cap/ping` on this handle's connection."""
+        self._connection.start_heartbeat(self._token, interval=interval)
+
+    def stop_heartbeat(self):
+        self._connection.stop_heartbeat()
 
     def begin(self):
         """Open a transaction. See `Transaction`."""

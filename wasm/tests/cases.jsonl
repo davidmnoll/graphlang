@@ -11,3 +11,11 @@
 {"term": 1.5}
 {"term": {"ref": "x"}}
 {"term": {"n": 123456789012345678901234567890}}
+{"term": {"a": {"ref": ["tok"]}}, "bound": [{"path": ["tok"], "value": "ok"}], "linear": [["tok"]]}
+{"term": {"a": 1}, "bound": [{"path": ["tok"], "value": "ok"}], "linear": [["tok"]]}
+{"term": [{"ref": ["tok"]}, {"ref": ["tok"]}], "bound": [{"path": ["tok"], "value": "ok"}], "linear": [["tok"]]}
+{"term": 1, "bound": [{"path": ["memo"], "value": "hi"}], "affine": [["memo"]]}
+{"term": [{"ref": ["memo"]}, {"ref": ["memo"]}], "bound": [{"path": ["memo"], "value": "hi"}], "affine": [["memo"]]}
+{"term": {"a": {"ref": ["x"]}}, "bound": [{"path": ["x"], "value": 3}], "mode": "opaque"}
+{"term": {"ref": ["x"]}, "bound": [{"path": ["x"], "value": 3}], "mode": "opaque"}
+{"term": {"a": {"ref": ["x"]}}, "bound": [{"path": ["x"], "value": 3}], "mode": "structural"}

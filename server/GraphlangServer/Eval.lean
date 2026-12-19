@@ -142,4 +142,61 @@ def maxFuel := 8
 def evaluate (bound : List (List String × FNode)) (term : FNode) (fuel : Nat) : List FNode :=
   evalTerminalValues 0 (min fuel maxFuel) noBudget (Data.environment bound) term
 
+/-- Outcome of modal and linear evaluation. -/
+inductive ModalOutcome where
+  | terminated (values : List FNode)
+  | suspended (values : List FNode)
+  | budgetExhausted (values : List FNode)
+  | rejectedByConstraints
+
+/-- The slot key recorded in `FHitEvent.slot` when the kernel hits `Data.name path`. -/
+def slotOfPath (path : List String) : FNode :=
+  let n := Data.name path
+  match decodeVarSlot n with
+  | some (_, s) => s
+  | none => n
+
+/-- Build a kernel `LinearPolicy` and lower-bound obligation list from linear (`= 1`) and
+affine (`≤ 1`) capability paths. -/
+def buildLinearPolicy (env : FNode) (linearPaths affinePaths : List (List String)) :
+    LinearPolicy × List (FNode × FNode) :=
+  let linSlots := linearPaths.map slotOfPath
+  let affSlots := affinePaths.map slotOfPath
+  let pol : LinearPolicy := fun e s =>
+    if e == env && linSlots.contains s then some ⟨1, some 1⟩
+    else if e == env && affSlots.contains s then some ⟨0, some 1⟩
+    else none
+  (pol, linSlots.map fun s => (env, s))
+
+/-- Evaluate a term under an explicit `EvalMode` (`opaqueLookup`, `structural`, `workspace d`)
+and exact-linearity / affine resource constraints. -/
+def evaluateModal (mode : EvalMode) (bound : List (List String × FNode))
+    (linearPaths affinePaths : List (List String)) (term : FNode) (fuel : Nat) : ModalOutcome :=
+  let env := Data.environment bound
+  let (pol, obs) := buildLinearPolicy env linearPaths affinePaths
+  match mode with
+  | .opaqueLookup =>
+    let steps := evalStepMode .opaqueLookup [] [] env term
+    let candidates := if steps.isEmpty then [(term, [])] else steps
+    let valid := candidates.filter fun w => checkUpperBounds pol w.2 && checkLowerBounds pol obs w.2
+    if valid.isEmpty then
+      .rejectedByConstraints
+    else
+      let vals := dedupFNodes (valid.map Prod.fst)
+      if vals.all (fun v => (refsIn v).isEmpty) then .terminated vals else .suspended vals
+  | .structural | .workspace _ =>
+    let d := match mode with | .workspace d => d | _ => 0
+    let (doneUpper, frontier) := evalLinearIncGo d pol env (min fuel maxFuel) term []
+    let validDone := doneUpper.filter fun w => checkLowerBounds pol obs w.2
+    let resolved := validDone.filter fun w => (refsIn w.1).isEmpty
+    let waiting := validDone.filter fun w => !(refsIn w.1).isEmpty
+    if !resolved.isEmpty then
+      .terminated (dedupFNodes (resolved.map Prod.fst))
+    else if !waiting.isEmpty then
+      .suspended (dedupFNodes (waiting.map Prod.fst))
+    else if !frontier.isEmpty then
+      .budgetExhausted (dedupFNodes (frontier.map Prod.fst))
+    else
+      .rejectedByConstraints
+
 end Graphlang.Eval

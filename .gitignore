@@ -34,7 +34,3 @@ compile_commands.json
 # Dependencies
 _deps/
 vcpkg_installed/
-
-# Rust
-rs/target/
-rs/cli/assets/

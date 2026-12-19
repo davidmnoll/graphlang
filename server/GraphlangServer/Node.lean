@@ -1,6 +1,8 @@
 import GraphlangServer.Service
 import GraphlangServer.Eval
+import GraphlangServer.DepCheck
 import GraphlangServer.Wire
+import GraphlangServer.Cluster
 import GraphlangEngine.Rows
 import GraphlangAccounts.Tokens
 import Graphlang.Mesh.Protocol
@@ -213,6 +215,9 @@ structure Pending where
   closed : Bool := false
   /-- What the arguments bound, and the fields every answer must then inhabit. -/
   contract : Option (Graphlang.Mesh.Env × List Field) := none
+  /-- Optional dependent modal outcome type (`MDep.check`) and call frame stack checked before
+  any handler answer reaches the asker or resumes a continuation. -/
+  depOutcome : Option (Lean.Json × List Fos.Core.Finite.FNode) := none
   /-- The linear goals the asker has put on the stream, if it counts answers: one for each
   answer asked for, discharged by the answer passed on (`Credit`). -/
   credit : Option Graphlang.Mesh.Credit := none
@@ -259,6 +264,7 @@ structure OpenTx where
 structure Instance where
   root : System.FilePath
   chains : Chains
+  chainSeqs : IO.Ref (Std.HashMap String Nat)
   disk : Std.Mutex Unit
   facts : IO.Ref (Std.HashMap String Fact)
   factSubs : IO.Ref (Array FactSub)
@@ -275,10 +281,32 @@ structure Instance where
   turn : Std.Mutex Unit
   /-- Transactions that have been opened and not yet closed or aborted. -/
   txs : IO.Ref (Std.HashMap String OpenTx)
+  /-- Cluster replication config (`GRAPHLANG_PEERS`, `GRAPHLANG_QUORUM`, `GRAPHLANG_CLUSTER_SECRET`). -/
+  cluster : Cluster.Config
+  /-- Replication entries already applied on this node (for idempotency and catchup). -/
+  replicated : IO.Ref (Std.HashSet String)
+  replLog : IO.Ref (Array Cluster.ReplicationEntry)
+  /-- In-flight 2-phase `prepare` locks (`factKey -> sourceId`) for cross-replica linearizability. -/
+  preparedLocks : IO.Ref (Std.HashMap String String)
+  /-- Separate lock for applying incoming peer replications (never deadlocks with `turn`). -/
+  replTurn : Std.Mutex Unit
 
-/-! ### Chains on disk -/
+/-! ### Instance metadata in the sorted-set Merkle store (no `.graphlang/*.json` sidecars) -/
 
+def chainsScope := "graphlang.chains"
+def delegationsScope := "graphlang.delegations"
+def txsScope := "graphlang.transactions"
+def replScope := "graphlang.repl"
+
+/-- Internal Pudding store for non-head-advancing instance metadata (`delegations`, `transactions`,
+and chain heads for non-committing durable messages). Main-store commits atomically bundle their
+chain-head update into `root`'s own `Repo.commit`. -/
+def metaRoot (root : System.FilePath) : System.FilePath := root / ".pudding" / "meta"
+
+-- Legacy read-only fallback paths for migrating pre-existing directories.
 def chainsFile (root : System.FilePath) := root / ".graphlang" / "chains.json"
+def delegationsFile (root : System.FilePath) := root / ".graphlang" / "delegations.json"
+def txsFile (root : System.FilePath) := root / ".graphlang" / "transactions.json"
 
 /-- How many hashes a chain remembers. An older resend is then reported as diverged and not
 as a duplicate; neither changes anything. -/
@@ -287,64 +315,163 @@ def seenLimit := 64
 /-- Reads and logins leave nothing that a resend could repeat or that is worth keeping. -/
 def durablePath : List String → Bool
   | "store" :: _ | "node" :: _ | "sub" :: _ => false
-  | ["cap", "login"] | ["cap", "register"] | ["cap", "session"] => false
+  | ["cap", "login"] | ["cap", "register"] | ["cap", "session"] | ["cap", "ping"] | ["cap", "replicate"] => false
   | _ => true
 
 def chainKey (writer : Nat) (path : List String) : String :=
   (if durablePath path then "d\n" else "m\n") ++ toString writer ++ "\n" ++ canonical (toJson path)
 
-def loadChains (root : System.FilePath) : IO (Std.HashMap String (ChainState String)) := do
-  unless ← (chainsFile root).pathExists do return {}
-  let .ok j := Lean.Json.parse (← IO.FS.readFile (chainsFile root))
-    | throw (IO.userError s!"{chainsFile root} is not JSON; move it aside to start with empty chains")
-  let .ok (entries : List (String × String × List String)) := fromJson? j
-    | throw (IO.userError s!"{chainsFile root} is not a chain table; move it aside to start with empty chains")
-  return entries.foldl (fun m (k, head, seen) => m.insert k ⟨head, seen⟩) {}
+def chainStored (st : ChainState String) (seq : Nat) : Value :=
+  Value.make "Graphlang.Chain.mk" #[
+    ("head", .str st.head),
+    ("seen", .seq (st.seen.map .str).toArray),
+    ("seq", .int seq)]
 
-def Instance.persist (inst : Instance) : IO Unit := inst.disk.atomically (m := IO) do
-  let entries := (← inst.chains.get).toList.filterMap fun (k, st) =>
-    if k.startsWith "d\n" then some (k, st.head, st.seen) else none
-  IO.FS.createDirAll (inst.root / ".graphlang")
-  let tmp := (chainsFile inst.root).withExtension "tmp"
-  IO.FS.writeFile tmp (toJson entries).compress
-  IO.FS.rename tmp (chainsFile inst.root)
+def chainOfStored : Value → Option (ChainState String × Nat)
+  | .ctor "Graphlang.Chain.mk" fields => do
+    let head ← match fields.find? (·.1 == "head") with | some (_, .str s) => some s | _ => none
+    let seen ← match fields.find? (·.1 == "seen") with
+      | some (_, .seq items) => items.toList.mapM fun | .str s => some s | _ => none
+      | _ => none
+    let seq := match fields.find? (·.1 == "seq") with
+      | some (_, .int n) => n.toNat
+      | _ => 0
+    return (⟨head, seen⟩, seq)
+  | _ => none
 
-def delegationsFile (root : System.FilePath) := root / ".graphlang" / "delegations.json"
-def txsFile (root : System.FilePath) := root / ".graphlang" / "transactions.json"
+def txStored (t : OpenTx) : Value :=
+  Value.make "Graphlang.OpenTx.mk" #[("json", .str (toJson t).compress)]
+
+def txOfStored : Value → Option OpenTx
+  | .ctor "Graphlang.OpenTx.mk" fields => do
+    let text ← match fields.find? (·.1 == "json") with | some (_, .str s) => some s | _ => none
+    let j ← (Lean.Json.parse text).toOption
+    (fromJson? j : Except String OpenTx).toOption
+  | _ => none
+
+def replStored (e : Cluster.ReplicationEntry) : Value :=
+  Value.make "Graphlang.Repl.mk" #[("json", .str (toJson e).compress)]
+
+def replOfStored : Value → Option Cluster.ReplicationEntry
+  | .ctor "Graphlang.Repl.mk" fields => do
+    let text ← match fields.find? (·.1 == "json") with | some (_, .str s) => some s | _ => none
+    let j ← (Lean.Json.parse text).toOption
+    (fromJson? j : Except String Cluster.ReplicationEntry).toOption
+  | _ => none
+
+private def padSeq (n : Nat) : String :=
+  let s := toString n
+  String.ofList (List.replicate (10 - min 10 s.length) '0') ++ s
+
+def loadRepl (root : System.FilePath) :
+    IO (Std.HashSet String × Array Cluster.ReplicationEntry) := do
+  let head ← History.Version.current (metaRoot root)
+  let mut seen : Std.HashSet String := {}
+  let mut entries : Array Cluster.ReplicationEntry := #[]
+  for (_, target) in ← head.pointersUnder replScope "" do
+    if let some e := replOfStored target.value then
+      seen := seen.insert e.sourceId
+      entries := entries.push e
+  return (seen, entries)
+
+/-- Atomic chain-head write obligation for the currently executing durable message.
+Every main-store or meta-store commit appends `moves` to its own `Repo.commit` and marks
+`committed := true`, closing the crash-before-persist double-execution window. -/
+structure ChainCommit where
+  moves : Array Repo.Move
+  committed : IO.Ref Bool
+
+def ChainCommit.none : IO ChainCommit := return ⟨#[], ← IO.mkRef true⟩
+def ChainCommit.mark (cc : ChainCommit) : IO Unit := cc.committed.set true
+
+def loadChains (root : System.FilePath) :
+    IO (Std.HashMap String (ChainState String) × Std.HashMap String Nat) := do
+  let mut chains : Std.HashMap String (ChainState String) := {}
+  let mut seqs : Std.HashMap String Nat := {}
+  let loadFrom := fun (r : System.FilePath) (preferTie : Bool)
+      (cs : Std.HashMap String (ChainState String)) (sq : Std.HashMap String Nat) => do
+    let mut cs := cs
+    let mut sq := sq
+    let head ← History.Version.current r
+    for (k, target) in ← head.pointersUnder chainsScope "" do
+      if let some (st, seq) := chainOfStored target.value then
+        let take := match sq[k]? with
+          | none => true
+          | some prevSeq => if preferTie then seq ≥ prevSeq else seq > prevSeq
+        if take then
+          cs := cs.insert k st
+          sq := sq.insert k seq
+    pure (cs, sq)
+  (chains, seqs) ← loadFrom (metaRoot root) false chains seqs
+  (chains, seqs) ← loadFrom root true chains seqs
+  if chains.isEmpty && (← (chainsFile root).pathExists) then
+    let .ok j := Lean.Json.parse (← IO.FS.readFile (chainsFile root))
+      | throw (IO.userError s!"{chainsFile root} is not JSON; move it aside to start with empty chains")
+    let .ok (entries : List (String × String × List String)) := fromJson? j
+      | throw (IO.userError s!"{chainsFile root} is not a chain table; move it aside to start with empty chains")
+    for (k, head, seen) in entries do
+      chains := chains.insert k ⟨head, seen⟩
+      seqs := seqs.insert k 0
+  return (chains, seqs)
 
 def loadTxs (root : System.FilePath) : IO (Std.HashMap String OpenTx) := do
-  unless ← (txsFile root).pathExists do return {}
-  let found := (Lean.Json.parse (← IO.FS.readFile (txsFile root)) >>= fromJson? : Except String (List OpenTx))
-  return (found.toOption.getD []).foldl (fun m t => m.insert t.id t) {}
+  let head ← History.Version.current (metaRoot root)
+  let mut txs : Std.HashMap String OpenTx := {}
+  for (_, target) in ← head.pointersUnder txsScope "" do
+    if let some t := txOfStored target.value then
+      txs := txs.insert t.id t
+  if txs.isEmpty && (← (txsFile root).pathExists) then
+    let found := (Lean.Json.parse (← IO.FS.readFile (txsFile root)) >>= fromJson? : Except String (List OpenTx))
+    for t in found.toOption.getD [] do
+      txs := txs.insert t.id t
+  return txs
+
+def loadDelegations (root : System.FilePath) : IO (List String × List (String × String)) := do
+  let head ← History.Version.current (metaRoot root)
+  let mut revoked : List String := []
+  let mut issued : List (String × String) := []
+  for (name, target) in ← head.pointersUnder delegationsScope "" do
+    if name.startsWith "revoked/" then
+      if let .str id := target.value then
+        unless revoked.contains id do revoked := id :: revoked
+    else if name.startsWith "issued/" then
+      if let .str owner := target.value then
+        issued := ((name.drop 7).toString, owner) :: issued
+  if revoked.isEmpty && issued.isEmpty && (← (delegationsFile root).pathExists) then
+    let j := (Lean.Json.parse (← IO.FS.readFile (delegationsFile root))).toOption.getD .null
+    return ((j.getObjValAs? (List String) "revoked").toOption.getD [],
+      (j.getObjValAs? (List (String × String)) "issued").toOption.getD [])
+  return (revoked, issued)
 
 def Instance.new (root : System.FilePath) : IO Instance := do
-  let (revoked, issued) ← do
-    if ← (delegationsFile root).pathExists then
-      let j := (Lean.Json.parse (← IO.FS.readFile (delegationsFile root))).toOption.getD .null
-      pure ((j.getObjValAs? (List String) "revoked").toOption.getD [],
-        (j.getObjValAs? (List (String × String)) "issued").toOption.getD [])
-    else pure ([], [])
-  return ⟨root, ← IO.mkRef (← loadChains root), ← Std.Mutex.new (), ← IO.mkRef {}, ← IO.mkRef #[],
+  let (chains, seqs) ← loadChains root
+  let (revoked, issued) ← loadDelegations root
+  let (replSeen, replEntries) ← loadRepl root
+  let cluster ← Cluster.Config.fromEnv
+  return ⟨root, ← IO.mkRef chains, ← IO.mkRef seqs, ← Std.Mutex.new (), ← IO.mkRef {}, ← IO.mkRef #[],
     ← IO.mkRef {}, ← IO.mkRef ⟨[], []⟩, ← IO.mkRef #[], ← IO.mkRef {}, ← IO.mkRef revoked,
     ← IO.mkRef (issued.foldl (fun m (k, v) => m.insert k v) {}), ← Std.Mutex.new (),
-    ← IO.mkRef (← loadTxs root)⟩
+    ← IO.mkRef (← loadTxs root), cluster, ← IO.mkRef replSeen, ← IO.mkRef replEntries,
+    ← IO.mkRef {}, ← Std.Mutex.new ()⟩
 
-def Instance.saveTxs (inst : Instance) : IO Unit := inst.disk.atomically (m := IO) do
-  IO.FS.createDirAll (inst.root / ".graphlang")
-  let tmp := (txsFile inst.root).withExtension "tmp"
-  IO.FS.writeFile tmp (toJson ((← inst.txs.get).toList.map (·.2))).compress
-  IO.FS.rename tmp (txsFile inst.root)
-
-def Instance.saveDelegations (inst : Instance) : IO Unit := inst.disk.atomically (m := IO) do
-  IO.FS.createDirAll (inst.root / ".graphlang")
-  let tmp := (delegationsFile inst.root).withExtension "tmp"
-  IO.FS.writeFile tmp (Lean.Json.mkObj [("revoked", toJson (← inst.revoked.get)),
-    ("issued", toJson (← inst.issued.get).toList)]).compress
-  IO.FS.rename tmp (delegationsFile inst.root)
+/-- Atomically commit metadata pointer moves (delegations, open transactions, or chain heads)
+into the internal sorted-set Merkle store `metaRoot`. -/
+def Instance.publishMeta (inst : Instance) (msg : String) (moves : Array Repo.Move) : IO Unit :=
+  inst.disk.atomically (m := IO) do
+    if moves.isEmpty then return
+    let target := metaRoot inst.root
+    for _ in [0:5] do
+      let head ← History.Version.current target
+      let tx : History.Transaction := { base := head.id, message := msg, changes := #[], moves := some #[] }
+      match ← History.publish target "graphlang" tx moves with
+      | .ok _ => return
+      | .error (.invalid message) => throw (IO.userError s!"could not persist instance metadata: {message}")
+      | .error _ => continue
+    throw (IO.userError "could not persist instance metadata: the store kept changing")
 
 /-! ### Rights -/
 
-def reservedCaps : List String := ["login", "register", "session", "group", "eval", "delegate", "transaction"]
+def reservedCaps : List String := ["login", "register", "session", "ping", "replicate", "group", "eval", "delegate", "transaction"]
 
 /-- What an account may send, before its token's caveats. Which places a commit may change
 is decided when the commit is made, from the transaction itself. A capability may be
@@ -537,22 +664,10 @@ def factJson (facts : Std.HashMap String Fact) (see : List String → Bool) (f :
     ("ready", f.ready), ("satisfied", toJson satisfied), ("missing", toJson missing),
     ("hidden", hidden.length), ("owner", f.login), ("online", f.conn.isSome)]
 
-/-! ### Contracts -/
+/-! ### Contracts (unified via `DepCheck.checkContract` / `MDep.check`) -/
 
-/-- A telescope in a manifest: each field is `[name, type, …earlier fields it is about]`. -/
-def fieldsIn (manifest : Lean.Json) (key : String) : Option (List Field) := do
-  let rows ← (manifest.getObjValAs? (List (List String)) key).toOption
-  rows.mapM fun row => match row with
-    | name :: type :: indices => some ⟨name, type, indices⟩
-    | _ => none
-
-/-- The values offered for a telescope: one `{type, id, indices}` under each field's name. -/
-def witnessesIn (fields : List Field) (offered : Lean.Json) : Option (List Witness) :=
-  fields.mapM fun f => do
-    let w ← (offered.getObjVal? f.name).toOption
-    let type ← (w.getObjValAs? String "type").toOption
-    let id ← (w.getObjValAs? String "id").toOption
-    some { type, id, indices := (w.getObjValAs? (List String) "indices").toOption.getD [] }
+def fieldsIn (manifest : Lean.Json) (key : String) : Option (List Field) :=
+  DepCheck.fieldsIn manifest key
 
 /-! ### Pools -/
 
@@ -619,8 +734,37 @@ def attachments (groups : Groups) (facts : Std.HashMap String Fact) : List Role.
     | ["attach", scope, role, inst, holder] => some ⟨holder, scope, role, inst⟩
     | _ => none
 
-/-- Names only an administrator may state under. -/
-def adminOnly : List String := ["role", "attach"]
+/-- Names only an administrator may state under (role definitions stay admin-only;
+`attach/<scope>/<role>/<inst>/<holder>` may also be stated/tombstoned by any account holding
+a role whose `exports` permit that `attach/...` path). -/
+def adminOnly : List String := ["role"]
+
+/-- Validate optional `mode` and `stream` fields on a capability manifest before binding it. -/
+def validManifest (m : Lean.Json) : Bool :=
+  let modeOk := match m.getObjVal? "mode" with
+    | .error _ => true
+    | .ok .null => true
+    | .ok (.str s) => s == "persistent" || s == "linear"
+    | .ok _ => false
+  let streamOk := match m.getObjVal? "stream" with
+    | .error _ => true
+    | .ok .null => true
+    | .ok s@(.obj _) =>
+      let kindOk := match s.getObjValAs? String "kind" with
+        | .ok k => !k.isEmpty
+        | .error _ => false
+      let dirOk := match s.getObjVal? "direction" with
+        | .error _ => true
+        | .ok .null => true
+        | .ok (.str d) => d == "send" || d == "recv" || d == "both"
+        | .ok _ => false
+      kindOk && dirOk
+    | .ok _ => false
+  let outcomeOk := match m.getObjVal? "outcomeType" with
+    | .error _ => true
+    | .ok .null => true
+    | .ok spec => DepCheck.validTypeSpec spec
+  modeOk && streamOk && outcomeOk
 
 /-- Who may send a goal to a capability. -/
 def mayInvoke (groups : Groups) (facts : Std.HashMap String Fact) (admin : Bool) (id login : String)
@@ -630,7 +774,7 @@ def mayInvoke (groups : Groups) (facts : Std.HashMap String Fact) (admin : Bool)
   let fact := facts[capKey path]?
   let named := ((fact.bind fun f => (f.manifest.getObjValAs? (List String) "grants").toOption).getD []).map
     fun g => if g.startsWith "role:" then (g.drop 5).toString else g
-  path == ["session"] || path == ["eval"] || path == ["delegate"] || path.head? == some "transaction" || path.head? == some "group" || admin || path.head?.any spaces.contains ||
+  path == ["session"] || path == ["ping"] || path == ["eval"] || path == ["delegate"] || path.head? == some "transaction" || path.head? == some "group" || admin || path.head?.any spaces.contains ||
     fact.any (·.owner == id) || named.contains "*" ||
     Role.mayAsk (roleDefs facts) (attachments groups facts) named login path
 
@@ -644,6 +788,8 @@ def mayDeclare (groups : Groups) (facts : Std.HashMap String Fact) (admin : Bool
     if reservedCaps.contains top then false
     else if admin then true
     else if adminOnly.contains top then false
+    else if top == "attach" then
+      Role.mayState (roleDefs facts) (attachments groups facts) login path
     else spaces.contains top || Role.mayState (roleDefs facts) (attachments groups facts) login path ||
       -- Below a capability one owns, where its manifest exports.
       (List.range path.length).any fun n => n > 0 &&
@@ -704,20 +850,123 @@ def Fact.ofStored : Value → Option Fact
              value := (j.getObjVal? "value").toOption.getD .null }
   | _ => none
 
-/-- Write a fact to the store, or remove it. -/
-def Instance.save (inst : Instance) (key : String) (fact : Option Fact) : IO Unit := do
+/-- Project a live capability `Fact` into a canonical `PuddingDB.Value` (`Capability.mk`) so
+`store/<scope>` queries (`type`, `sql`, `datalog` with `"includeLive": true`) can join stored
+objects with live connected session capabilities via `View.extend`. -/
+def factToValue (f : Fact) : Value :=
+  let stream := (f.manifest.getObjVal? "stream").toOption
+  let streamKind := (stream.bind fun s => (s.getObjValAs? String "kind").toOption).getD ""
+  let streamDir := (stream.bind fun s => (s.getObjValAs? String "direction").toOption).getD ""
+  let mode := (f.manifest.getObjValAs? String "mode").toOption.getD "persistent"
+  let boolVal (b : Bool) : Value := .ctor (if b then "Bool.true" else "Bool.false") #[]
+  Value.make "Capability.mk" #[
+    ("mode", .str mode),
+    ("online", boolVal f.conn.isSome),
+    ("owner", .str f.login),
+    ("path", .str ("/".intercalate f.path)),
+    ("ready", boolVal f.ready),
+    ("scope", .str (f.path.headD "")),
+    ("streamDirection", .str streamDir),
+    ("streamKind", .str streamKind),
+    ("variable", boolVal f.variable)]
+
+/-- Record a replicated entry durably in `metaRoot` for idempotency & peer catchup. -/
+def Instance.recordRepl (inst : Instance) (entry : Cluster.ReplicationEntry) : IO Unit := do
+  let added ← inst.replicated.modifyGet fun s =>
+    if s.contains entry.sourceId then (false, s) else (true, s.insert entry.sourceId)
+  unless added do return
+  let idx ← inst.replLog.modifyGet fun arr => (arr.size, arr.push entry)
+  inst.publishMeta ("repl " ++ padSeq idx) #[⟨replScope, padSeq idx, some { value := replStored entry }⟩]
+
+/-- Release any local 2-phase `prepare` locks held by `sourceId`. -/
+def Instance.quorumUnlock (inst : Instance) (sourceId : String) : IO Unit :=
+  inst.preparedLocks.modify fun m =>
+    m.toList.foldl (fun acc (k, v) => if v == sourceId then acc else acc.insert k v) {}
+
+/-- Phase 1 of 2-phase quorum replication (`Mesh.Group.group_quorum_agreement`):
+atomically verifies `expectFacts` and acquires local `preparedLocks` under `replTurn`, then
+collects `prepare` acks from peers. Returns `.error "conflict"` or `.error "no_quorum"` without
+modifying disk if quorum `k` cannot be reached. -/
+def Instance.quorumPrepare (inst : Instance) (entry : Cluster.ReplicationEntry) :
+    IO (Except String (List UInt16)) := do
+  if inst.cluster.peers.isEmpty || inst.cluster.quorum ≤ 1 then return .ok []
+  -- Atomically check `expectFacts` + acquire `preparedLocks` locally (brief lock, no network I/O)
+  let locked ← inst.replTurn.atomically (m := IO) do
+    let facts ← inst.facts.get
+    let mismatch := entry.expectFacts.any fun ef =>
+      (facts[ef.key]?.map fun f => canonical f.value) != (ef.expected.map canonical)
+    if mismatch then return false
+    inst.preparedLocks.modifyGet fun m =>
+      let clash := entry.expectFacts.any fun ef =>
+        match m[ef.key]? with
+        | some holder => holder != entry.sourceId
+        | none => false
+      if clash then (false, m)
+      else
+        let m' := entry.expectFacts.foldl (fun acc ef => acc.insert ef.key entry.sourceId) m
+        (true, m')
+  unless locked do return .error "conflict"
+  let (prepared, hadConflict) ← Cluster.preparePeers inst.cluster entry
+  if 1 + prepared.length < inst.cluster.quorum then
+    inst.replTurn.atomically (m := IO) (inst.quorumUnlock entry.sourceId)
+    Cluster.abortPeers inst.cluster prepared entry.sourceId
+    return .error (if hadConflict then "conflict" else "no_quorum")
+  return .ok prepared
+
+/-- Phase 2 of quorum replication: persist to local repl log, apply any local in-memory fact
+updates atomically with lock release, and push `apply` to peers. -/
+def Instance.quorumApply (inst : Instance) (entry : Cluster.ReplicationEntry)
+    (localUpdate : IO Unit := pure ()) : IO Unit := do
+  inst.replTurn.atomically (m := IO) do
+    localUpdate
+    inst.quorumUnlock entry.sourceId
+  if inst.cluster.peers.isEmpty then return
+  inst.recordRepl entry
+  discard <| Cluster.applyPeers inst.cluster entry
+
+/-- Write a fact to the store, or remove it, bundling `cc.moves` atomically in the same commit
+and replicating to quorum peers when clustered. Runs `localUpdate` atomically before releasing
+the local `preparedLocks` so no concurrent peer `prepare` can observe stale `inst.facts`. -/
+def Instance.save (inst : Instance) (key : String) (fact : Option Fact) (cc : ChainCommit)
+    (sourceId : String) (prevVal : Option Lean.Json := none)
+    (localUpdate : IO Unit := pure ()) : IO (Except String Unit) := do
+  let head0 ← History.Version.current inst.root
+  let existing0 ← head0.pointer? factsScope key
+  let target := fact.map fun f => ({ value := f.stored } : Repo.Target)
+  if existing0.map (·.value) == target.map (·.value) then
+    localUpdate
+    return .ok ()
+  let move : Repo.Move := ⟨factsScope, key, target⟩
+  let entry : Cluster.ReplicationEntry := {
+    sourceId, author := "graphlang", message := "capability " ++ key,
+    changes := #[], moves := #[move], chainMoves := cc.moves,
+    expectFacts := #[⟨key, prevVal⟩] }
+  let prepared ← match ← inst.quorumPrepare entry with
+    | .ok ps => pure ps
+    | .error reason => return .error reason
   for _ in [0:5] do
     let head ← History.Version.current inst.root
     let existing ← head.pointer? factsScope key
-    let target := fact.map fun f => ({ value := f.stored } : Repo.Target)
-    if existing.map (·.value) == target.map (·.value) then return
-    let move : Repo.Move := ⟨factsScope, key, target⟩
+    if existing.map (·.value) == target.map (·.value) then
+      inst.replTurn.atomically (m := IO) do
+        localUpdate
+        inst.quorumUnlock sourceId
+      Cluster.abortPeers inst.cluster prepared sourceId
+      return .ok ()
     let tx : History.Transaction :=
       { base := head.id, message := "capability " ++ key, changes := #[], moves := some #[move] }
-    match ← History.publish inst.root "graphlang" tx with
-    | .ok _ => return
-    | .error (.invalid message) => throw (IO.userError s!"could not keep a capability fact: {message}")
+    match ← History.publish inst.root "graphlang" tx cc.moves with
+    | .ok _ =>
+      cc.mark
+      inst.quorumApply entry localUpdate
+      return .ok ()
+    | .error (.invalid message) =>
+      inst.replTurn.atomically (m := IO) (inst.quorumUnlock sourceId)
+      Cluster.abortPeers inst.cluster prepared sourceId
+      throw (IO.userError s!"could not keep a capability fact: {message}")
     | .error _ => continue
+  inst.replTurn.atomically (m := IO) (inst.quorumUnlock sourceId)
+  Cluster.abortPeers inst.cluster prepared sourceId
   throw (IO.userError "could not keep a capability fact: the store kept changing")
 
 def Instance.loadFacts (inst : Instance) : IO Unit := do
@@ -789,15 +1038,16 @@ def Instance.txOf (inst : Instance) (actor : Actor) (body : Lean.Json) : IO (Exc
 
 /-- Make a commit at the end of an open transaction. It is checked and merged against the
 end of the line as any commit is against the current version, so whatever is wrong with it
-is known now. -/
-def Instance.stage (inst : Instance) (t : OpenTx) (author : String) (tx : History.Transaction) :
-    IO (Except History.Rejection OpenTx) := do
+is known now. Persists the updated `OpenTx` and `cc.moves` atomically in `metaRoot`. -/
+def Instance.stage (inst : Instance) (t : OpenTx) (author : String) (tx : History.Transaction)
+    (cc : ChainCommit) : IO (Except History.Rejection OpenTx) := do
   match ← History.stage inst.root author tx t.tipAt with
   | .error e => return .error e
   | .ok (tip, tipAt) =>
     let next := { t with tip, tipAt, commits := if tipAt == t.tipAt then t.commits else t.commits + 1 }
     inst.txs.modify (·.insert t.id next)
-    inst.saveTxs
+    inst.publishMeta ("tx stage " ++ t.id) (#[⟨txsScope, t.id, some { value := txStored next }⟩] ++ cc.moves)
+    cc.mark
     return .ok next
 
 def Instance.rejected (inst : Instance) (goalPath : List String) (goal : String) :
@@ -919,13 +1169,28 @@ def Instance.group (inst : Instance) (actor : Actor) (goalPath : List String) (g
       ("proposals", Lean.Json.arr proposals)])
   | _ => inst.refuse goalPath goal "unsupported"
 
-/-- Ask the connection that answers for a capability, and wait for its first answer. -/
-def Instance.ask (inst : Instance) (actor : Actor) (goal : String) (fact : Fact) (handler : Conn) :
+/-- Ask the connection that answers for a capability, checking inputs/outcomes contracts,
+dependent modal `outcomeType` (`MDep.check` at `callFrames`), and enforcing `mode: "linear"`
+(or linear continuation single-shot) discharge and clean `pending` cleanup on reply or timeout. -/
+def Instance.ask (inst : Instance) (actor : Actor) (goal : String) (fact : Fact) (handler : Conn)
+    (forceLinear : Bool := false) (callFrames : List Fos.Core.Finite.FNode := []) :
     IO (Except String Lean.Json) := do
+  let bound ← match fieldsIn fact.manifest "inputs" with
+    | none => pure (some [])
+    | some inputs => pure (DepCheck.checkContract [] inputs .null)
+  let some bound := bound | return .error "contract"
+  let contract := (fieldsIn fact.manifest "outcomes").map fun outcomes => (bound, outcomes)
+  let depOutcome := match fact.manifest.getObjVal? "outcomeType" with
+    | .ok .null | .error _ => none
+    | .ok spec => some (spec, callFrames)
+  let linear := forceLinear || (fact.manifest.getObjValAs? String "mode").toOption == some "linear"
   let inbox : Conn := ⟨0, ← Std.CloseableChannel.new⟩
   let id := hashOf (goal ++ "\n" ++ capKey fact.path).toUTF8
   let path := "cap" :: fact.path
-  inst.pending.modify (·.insert id { asker := inbox, askerPath := path, handler := handler.id, linear := false })
+  if linear then inst.board.modify fun b => ⟨id :: b.pending, []⟩
+  inst.pending.modify (·.insert id
+    { asker := inbox, askerPath := path, handler := handler.id, linear, contract, depOutcome,
+      handlerConn := some handler })
   handler.push (← inst.envelope path "goal" (Lean.Json.mkObj
     [("goal", id), ("from", Lean.Json.mkObj [("id", actor.id), ("login", actor.login)]), ("args", .null)]))
   -- Thirty seconds, in steps: a handler that never answers must not hold an evaluation forever.
@@ -934,20 +1199,56 @@ def Instance.ask (inst : Instance) (actor : Actor) (goal : String) (fact : Fact)
     | some reply =>
       let kind := ((reply.getObjValAs? (List String) "path").toOption.bind (·.head?)).getD ""
       let body := (reply.getObjVal? "body").toOption.getD .null
-      if kind == "answer" then return .ok ((body.getObjVal? "value").toOption.getD .null)
+      inst.pending.modify (·.erase id)
+      if linear then inst.board.modify fun b => ⟨b.pending.filter (· != id), []⟩
+      if kind == "answer" then
+        return .ok ((body.getObjVal? "value").toOption.getD .null)
       return .error ((body.getObjValAs? String "reason").toOption.getD "no_answer")
     | none => IO.sleep 20
   inst.pending.modify (·.erase id)
+  if linear then inst.board.modify fun b => ⟨b.pending.filter (· != id), []⟩
+  handler.push (← inst.finish path id)
   return .error "timeout"
 
-/-- Evaluate a term among the variables the asker can see. Where the term refers to a
-capability a connection answers for, that connection is asked and the evaluation continues
-with its answer: the rest of the evaluation is the continuation the capability is given. -/
+private def parseEvalMode : String → Except String Fos.Core.Finite.EvalMode
+  | "opaque" => pure .opaqueLookup
+  | "structural" => pure .structural
+  | "workspace" => pure (.workspace 1)
+  | other => throw s!"unknown evaluation mode: {other}"
+
+/-- Evaluate a term among the variables the asker can see. Supports optional `mode`
+(`opaque` / `structural` / `workspace`), `linear`, and `affine` resource constraints. Where
+the term refers to a capability a connection answers for, contracts, readiness, permissions,
+and linear multiplicity are checked BEFORE invoking the handler. -/
 def Instance.eval (inst : Instance) (conn : Conn) (actor : Actor) (goalPath : List String)
     (goal : String) (args : Lean.Json) : IO (Array Lean.Json) := do
   let term ← match Eval.nodeOf ((args.getObjVal? "term").toOption.getD .null) with
     | .ok term => pure term
     | .error message => return ← inst.refuse goalPath goal "invalid_term" message
+  let modeOpt ← match args.getObjVal? "mode" with
+    | .error _ => pure none
+    | .ok (.str s) =>
+      match parseEvalMode s with
+      | .ok m => pure (some m)
+      | .error msg => return ← inst.refuse goalPath goal "invalid_request" msg
+    | .ok _ => return ← inst.refuse goalPath goal "invalid_request" "mode must be a string"
+  let reqLinear : List (List String) ← match args.getObjVal? "linear" with
+    | .error _ => pure []
+    | .ok j =>
+      match fromJson? (α := List (List String)) j with
+      | .ok ps => pure ps
+      | .error _ => return ← inst.refuse goalPath goal "invalid_request" "linear must be a list of paths"
+  let reqAffine : List (List String) ← match args.getObjVal? "affine" with
+    | .error _ => pure []
+    | .ok j =>
+      match fromJson? (α := List (List String)) j with
+      | .ok ps => pure ps
+      | .error _ => return ← inst.refuse goalPath goal "invalid_request" "affine must be a list of paths"
+  let expectedTypeOpt : Option Lean.Json ← match args.getObjVal? "expectedType" with
+    | .error _ | .ok .null => pure none
+    | .ok spec =>
+      if DepCheck.validTypeSpec spec then pure (some spec)
+      else return ← inst.refuse goalPath goal "invalid_request" "invalid expectedType spec"
   let facts ← inst.facts.get
   let groups ← inst.groups
   let see := fun p => maySee groups facts actor.admin actor.id actor.login p && actor.permits ("cap" :: p)
@@ -965,44 +1266,114 @@ def Instance.eval (inst : Instance) (conn : Conn) (actor : Actor) (goalPath : Li
       (Eval.dataNode ((inTx.lookup key).getD f.value)).toOption.map fun v => (f.path, v)
     else none
   let fuel := (args.getObjValAs? Nat "fuel").toOption.getD ((Eval.refsIn term).length + 1)
-  let finish := fun (bound : List (List String × Fos.Core.Finite.FNode)) => do
-    let values := Eval.evaluate bound term fuel
-    if values.isEmpty then return ← inst.refuse goalPath goal "out_of_fuel"
-    let left := (values.flatMap Eval.refsIn).eraseDups
-    unless left.isEmpty do return ← inst.refuse goalPath goal "unbound" (toJson left)
-    inst.done goalPath goal (Lean.Json.mkObj [("values", Lean.Json.arr (values.map Eval.show_).toArray)])
-  -- What the variables alone leave: references to things a connection answers for, or to nothing.
-  let left := ((Eval.evaluate variables term fuel).flatMap Eval.refsIn).eraseDups
+  let useModal := modeOpt.isSome || !reqLinear.isEmpty || !reqAffine.isEmpty
+  let checkExpected := fun (values : List Fos.Core.Finite.FNode) (frames : List Fos.Core.Finite.FNode) =>
+    match expectedTypeOpt with
+    | none => true
+    | some spec =>
+      values.all fun v =>
+        match DepCheck.checkValue spec frames (Eval.show_ v) with
+        | .ok true => true
+        | _ => false
+  let finish := fun (bound : List (List String × Fos.Core.Finite.FNode))
+      (extraLinear : List (List String)) (ansFrames : List Fos.Core.Finite.FNode) => do
+    let allLinear := (reqLinear ++ extraLinear).eraseDups
+    if useModal || !allLinear.isEmpty then
+      let mode := modeOpt.getD .structural
+      match Eval.evaluateModal mode bound allLinear reqAffine term fuel with
+      | .terminated values =>
+        unless checkExpected values ansFrames do
+          return ← inst.refuse goalPath goal "type_error" "continuation result failed dependent type check"
+        inst.done goalPath goal (Lean.Json.mkObj
+          [("status", "terminated"), ("values", Lean.Json.arr (values.map Eval.show_).toArray)])
+      | .suspended values =>
+        let left := (values.flatMap Eval.refsIn).eraseDups
+        if mode == .opaqueLookup then
+          unless checkExpected values ansFrames do
+            return ← inst.refuse goalPath goal "type_error" "continuation result failed dependent type check"
+          inst.done goalPath goal (Lean.Json.mkObj
+            [("status", "suspended"), ("values", Lean.Json.arr (values.map Eval.show_).toArray),
+             ("unbound", toJson left)])
+        else
+          inst.refuse goalPath goal "unbound" (toJson left)
+      | .budgetExhausted _ => inst.refuse goalPath goal "out_of_fuel"
+      | .rejectedByConstraints => inst.refuse goalPath goal "rejected_by_constraints"
+    else
+      let values := Eval.evaluate bound term fuel
+      if values.isEmpty then return ← inst.refuse goalPath goal "out_of_fuel"
+      let left := (values.flatMap Eval.refsIn).eraseDups
+      unless left.isEmpty do return ← inst.refuse goalPath goal "unbound" (toJson left)
+      unless checkExpected values ansFrames do
+        return ← inst.refuse goalPath goal "type_error" "continuation result failed dependent type check"
+      inst.done goalPath goal (Lean.Json.mkObj [("values", Lean.Json.arr (values.map Eval.show_).toArray)])
+  -- In opaque mode, do not descend into subterms to trigger handlers unless the whole term is a ref.
+  let rawLeft :=
+    if modeOpt == some .opaqueLookup then
+      match Eval.evaluateModal .opaqueLookup variables [] [] term fuel with
+      | .terminated vs | .suspended vs | .budgetExhausted vs => vs.flatMap Eval.refsIn
+      | .rejectedByConstraints => []
+    else
+      (Eval.evaluate variables term fuel).flatMap Eval.refsIn
+  let left := rawLeft.eraseDups
   -- What the asker cannot see is, to them, not bound.
   let handled := left.filterMap fun p =>
     if see p then (facts[capKey p]?).bind fun f => f.conn.map fun c => (f, c) else none
-  if handled.isEmpty || handled.length != left.length then return ← finish variables
+  if handled.isEmpty || handled.length != left.length then return ← finish variables [] []
+  let mut linearHandlers : List (List String) := []
   for (f, _) in handled do
-    unless mayInvoke groups facts actor.admin actor.id actor.login f.path do
+    unless mayInvoke groups facts actor.admin actor.id actor.login f.path && actor.permits ("cap" :: f.path) do
       return ← inst.refuse goalPath goal "forbidden" (toJson f.path)
     if (f.manifest.getObjValAs? Bool "readOnly").toOption == some true then
       return ← inst.refuse goalPath goal "read_only" (toJson f.path)
     unless f.ready do return ← inst.refuse goalPath goal "not_ready" (factJson facts see f)
+    -- Check input contract before invoking any effect handler.
+    if let some inputs := fieldsIn f.manifest "inputs" then
+      if (DepCheck.checkContract [] inputs .null).isNone then
+        return ← inst.refuse goalPath goal "contract" (toJson f.path)
+    -- A linear effect handler may be referenced at most once in the term (no silent duplication).
+    let isLin := (f.manifest.getObjValAs? String "mode").toOption == some "linear" || reqLinear.contains f.path
+    if isLin then
+      if rawLeft.count f.path != 1 then
+        return ← inst.refuse goalPath goal "rejected_by_constraints" (toJson f.path)
+      linearHandlers := f.path :: linearHandlers
+    else if reqAffine.contains f.path then
+      if rawLeft.count f.path > 1 then
+        return ← inst.refuse goalPath goal "rejected_by_constraints" (toJson f.path)
+  -- If the continuation captures any linear variable or handler, handlers must resume it exact once.
+  let contIsLinear := !reqLinear.isEmpty || !linearHandlers.isEmpty
   -- The answers come back on other connections, possibly this one, so the wait must not
   -- hold this connection's reader. What follows runs when they have arrived.
   discard <| IO.asTask (prio := .dedicated) do
     let mut bound := variables
+    let mut ansRows : List (Fos.Core.Finite.FNode × Fos.Core.Finite.FNode) := []
+    let mut ansFrames : List Fos.Core.Finite.FNode := []
     let mut failed : Option (Array Lean.Json) := none
     for (f, handler) in handled do
-      match ← inst.ask actor goal f handler with
+      match ← inst.ask actor goal f handler contIsLinear ansFrames with
       | .ok value =>
+        -- Push the typed handler answer onto the continuation frame stack (`v :: fs`).
+        if let .ok typedV := DepCheck.typedNodeOf value then
+          ansFrames := typedV :: ansFrames
+          ansRows := (typedV, Data.enc (.str ("/".intercalate f.path))) :: ansRows
         match Eval.dataNode value with
         | .ok node => bound := (f.path, node) :: bound
-        | .error message => failed := some (← inst.refuse goalPath goal "invalid_answer" message)
-      | .error reason => failed := some (← inst.refuse goalPath goal reason (toJson f.path))
-    for out in ← (match failed with | some out => pure out | none => finish bound) do
+        | .error message =>
+          failed := some (← inst.refuse goalPath goal "invalid_answer" message)
+          break
+      | .error reason =>
+        failed := some (← inst.refuse goalPath goal reason (toJson f.path))
+        break
+    let finalFrames :=
+      if ansRows.isEmpty then ansFrames
+      else Fos.Core.Finite.ofFRows ansRows :: ansFrames
+    for out in ← (match failed with | some out => pure out | none => finish bound linearHandlers finalFrames) do
       conn.push out
   return #[]
 
 /-- All of it, or none of it: what is expected of variables is checked, and if it holds,
-every write, to variables and to the store, goes into one commit. -/
+every write, to variables and to the store, goes into one commit (atomically with `cc.moves`). -/
 def Instance.transaction (inst : Instance) (actor : Actor) (goalPath : List String) (goal : String)
-    (args : Lean.Json) : IO (Array Lean.Json) := do
+    (args : Lean.Json) (cc : ChainCommit) : IO (Array Lean.Json) := do
   let root := inst.root
   let facts ← inst.facts.get
   let groups ← inst.groups
@@ -1065,44 +1436,76 @@ def Instance.transaction (inst : Instance) (actor : Actor) (goalPath : List Stri
       unless allowed && places.all (fun pl => actor.permits ["commit", pl.scope]) do
         return ← inst.refuse goalPath goal "forbidden"
       stx := given
-    match ← inst.stage t actor.id { stx with moves := some ((stx.moves.getD #[]) ++ varMoves) } with
+    match ← inst.stage t actor.id { stx with moves := some ((stx.moves.getD #[]) ++ varMoves) } cc with
     | .error e => return ← inst.rejected goalPath goal e
     | .ok next => return ← inst.done goalPath goal (Lean.Json.mkObj [("in", next.id), ("commit", next.tip)])
   let moves : Array Repo.Move := (sets.map fun (f, v) =>
     (⟨factsScope, capKey f.path, some { value := ({ f with value := v } : Fact).stored }⟩ : Repo.Move)).toArray
+  let expectFacts : Array Cluster.ExpectFact := (sets.map fun (f, _) =>
+    (⟨capKey f.path, some f.value⟩ : Cluster.ExpectFact)).toArray
   let head ← History.Version.current root
-  let (result, places) ← match (args.getObjVal? "store").toOption with
+  let (result, places, replEntryOpt, preparedPorts) ← match (args.getObjVal? "store").toOption with
     | none =>
-      if moves.isEmpty then pure (.ok head.id, [])
-      else pure (← History.publish root "graphlang"
-        { base := head.id, message := "transaction", changes := #[], moves := some moves }, [])
+      if moves.isEmpty then pure (.ok head.id, [], none, [])
+      else
+        let entry : Cluster.ReplicationEntry := {
+          sourceId := goal, author := "graphlang", message := "transaction",
+          changes := #[], moves, chainMoves := cc.moves, expectFacts }
+        match ← inst.quorumPrepare entry with
+        | .error reason => return ← inst.refuse goalPath goal reason
+        | .ok prepared =>
+          pure (← History.publish root "graphlang"
+            { base := head.id, message := "transaction", changes := #[], moves := some moves } cc.moves,
+            [], some entry, prepared)
     | some store =>
       let .ok (stx : History.Transaction) := store.getObjValAs? History.Transaction "transaction"
         | return ← inst.refuse goalPath goal "invalid_transaction"
       let places := Pudding.Auth.placesOf stx
       unless places.all fun pl => actor.permits ["commit", pl.scope] do
         return ← inst.refuse goalPath goal "forbidden"
+      let entry : Cluster.ReplicationEntry := {
+        sourceId := goal, author := actor.login, message := stx.message,
+        changes := stx.changes, moves := (stx.moves.getD #[]) ++ moves,
+        chainMoves := cc.moves, expectFacts }
+      let prepared ← match ← inst.quorumPrepare entry with
+        | .error reason => return ← inst.refuse goalPath goal reason
+        | .ok ps => pure ps
       let result ← Pudding.Auth.reading root fun _ c => do
         match c.commitTo? actor.id actor.principal.limits places with
         | none => return none
         | some permission =>
-          return some (← History.publish root permission.user { stx with moves := some ((stx.moves.getD #[]) ++ moves) })
-      let some result := result | return ← inst.refuse goalPath goal "forbidden"
-      pure (result, places)
+          return some (← History.publish root permission.user { stx with moves := some ((stx.moves.getD #[]) ++ moves) } cc.moves)
+      let some result := result
+        | do
+            inst.quorumUnlock goal
+            Cluster.abortPeers inst.cluster prepared goal
+            return ← inst.refuse goalPath goal "forbidden"
+      pure (result, places, some entry, prepared)
   match result with
-  | .error .unknownBase => inst.refuse goalPath goal "unknown_base"
-  | .error (.invalid message) => inst.refuse goalPath goal "invalid_transaction" message
+  | .error .unknownBase =>
+    inst.quorumUnlock goal; Cluster.abortPeers inst.cluster preparedPorts goal
+    inst.refuse goalPath goal "unknown_base"
+  | .error (.invalid message) =>
+    inst.quorumUnlock goal; Cluster.abortPeers inst.cluster preparedPorts goal
+    inst.refuse goalPath goal "invalid_transaction" message
   | .error (.conflict h scopes) =>
+    inst.quorumUnlock goal; Cluster.abortPeers inst.cluster preparedPorts goal
     inst.refuse goalPath goal "conflict" (Lean.Json.mkObj [("head", h), ("scopes", toJson scopes)])
   | .ok id =>
-    inst.facts.modify fun m => sets.foldl (fun m (f, v) => m.insert (capKey f.path) { f with value := v }) m
+    let updateFacts : IO Unit :=
+      inst.facts.modify fun m => sets.foldl (fun m (f, v) => m.insert (capKey f.path) { f with value := v }) m
+    if let some entry := replEntryOpt then
+      cc.mark
+      inst.quorumApply entry updateFacts
+    else
+      updateFacts
     inst.refresh (sets.map fun (f, _) => capKey f.path) []
     unless places.isEmpty do inst.notify id places
     inst.done goalPath goal (Lean.Json.mkObj [("commit", id)])
 
 /-- Open, close or abort a transaction. -/
 def Instance.transact (inst : Instance) (actor : Actor) (goalPath : List String) (goal : String)
-    (op : String) (args : Lean.Json) : IO (Array Lean.Json) := do
+    (op : String) (args : Lean.Json) (cc : ChainCommit) : IO (Array Lean.Json) := do
   let root := inst.root
   if op == "open" then
     let within ← match ← inst.txOf actor args with
@@ -1118,7 +1521,8 @@ def Instance.transact (inst : Instance) (actor : Actor) (goalPath : List String)
         pure (head.id, offsetOf head)
     let t : OpenTx := { id := goal, owner := actor.id, parent := within.map (·.id), base, baseAt, tip := base, tipAt := baseAt }
     inst.txs.modify (·.insert t.id t)
-    inst.saveTxs
+    inst.publishMeta ("tx open " ++ t.id) (#[⟨txsScope, t.id, some { value := txStored t }⟩] ++ cc.moves)
+    cc.mark
     return ← inst.done goalPath goal (Lean.Json.mkObj [("id", t.id), ("base", base)])
   let .ok id := args.getObjValAs? String "id" | inst.refuse goalPath goal "invalid_request"
   let some t := ((← inst.txs.get)[id]?).filter (·.owner == actor.id) | inst.refuse goalPath goal "unknown_transaction"
@@ -1130,7 +1534,9 @@ def Instance.transact (inst : Instance) (actor : Actor) (goalPath : List String)
       gone := gone ++ ((← inst.txs.get).toList.filterMap fun (k, x) =>
         if x.parent.any gone.contains && !gone.contains k then some k else none)
     inst.txs.modify fun m => gone.foldl (·.erase ·) m
-    inst.saveTxs
+    let erases : Array Repo.Move := gone.toArray.map fun k => ⟨txsScope, k, none⟩
+    inst.publishMeta ("tx abort " ++ id) (erases ++ cc.moves)
+    cc.mark
     return ← inst.done goalPath goal (Lean.Json.mkObj [("aborted", id)])
   if op == "resolve" then
     -- Settle one held conflict: keep what is there now, or put mine on top of it.
@@ -1145,13 +1551,15 @@ def Instance.transact (inst : Instance) (actor : Actor) (goalPath : List String)
     | some "mine" =>
       let .ok (mine : History.Transaction) := held.getObjValAs? History.Transaction "mine"
         | return ← inst.refuse goalPath goal "invalid_request"
-      match ← inst.stage t actor.id { mine with base := t.tip, message := "resolve " ++ scope } with
+      match ← History.stage root actor.id { mine with base := t.tip, message := "resolve " ++ scope } t.tipAt with
       | .error e => return ← inst.rejected goalPath goal e
-      | .ok next => t := next
+      | .ok (tip, tipAt) =>
+        t := { t with tip, tipAt, commits := if tipAt == t.tipAt then t.commits else t.commits + 1 }
     | _ => return ← inst.refuse goalPath goal "invalid_request"
     t := { t with conflicts := t.conflicts.filter (!isIt ·) }
     inst.txs.modify (·.insert id t)
-    inst.saveTxs
+    inst.publishMeta ("tx resolve " ++ id) (#[⟨txsScope, id, some { value := txStored t }⟩] ++ cc.moves)
+    cc.mark
     return ← inst.done goalPath goal (Lean.Json.mkObj [("left", Lean.Json.arr t.conflicts.toArray)])
   unless op == "close" do return ← inst.refuse goalPath goal "unsupported"
   unless inside.isEmpty do return ← inst.refuse goalPath goal "open_inside" (toJson (inside.map (·.1)))
@@ -1195,8 +1603,10 @@ def Instance.transact (inst : Instance) (actor : Actor) (goalPath : List String)
       | .error e => return ← inst.rejected goalPath goal e
     t := { t with base := target, baseAt := targetAt, tip, tipAt, conflicts := held }
     inst.txs.modify (·.insert id t)
-    inst.saveTxs
-    unless held.isEmpty do return ← inst.refuse goalPath goal "conflict" (Lean.Json.arr held.toArray)
+    unless held.isEmpty do
+      inst.publishMeta ("tx conflict " ++ id) (#[⟨txsScope, id, some { value := txStored t }⟩] ++ cc.moves)
+      cc.mark
+      return ← inst.refuse goalPath goal "conflict" (Lean.Json.arr held.toArray)
   -- Everything that differs between where it starts and where it stands, as one commit.
   -- The store is opened again: a merge just above may have added to it.
   let head ← History.Version.current root
@@ -1204,26 +1614,42 @@ def Instance.transact (inst : Instance) (actor : Actor) (goalPath : List String)
     | inst.refuse goalPath goal "unknown_transaction"
   let squashed ← History.net start finish t.base message
   if let some parent := parent then
-    match ← inst.stage parent actor.id squashed with
+    match ← History.stage root actor.id squashed parent.tipAt with
     | .error e => return ← inst.rejected goalPath goal e
-    | .ok next =>
-      inst.txs.modify (·.erase id)
-      inst.saveTxs
+    | .ok (tip, tipAt) =>
+      let next := { parent with tip, tipAt, commits := if tipAt == parent.tipAt then parent.commits else parent.commits + 1 }
+      inst.txs.modify fun m => (m.insert parent.id next).erase id
+      inst.publishMeta ("tx close-into " ++ id)
+        (#[⟨txsScope, parent.id, some { value := txStored next }⟩, ⟨txsScope, id, none⟩] ++ cc.moves)
+      cc.mark
       return ← inst.done goalPath goal (Lean.Json.mkObj [("into", parent.id), ("commit", next.tip), ("squashed", t.commits)])
   -- The outermost. Variables were checked when they were written; the rest is the account's to commit.
   let places := (Pudding.Auth.placesOf squashed).filter fun (p : Pudding.Auth.Place) => p.scope != factsScope
+  let replEntry : Cluster.ReplicationEntry := {
+    sourceId := goal, author := if places.isEmpty then "graphlang" else actor.login,
+    message := squashed.message, changes := squashed.changes,
+    moves := squashed.moves.getD #[], chainMoves := cc.moves }
+  let prepared ← match ← inst.quorumPrepare replEntry with
+    | .error reason => return ← inst.refuse goalPath goal reason
+    | .ok ps => pure ps
   let result ← if places.isEmpty then
-      pure (some (← History.publish root "graphlang" squashed))
+      pure (some (← History.publish root "graphlang" squashed cc.moves))
     else Pudding.Auth.reading root fun _ c => do
       match c.commitTo? actor.id actor.principal.limits places with
       | none => return none
-      | some permission => return some (← History.publish root permission.user squashed)
+      | some permission => return some (← History.publish root permission.user squashed cc.moves)
   match result with
-  | none => inst.refuse goalPath goal "forbidden"
-  | some (.error e) => inst.rejected goalPath goal e
+  | none =>
+    inst.quorumUnlock goal; Cluster.abortPeers inst.cluster prepared goal
+    inst.refuse goalPath goal "forbidden"
+  | some (.error e) =>
+    inst.quorumUnlock goal; Cluster.abortPeers inst.cluster prepared goal
+    inst.rejected goalPath goal e
   | some (.ok commit) =>
+    cc.mark
+    inst.quorumApply replEntry
     inst.txs.modify (·.erase id)
-    inst.saveTxs
+    inst.publishMeta ("tx close " ++ id) #[⟨txsScope, id, none⟩]
     -- Variables the transaction wrote now hold what it wrote.
     let mut touched := []
     for m in squashed.moves.getD #[] do
@@ -1236,8 +1662,8 @@ def Instance.transact (inst : Instance) (actor : Actor) (goalPath : List String)
     unless places.isEmpty do inst.notify commit places
     inst.done goalPath goal (Lean.Json.mkObj [("commit", commit), ("squashed", t.commits)])
 
-def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : String) (e : Letter) :
-    IO (Array Lean.Json) := do
+def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : String) (e : Letter)
+    (cc : ChainCommit) : IO (Array Lean.Json) := do
   let root := inst.root
   let goalPath := pathStrings e.path
   if let (.tag .manifest :: rest, .goal) := (e.path, e.verb) then
@@ -1261,12 +1687,47 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
       | .error _ => return ← inst.refuse goalPath goal "unknown_transaction"
       | .ok (some t) => pure [("branch", ((t.tipAt : Nat) : Lean.Json))]
       | .ok none => pure []
-    if (q.getObjValAs? String "language").toOption == some "pointers" then
-      let s :: _ := keysOf scope | return ← inst.refuse goalPath goal "invalid_request"
-      return ← inst.answered goalPath goal
-        (← Service.handle root (serviceArgs "pointers" token q ([("scope", (s : Lean.Json))] ++ branch)))
-    let within := match keysOf scope with | s :: _ => [("within", (s : Lean.Json))] | [] => []
-    inst.answered goalPath goal (← Service.handle root (serviceArgs "query" token q (within ++ branch)))
+    let scopeKeys := keysOf scope
+    let includeLive := (q.getObjValAs? Bool "includeLive").toOption == some true
+    let lang := (q.getObjValAs? String "language").toOption
+    let visibleLiveFacts : IO (List (Fact × Lean.Json)) := do
+      let facts ← inst.facts.get
+      let groups ← inst.groups
+      let see := fun p => maySee groups facts actor.admin actor.id actor.login p && actor.permits ("manifest" :: p)
+      let pre := scopeKeys ++ ((q.getObjValAs? (List String) "prefixPath").toOption.getD [])
+      let preStr := (q.getObjValAs? String "prefix").toOption.getD ""
+      let onlineOnly := (q.getObjValAs? Bool "online").toOption
+      let wantStream := (q.getObjValAs? String "streamKind").toOption
+      pure <| facts.toList.filterMap fun (_, f) =>
+        let pathStr := "/".intercalate f.path
+        let relStr := "/".intercalate (f.path.drop scopeKeys.length)
+        let matchesScope := pre.isPrefixOf f.path
+        let matchesPrefix := preStr.isEmpty || pathStr.startsWith preStr || relStr.startsWith preStr
+        let matchesOnline := onlineOnly.all (· == f.conn.isSome)
+        let matchesStream := wantStream.all fun k =>
+          ((f.manifest.getObjVal? "stream").toOption.bind fun s => (s.getObjValAs? String "kind").toOption) == some k
+        if matchesScope && matchesPrefix && matchesOnline && matchesStream && see f.path then
+          some (f, factJson facts see f)
+        else none
+    if lang == some "facts" then
+      let found ← visibleLiveFacts
+      return ← inst.done goalPath goal (Lean.Json.mkObj [("facts", Lean.Json.arr (found.map (·.2)).toArray)])
+    if lang == some "pointers" then
+      let s :: _ := scopeKeys | return ← inst.refuse goalPath goal "invalid_request"
+      let res ← Service.handle root (serviceArgs "pointers" token q ([("scope", (s : Lean.Json))] ++ branch))
+      if includeLive then
+        let found ← visibleLiveFacts
+        let res := match res with
+          | .obj _ => res.setObjVal! "live" (Lean.Json.arr (found.map (·.2)).toArray)
+          | other => other
+        return ← inst.answered goalPath goal res
+      return ← inst.answered goalPath goal res
+    let extraValues : Array Value ← if includeLive then
+        let found ← visibleLiveFacts
+        pure (found.map fun (f, _) => factToValue f).toArray
+      else pure #[]
+    let within := match scopeKeys with | s :: _ => [("within", (s : Lean.Json))] | [] => []
+    inst.answered goalPath goal (← Service.handle root (serviceArgs "query" token q (within ++ branch)) #[] extraValues)
   | some (.commit scope diff) =>
     let .ok tx := diff.getObjValAs? History.Transaction "transaction"
       | inst.refuse goalPath goal "invalid_transaction"
@@ -1281,14 +1742,26 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
       let allowed ← Pudding.Auth.reading root fun _ c =>
         pure (c.commitTo? actor.id actor.principal.limits places).isSome
       unless allowed do return ← inst.refuse goalPath goal "forbidden"
-      match ← inst.stage t actor.id tx with
+      match ← inst.stage t actor.id tx cc with
       | .error e => return ← inst.rejected goalPath goal e
       | .ok next =>
         return ← inst.done goalPath goal (Lean.Json.mkObj
           [("in", next.id), ("id", next.tip), ("commits", ((next.commits : Nat) : Lean.Json))])
     | .ok none => pure ()
-    let result ← Service.handle root (serviceArgs "commit" token diff)
-    if let .ok id := result.getObjValAs? String "id" then inst.notify id places
+    let replEntry : Cluster.ReplicationEntry := {
+      sourceId := goal, author := actor.login, message := tx.message,
+      changes := tx.changes, moves := tx.moves.getD #[], chainMoves := cc.moves }
+    let prepared ← match ← inst.quorumPrepare replEntry with
+      | .error reason => return ← inst.refuse goalPath goal reason
+      | .ok ps => pure ps
+    let result ← Service.handle root (serviceArgs "commit" token diff) cc.moves
+    if let .ok id := result.getObjValAs? String "id" then
+      cc.mark
+      inst.quorumApply replEntry
+      inst.notify id places
+    else
+      inst.quorumUnlock goal
+      Cluster.abortPeers inst.cluster prepared goal
     inst.answered goalPath goal result
   | some (.subscribe pre cursor) =>
     let scope :: rest := keysOf pre | inst.refuse goalPath goal "invalid_request"
@@ -1337,7 +1810,8 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
       unless actor.chain.contains id || (actor.chain.isEmpty && (← inst.issued.get)[id]? == some actor.id) do
         return ← inst.refuse goalPath goal "forbidden"
       inst.revoked.modify fun r => if r.contains id then r else id :: r
-      inst.saveDelegations
+      inst.publishMeta ("revoke " ++ id) (#[⟨delegationsScope, "revoked/" ++ id, some { value := .str id }⟩] ++ cc.moves)
+      cc.mark
       inst.done goalPath goal (Lean.Json.mkObj [("revoked", id)])
     | none =>
       unless actor.chain.isEmpty do return ← inst.refuse goalPath goal "invalid_request"
@@ -1346,11 +1820,18 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
     let path := keysOf cap
     let key := capKey path
     let existing := (← inst.facts.get)[key]?
-    if existing.any fun f => f.owner != actor.id && !actor.admin then
+    -- Scoped role attachments (`attach/...`) may be updated or tombstoned by any account
+    -- authorized by `mayDeclare` (e.g., a station editor swapping cue senders live).
+    let isScopedAttach := path.head? == some "attach"
+    if existing.any (fun f => f.owner != actor.id && !actor.admin && !isScopedAttach) then
       return ← inst.refuse goalPath goal "taken"
     if (body.getObjValAs? Bool "tombstone").toOption == some true then
-      inst.facts.modify (·.erase key)
-      if existing.any Fact.durable then inst.save key none
+      if existing.any Fact.durable then
+        match ← inst.save key none cc goal (existing.map (·.value)) (inst.facts.modify (·.erase key)) with
+        | .error reason => return ← inst.refuse goalPath goal reason
+        | .ok () => pure ()
+      else
+        inst.facts.modify (·.erase key)
       inst.refresh [] (if existing.isSome then [path] else [])
       return ← inst.done goalPath goal (Lean.Json.mkObj [("withdrawn", toJson path)])
     -- A new proof replaces what it states and leaves the rest (`Mode.persistent`).
@@ -1358,6 +1839,8 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
     -- A value can only be stated of something that is bound.
     if stated.isNone && existing.isNone then return ← inst.refuse goalPath goal "unbound"
     let manifest := stated.getD ((existing.map (·.manifest)).getD (Lean.Json.mkObj []))
+    unless validManifest manifest do
+      return ← inst.refuse goalPath goal "invalid_manifest"
     let isVariable := (manifest.getObjValAs? Bool "variable").toOption == some true
     let fact : Fact := {
       path, owner := actor.id, login := actor.login, manifest
@@ -1365,21 +1848,30 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
       -- Stating a manifest binds the name: to the instance if it is a variable, and
       -- otherwise to this connection, which then answers goals here.
       conn := if isVariable then none else if stated.isSome then some conn else existing.bind (·.conn) }
-    inst.facts.modify (·.insert key fact)
-    if fact.durable then inst.save key (some fact)
-    else if existing.any Fact.durable then inst.save key none
+    if fact.durable then
+      match ← inst.save key (some fact) cc goal (existing.map (·.value)) (inst.facts.modify (·.insert key fact)) with
+      | .error reason => return ← inst.refuse goalPath goal reason
+      | .ok () => pure ()
+    else if existing.any Fact.durable then
+      match ← inst.save key none cc goal (existing.map (·.value)) (inst.facts.modify (·.insert key fact)) with
+      | .error reason => return ← inst.refuse goalPath goal reason
+      | .ok () => pure ()
+    else
+      inst.facts.modify (·.insert key fact)
     inst.refresh [key] []
     inst.done goalPath goal (Lean.Json.mkObj [("declared", toJson path)])
   | some (.invoke cap args) =>
     if keysOf cap == ["session"] then
       return ← inst.done goalPath goal (Lean.Json.mkObj
         [("id", actor.id), ("login", actor.login), ("role", actor.role), ("limits", actor.limits)])
+    if keysOf cap == ["ping"] then
+      return ← inst.done goalPath goal (Lean.Json.mkObj [("ok", true)])
     if keysOf cap == ["eval"] then
       return ← inst.eval conn actor goalPath goal args
     if keysOf cap == ["transaction"] then
-      return ← inst.transaction actor goalPath goal args
+      return ← inst.transaction actor goalPath goal args cc
     if let ["transaction", op] := keysOf cap then
-      return ← inst.transact actor goalPath goal op args
+      return ← inst.transact actor goalPath goal op args cc
     if keysOf cap == ["delegate"] then
       -- The first step of a chain: the account's own key delegates to the key given. Whoever
       -- holds a chain extends it themselves, with the key it was delegated to.
@@ -1393,7 +1885,8 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
       let some sig ← Pudding.Auth.signAs root actor.id delegationSpace (stepBytes rootKey "" step)
         | return ← inst.refuse goalPath goal "no_key"
       inst.issued.modify (·.insert goal actor.id)
-      inst.saveDelegations
+      inst.publishMeta ("delegate " ++ goal) (#[⟨delegationsScope, "issued/" ++ goal, some { value := .str actor.id }⟩] ++ cc.moves)
+      cc.mark
       return ← inst.done goalPath goal (Lean.Json.mkObj
         [("root", rootKey), ("steps", Lean.Json.arr #[step.setObjVal! "sig" sig])])
     if let "group" :: op := keysOf cap then
@@ -1419,8 +1912,12 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
           | .ok (value, answer) =>
             unless value == fact.value do
               let next := { fact with value }
-              inst.facts.modify (·.insert key next)
-              if next.durable then inst.save key (some next)
+              if next.durable then
+                match ← inst.save key (some next) cc goal (some fact.value) (inst.facts.modify (·.insert key next)) with
+                | .error reason => return ← inst.refuse goalPath goal reason
+                | .ok () => pure ()
+              else
+                inst.facts.modify (·.insert key next)
               inst.refresh [key] []
             return ← inst.done goalPath goal answer
         let within ← match ← inst.txOf actor args with
@@ -1441,12 +1938,16 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
             let move : Repo.Move := ⟨factsScope, key, some { value := written.stored }⟩
             let stx : History.Transaction :=
               { base := t.tip, message := "set " ++ "/".intercalate path, changes := #[], moves := some #[move] }
-            match ← inst.stage t actor.id stx with
+            match ← inst.stage t actor.id stx cc with
             | .error e => return ← inst.rejected goalPath goal e
             | .ok _ => return ← inst.done goalPath goal v
           let next := { fact with value := (cell (.set v) fact.value).1 }
-          inst.facts.modify (·.insert key next)
-          if next.durable then inst.save key (some next)
+          if next.durable then
+            match ← inst.save key (some next) cc goal (some fact.value) (inst.facts.modify (·.insert key next)) with
+            | .error reason => return ← inst.refuse goalPath goal reason
+            | .ok () => pure ()
+          else
+            inst.facts.modify (·.insert key next)
           inst.refresh [key] []
           return ← inst.done goalPath goal next.value
     unless canInvoke do return ← inst.refuse goalPath goal "forbidden"
@@ -1464,15 +1965,22 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
     -- The arguments must inhabit the manifest's inputs before the handler is troubled.
     let bound ← match fieldsIn fact.manifest "inputs" with
       | none => pure (some [])
-      | some inputs => pure ((witnessesIn inputs args).bind (validate [] inputs))
+      | some inputs => pure (DepCheck.checkContract [] inputs args)
     let some bound := bound | inst.refuse goalPath goal "contract" "the arguments do not fit the inputs"
     let contract := (fieldsIn fact.manifest "outcomes").map fun outcomes => (bound, outcomes)
+    let depOutcome := match fact.manifest.getObjVal? "outcomeType" with
+      | .ok .null | .error _ => none
+      | .ok spec =>
+        let callFrames := match DepCheck.typedNodeOf args with
+          | .ok argNode => [argNode]
+          | .error _ => []
+        some (spec, callFrames)
     let linear := (fact.manifest.getObjValAs? String "mode").toOption == some "linear"
     if linear then inst.board.modify fun b => ⟨goal :: b.pending, []⟩
     -- An asker that names a credit gets at most that many answers until it grants more.
     let credit := if linear then none else (args.getObjValAs? Nat "credit").toOption
     inst.pending.modify (·.insert goal
-      { asker := conn, askerPath := goalPath, handler := handler.id, linear, contract,
+      { asker := conn, askerPath := goalPath, handler := handler.id, linear, contract, depOutcome,
         credit := credit.map fun n => Graphlang.Mesh.Credit.grant n {}, handlerConn := some handler })
     -- The handler sees who is asking, and never the asker's token.
     handler.push (← inst.envelope goalPath "goal" (Lean.Json.mkObj
@@ -1486,12 +1994,24 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
     let value := (body.getObjVal? "value").toOption.getD .null
     -- An answer must inhabit the outcomes, given what the arguments bound.
     if let some (bound, outcomes) := p.contract then
-      unless ((witnessesIn outcomes value).bind (validate bound outcomes)).isSome do
+      unless (DepCheck.checkContract bound outcomes value).isSome do
         inst.pending.modify (·.erase about)
         inst.board.modify fun b => ⟨b.pending.filter (· != about), []⟩
         unless p.closed do
           p.asker.push (← inst.refusal p.askerPath about "contract_broken" "the answer does not fit the outcomes")
         return ← inst.refuse goalPath goal "contract_broken"
+    -- And if a dependent modal `outcomeType` was declared, run `MDep.check` BEFORE forwarding
+    -- the answer to the asker or resuming any continuation.
+    if let some (spec, callFrames) := p.depOutcome then
+      let depOk := match DepCheck.checkValue spec callFrames value with
+        | .ok true => true
+        | _ => false
+      unless depOk do
+        inst.pending.modify (·.erase about)
+        inst.board.modify fun b => ⟨b.pending.filter (· != about), []⟩
+        unless p.closed do
+          p.asker.push (← inst.refusal p.askerPath about "type_error" "the handler answer failed dependent type check")
+        return ← inst.refuse goalPath goal "type_error"
     if p.linear then
       -- A linear goal is discharged once: its first answer is also its last.
       let next ← inst.board.modifyGet fun b =>
@@ -1567,15 +2087,135 @@ def Instance.anonymous (inst : Instance) (path : List String) (goal : String) (b
 /-- Admit a message to its chain through the proved receiver. -/
 def Instance.admit (inst : Instance) (base : Right String → Bool) (writer : Nat)
     (caveats : List (Right String → Bool)) (path : List String) (verb : Verb) (body : Lean.Json)
-    (prev goal : String) (chain : List String := []) : IO (Result × Letter × String) := do
+    (prev goal : String) (chain : List String := []) : IO (Result × Letter × String × ChainState String × Nat) := do
   let number := fun (id : String) => Merkle.sha256 id.toUTF8
   let e : Letter := ⟨parsePath path, verb, body, prev, ⟨writer, chain.map number, caveats⟩⟩
   let key := chainKey writer path
   let dead := (← inst.revoked.get).map number
-  let result ← inst.chains.modifyGet fun m =>
+  let (result, st) ← inst.chains.modifyGet fun m =>
     let (st, result) := admitOne (fun _ => base) dead.contains (fun _ => goal) (m.getD key ⟨genesis, []⟩) e
-    (result, m.insert key st)
-  return (result, e, key)
+    ((result, st), m.insert key st)
+  let seq ← inst.chainSeqs.modifyGet fun m =>
+    let cur := m.getD key 0
+    if result == .delivered then
+      let next := cur + 1
+      (next, m.insert key next)
+    else (cur, m)
+  return (result, e, key, st, seq)
+
+/-- Apply an incoming `ReplicationEntry` from a peer atomically to local disk, update
+in-memory durable facts & chains BEFORE releasing `preparedLocks`, and fan out to live
+`sub/<scope>` & `sub/manifest/` subscribers. -/
+def Instance.applyIncomingRepl (inst : Instance) (entry : Cluster.ReplicationEntry) :
+    IO (Except String String) :=
+  inst.replTurn.atomically (m := IO) do
+    try
+      if (← inst.replicated.get).contains entry.sourceId then
+        return .ok "duplicate"
+      let head ← History.Version.current inst.root
+      let tx : History.Transaction := {
+        base := head.id, message := entry.message,
+        changes := entry.changes, moves := some entry.moves }
+      match ← History.publish inst.root entry.author tx entry.chainMoves with
+      | .error e =>
+        return .error s!"replication publish failed: {repr e}"
+      | .ok commitId =>
+        inst.recordRepl entry
+        -- Sync in-memory durable facts (variables, pools, roles, attachments) BEFORE releasing lock!
+        let mut touched : List String := []
+        let mut gone : List (List String) := []
+        for m in entry.moves do
+          if m.scope == factsScope then
+            match m.target with
+            | some target =>
+              if let some f := Fact.ofStored target.value then
+                let conn := ((← inst.facts.get)[m.name]?).bind (·.conn)
+                inst.facts.modify (·.insert m.name { f with conn })
+                touched := m.name :: touched
+            | none =>
+              if let some old := (← inst.facts.get)[m.name]? then
+                inst.facts.modify (·.erase m.name)
+                gone := old.path :: gone
+        -- Sync in-memory chain states so failover retries are absorbed as `duplicate`!
+        for m in entry.chainMoves do
+          if m.scope == chainsScope then
+            if let some target := m.target then
+              if let some (st, seq) := chainOfStored target.value then
+                let curSeq := ((← inst.chainSeqs.get)[m.name]?).getD 0
+                if seq ≥ curSeq then
+                  inst.chains.modify (·.insert m.name st)
+                  inst.chainSeqs.modify (·.insert m.name seq)
+        unless touched.isEmpty && gone.isEmpty do
+          inst.refresh touched gone
+        -- Cross-instance live subscription fanout for user scopes!
+        let userPlaces := (Pudding.Auth.placesOf tx).filter fun (p : Pudding.Auth.Place) => p.scope != factsScope
+        unless userPlaces.isEmpty do
+          inst.notify commitId userPlaces
+        return .ok commitId
+    finally
+      inst.quorumUnlock entry.sourceId
+
+/-- Handle peer-to-peer `cap/replicate` RPCs (`prepare`, `abort`, `apply`, `catchup`),
+authenticated by `GRAPHLANG_CLUSTER_SECRET`. -/
+def Instance.handleReplicate (inst : Instance) (path : List String) (goal : String)
+    (body : Lean.Json) : IO (Array Lean.Json) := do
+  let secret := (body.getObjValAs? String "secret").toOption.getD ""
+  unless !inst.cluster.secret.isEmpty && secret == inst.cluster.secret do
+    return ← inst.refuse path goal "forbidden"
+  let op := (body.getObjValAs? String "op").toOption.getD ""
+  let payload := (body.getObjVal? "payload").toOption.getD .null
+  match op with
+  | "prepare" =>
+    let .ok (entry : Cluster.ReplicationEntry) := fromJson? payload
+      | return ← inst.refuse path goal "invalid_request"
+    let verdict ← inst.replTurn.atomically (m := IO) do
+      if (← inst.replicated.get).contains entry.sourceId then
+        return "duplicate"
+      let facts ← inst.facts.get
+      let mismatch := entry.expectFacts.any fun ef =>
+        (facts[ef.key]?.map fun f => canonical f.value) != (ef.expected.map canonical)
+      if mismatch then return "conflict"
+      let locked ← inst.preparedLocks.modifyGet fun m =>
+        let clash := entry.expectFacts.any fun ef =>
+          match m[ef.key]? with
+          | some holder => holder != entry.sourceId
+          | none => false
+        if clash then (false, m)
+        else
+          let m' := entry.expectFacts.foldl (fun acc ef => acc.insert ef.key entry.sourceId) m
+          (true, m')
+      return if locked then "ok" else "conflict"
+    if verdict == "duplicate" then
+      inst.done path goal (Lean.Json.mkObj [("ok", true), ("duplicate", true)])
+    else if verdict == "ok" then
+      inst.done path goal (Lean.Json.mkObj [("ok", true)])
+    else
+      inst.done path goal (Lean.Json.mkObj [("ok", false), ("reason", "conflict")])
+  | "abort" =>
+    let sourceId := (payload.getObjValAs? String "sourceId").toOption.getD ""
+    inst.replTurn.atomically (m := IO) (inst.quorumUnlock sourceId)
+    inst.done path goal (Lean.Json.mkObj [("ok", true)])
+  | "apply" =>
+    let .ok (entry : Cluster.ReplicationEntry) := fromJson? payload
+      | return ← inst.refuse path goal "invalid_request"
+    match ← inst.applyIncomingRepl entry with
+    | .ok cid => inst.done path goal (Lean.Json.mkObj [("ok", true), ("commit", cid)])
+    | .error msg => inst.done path goal (Lean.Json.mkObj [("ok", false), ("reason", msg)])
+  | "catchup" =>
+    let known := (payload.getObjValAs? (Array String) "known").toOption.getD #[]
+    let knownSet := Std.HashSet.ofArray known
+    let missed := (← inst.replLog.get).filter fun e => !knownSet.contains e.sourceId
+    inst.done path goal (Lean.Json.mkObj [("entries", toJson missed)])
+  | _ => inst.refuse path goal "unsupported"
+
+/-- Catch up any missed replicated commits from reachable peers on startup. -/
+def Instance.catchUpFromPeers (inst : Instance) : IO Unit := do
+  if inst.cluster.peers.isEmpty then return
+  for port in inst.cluster.peers do
+    let known := (← inst.replicated.get).toArray
+    if let some entries ← Cluster.fetchCatchup inst.cluster port known then
+      for entry in entries do
+        discard <| inst.applyIncomingRepl entry
 
 /-- Receive one envelope and return the envelopes that answer it on its own connection. -/
 def Instance.handleFrame (inst : Instance) (conn : Conn) (j : Lean.Json) : IO (Array Lean.Json) := do
@@ -1590,26 +2230,35 @@ def Instance.handleFrame (inst : Instance) (conn : Conn) (j : Lean.Json) : IO (A
       ← j.getObjValAs? String "prev", (j.getObjVal? "auth").toOption.getD .null)
   let .ok (path, verb, body, prev, auth) := parsed | inst.refuse [] "" "invalid_envelope"
   let goal := messageHash path (verbName verb) body prev auth
-  let settle (result : Result) (key : String) (act : IO (Array Lean.Json)) : IO (Array Lean.Json) := do
+  if path == ["cap", "replicate"] && verb == .goal then
+    return ← inst.handleReplicate path goal body
+  let settle (result : Result) (key : String) (st : ChainState String) (seq : Nat)
+      (act : ChainCommit → IO (Array Lean.Json)) : IO (Array Lean.Json) := do
     match result with
     | .refused => inst.refuse path goal "forbidden"
     | .diverged =>
       let head := (((← inst.chains.get)[key]?).map (·.head)).getD genesis
       inst.refuse path goal "diverged" (Lean.Json.mkObj [("head", head)])
     | .duplicate =>
-      return #[← inst.envelope ("end" :: path) "proof" (Lean.Json.mkObj [("goal", goal), ("duplicate", true)])]
+      let head := (((← inst.chains.get)[key]?).map (·.head)).getD goal
+      return #[← inst.envelope ("end" :: path) "proof" (Lean.Json.mkObj [("goal", goal), ("duplicate", true), ("head", head)])]
     | .delivered =>
+      let cc : ChainCommit ← if durablePath path then
+          pure ⟨#[⟨chainsScope, key, some { value := chainStored st seq }⟩], ← IO.mkRef false⟩
+        else
+          ChainCommit.none
       -- Capability messages are acted on one at a time. Store commits have their own lock.
       let out ← if path.head? == some "cap" || path.head? == some "manifest" then
-        inst.turn.atomically (m := IO) act else act
-      if durablePath path then inst.persist
+        inst.turn.atomically (m := IO) (act cc) else act cc
+      if durablePath path && !(← cc.committed.get) then
+        inst.publishMeta ("chain " ++ key) cc.moves
       return out
   if auth.isNull then
     -- The writer of a login is the login name, so each name has its own chain.
     let name := (body.getObjValAs? String "login").toOption.getD ""
     let writer := Merkle.sha256 ("login:" ++ name.toLower).toUTF8
-    let (result, _, key) ← inst.admit anonymousRight writer [] path verb body prev goal
-    return ← settle (if result == .refused then .refused else result) key (inst.anonymous path goal body)
+    let (result, _, key, st, seq) ← inst.admit anonymousRight writer [] path verb body prev goal
+    return ← settle (if result == .refused then .refused else result) key st seq fun _ => inst.anonymous path goal body
   -- A signed delegation chain, or a session token.
   let mut steps : List (String × Lean.Json) := []
   let mut token := ""
@@ -1645,11 +2294,11 @@ def Instance.handleFrame (inst : Instance) (conn : Conn) (j : Lean.Json) : IO (A
   let groups ← inst.groups
   let id := principal.user.id
   let login := principal.user.login
-  let (result, e, key) ← inst.admit
+  let (result, e, key, st, seq) ← inst.admit
     (baseRight connect admin visible (mayInvoke groups facts admin id login)
       (mayDeclare groups facts admin id login) (maySee groups facts admin id login))
     (Merkle.sha256 principal.user.id.toUTF8) caveats path verb body prev goal (steps.map (·.1))
-  settle result key (inst.act conn actor token goal e)
+  settle result key st seq (inst.act conn actor token goal e)
 
 /-- A connection has gone: its capabilities and subscriptions go with it, and whoever was
 waiting on it is told. -/
@@ -1675,6 +2324,8 @@ directions and stays open until it is closed or a frame is malformed. It may be 
 with length-prefixed envelopes, or a WebSocket with one envelope per text message
 (`Wire`); its first bytes say which. -/
 def serve (port : UInt16) (root : System.FilePath) : IO Unit := Async.block do
+  let idleMs := ((← IO.getEnv "GRAPHLANG_IDLE_MS").bind String.toNat?).getD 0
+  let pingMs := ((← IO.getEnv "GRAPHLANG_PING_MS").bind String.toNat?).getD (if idleMs > 0 then max 100 (idleMs / 2) else 0)
   let listener ← TCP.Socket.Server.mk
   listener.bind (.v4 ⟨.ofParts 127 0 0 1, port⟩)
   listener.listen 64
@@ -1682,6 +2333,11 @@ def serve (port : UInt16) (root : System.FilePath) : IO Unit := Async.block do
   let inst ← Instance.new root
   inst.loadFacts
   inst.refresh [] []
+  unless inst.cluster.peers.isEmpty do
+    discard <| IO.asTask (prio := .dedicated) do
+      inst.catchUpFromPeers
+      IO.sleep 400
+      inst.catchUpFromPeers
   let next ← IO.mkRef 0
   IO.println s!"graphlang instance listening on {← listener.getSockName}"
   (← IO.getStdout).flush
@@ -1701,14 +2357,14 @@ def serve (port : UInt16) (root : System.FilePath) : IO Unit := Async.block do
           catch _ => pure ()
         let mut header := first
         repeat
-          let request ← reader.next framing header
+          let request ← reader.next framing header idleMs pingMs
           header := none
           for out in ← inst.handleFrame conn request do
             conn.push out
       catch e =>
         -- A connection that simply ended is not worth a line; anything else is.
         let said := toString e
-        unless said == "closed" || (said.splitOn "connection").length > 1 do
+        unless said == "closed" || said == "idle timeout" || (said.splitOn "connection").length > 1 do
           IO.eprintln s!"graphlang: a connection was dropped: {e}"
       finally
         inst.closed conn

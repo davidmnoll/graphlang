@@ -65,9 +65,41 @@ structure Reader where
 
 def Reader.new (client : TCP.Socket.Client) : IO Reader := return ⟨client, ← IO.mkRef .empty⟩
 
-def Reader.take (r : Reader) (n : Nat) : Async ByteArray := do
+def Reader.take (r : Reader) (n : Nat) (idleMs : Nat := 0) (pingMs : Nat := 0)
+    (sendPing : Bool := false) : Async ByteArray := do
+  let mut lastActive ← IO.monoMsNow
+  let mut lastPing := lastActive
   while (← r.pending.get).size < n do
-    let some chunk ← r.client.recv? 65536 | throw (IO.userError "connection closed")
+    let chunk ← if idleMs > 0 then do
+        let now ← IO.monoMsNow
+        let elapsed := now - lastActive
+        if elapsed ≥ idleMs then
+          throw (IO.userError "idle timeout")
+        let remIdle := idleMs - elapsed
+        let waitMs :=
+          if sendPing && pingMs > 0 then
+            let sincePing := now - lastPing
+            if sincePing ≥ pingMs then 1 else min remIdle (pingMs - sincePing)
+          else remIdle
+        let res ← Selectable.one #[
+          .case (r.client.recvSelector 65536) (fun c => pure (some c)),
+          .case (← Selector.sleep (.ofNat (max 1 waitMs))) (fun _ => pure none)]
+        match res with
+        | some c =>
+          lastActive ← IO.monoMsNow
+          lastPing := lastActive
+          pure c
+        | none =>
+          let now' ← IO.monoMsNow
+          if now' - lastActive ≥ idleMs then
+            throw (IO.userError "idle timeout")
+          if sendPing && pingMs > 0 && now' - lastPing ≥ pingMs then
+            r.client.send (ByteArray.mk #[0x89, 0x00])
+            lastPing := now'
+          continue
+      else
+        r.client.recv? 65536
+    let some chunk := chunk | throw (IO.userError "connection closed")
     if chunk.isEmpty then throw (IO.userError "connection closed")
     r.pending.modify (· ++ chunk)
   let have_ ← r.pending.get
@@ -123,26 +155,29 @@ private def wsFrame (opcode : UInt8) (payload : ByteArray) : ByteArray := Id.run
     for shift in [56, 48, 40, 32, 24, 16, 8, 0] do out := out.push (n >>> shift).toUInt8
   return out ++ payload
 
-/-- The next envelope. `first` is the length header already read while deciding the framing. -/
-def Reader.next (r : Reader) (framing : Framing) (first : Option ByteArray := none) : Async Lean.Json := do
+/-- The next envelope. `first` is the length header already read while deciding the framing.
+When `idleMs > 0`, silent connections are dropped after `idleMs` ms (with server-initiated
+WebSocket pings every `pingMs` ms when using WebSocket framing). -/
+def Reader.next (r : Reader) (framing : Framing) (first : Option ByteArray := none)
+    (idleMs : Nat := 0) (pingMs : Nat := 0) : Async Lean.Json := do
   match framing with
   | .length =>
-    let n := number (← match first with | some h => pure h | none => r.take 4)
+    let n := number (← match first with | some h => pure h | none => r.take 4 idleMs 0 false)
     unless n > 0 && n ≤ maxFrame do throw (IO.userError "Invalid frame length")
-    parse (← r.take n)
+    parse (← r.take n idleMs 0 false)
   | .webSocket =>
     let mut message := ByteArray.empty
     repeat
-      let header ← r.take 2
+      let header ← r.take 2 idleMs pingMs true
       let fin := header[0]! &&& 0x80 != 0
       let opcode := header[0]! &&& 0x0F
       -- A client's frames are masked; one that is not is a protocol error.
       unless header[1]! &&& 0x80 != 0 do throw (IO.userError "unmasked frame")
       let short := (header[1]! &&& 0x7F).toNat
-      let n ← if short == 126 then pure (number (← r.take 2)) else if short == 127 then pure (number (← r.take 8)) else pure short
+      let n ← if short == 126 then pure (number (← r.take 2 idleMs 0 false)) else if short == 127 then pure (number (← r.take 8 idleMs 0 false)) else pure short
       unless message.size + n ≤ maxFrame do throw (IO.userError "Frame exceeds size limit")
-      let mask ← r.take 4
-      let masked ← r.take n
+      let mask ← r.take 4 idleMs 0 false
+      let masked ← r.take n idleMs 0 false
       let payload := Id.run do
         let mut out := ByteArray.emptyWithCapacity n
         for i in [0:n] do out := out.push (masked[i]! ^^^ mask[i % 4]!)
