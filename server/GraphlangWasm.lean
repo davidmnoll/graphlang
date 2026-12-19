@@ -1,0 +1,45 @@
+import GraphlangServer.Eval
+
+/-!
+# Evaluation as a library function
+
+The evaluator the instance runs for `cap/eval`, as one function from a string to a string, so it
+can be compiled to WebAssembly and called from a page or from Node with no instance behind it.
+
+The request is JSON:
+
+    {"term": …, "bound": [{"path": ["a", "b"], "value": …}, …], "fuel": 4}
+
+`term` is read as `cap/eval` reads it (`{"ref": […]}` is a reference, `{"quote": …}` is literal
+data, `{"rows": [[l, r], …]}` is a node given directly). `bound` gives the variables: each `value`
+is taken literally. `fuel` is optional.
+
+The answer is `{"values": […], "unbound": [[…], …]}`, where `unbound` lists the references still
+standing in the values, or `{"error": "…"}`.
+-/
+
+namespace Graphlang.Wasm
+open Lean Graphlang.Eval
+
+def run (input : String) : Except String Json := do
+  let request ← Json.parse input
+  let term ← nodeOf ((request.getObjVal? "term").toOption.getD .null)
+  let entries := match request.getObjVal? "bound" with
+    | .ok (.arr xs) => xs.toList
+    | _ => []
+  let bound ← entries.mapM fun entry => do
+    let path ← entry.getObjValAs? (List String) "path"
+    let value ← dataNode ((entry.getObjVal? "value").toOption.getD .null)
+    return (path, value)
+  let fuel := (request.getObjValAs? Nat "fuel").toOption.getD ((refsIn term).length + 1)
+  let values := evaluate bound term fuel
+  let left := (values.flatMap refsIn).eraseDups
+  return Json.mkObj [("values", Json.arr (values.map show_).toArray), ("unbound", toJson left)]
+
+@[export graphlang_eval]
+def eval (input : String) : String :=
+  match run input with
+  | .ok j => j.compress
+  | .error e => (Json.mkObj [("error", Json.str e)]).compress
+
+end Graphlang.Wasm
