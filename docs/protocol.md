@@ -147,14 +147,27 @@ A manifest declares how a capability behaves:
 
 ## 7. Flow control and raw streams
 
-Answers are pulled. A goal carries `credit` in its body; the answering peer sends at most
-that many answers and then waits for a further goal on the same path that adds credit.
+Answers are pulled. An invocation may carry `credit` in its body: the number of answers
+asked for. The instance passes on at most that many and refuses any further answer with
+`no_credit`. The asker asks for more with a further goal on the same path whose body is
+`{"goal": <the invocation>, "credit": <how many more>}`; the instance adds it and tells the
+handler with a goal on that path whose body has `goal`, `credit` and `"more": true`. A
+handler computes an answer only once it has been asked for. An invocation without `credit`
+is not counted. `credit` and, together with it, `goal` are reserved keys of an
+invocation's body. Linear goals are not counted: they have one answer.
+
+The asker ends an invocation it has had enough of with a proof on `end/<path>` naming the
+goal. The handler is sent the same, and is sent it too when the asker's connection goes.
+
+Answers to an invocation are routed from the handler to the asker and are not stored.
 
 High-rate data (video, audio, control axes) does not travel in envelopes. A capability
 whose manifest has `stream` is invoked to open, bind and close a channel on the transport's
 own media plane.
 
-*Formal:* pull-on-demand is `Producer.take`. Credit accounting is not modelled.
+*Formal:* pull-on-demand is `Producer.take`; credit is `Module.pull` (`pull_zero`,
+`pull_add`). In the instance each answer asked for is a linear goal, discharged by the answer
+passed on (`Linear.lean`: `Credit.pass_iff_left`, `Credit.pass_once`, `Credit.run_bounded`).
 
 ## 8. Transports
 
@@ -266,5 +279,7 @@ handle on the answers, and consuming a handle on a linear path.
   `consume`, `release`; `eval`, `delegate`, `revoke_step`; for administrators `define_role`, `attach` and `detach`; and `group`.
 - Section 8: TCP and WebSocket, on one port. Drivers: Python (`drivers/python`),
   TypeScript for Node and browsers (`drivers/typescript`), Rust (`drivers/rust`).
-- Not implemented: `evaluates` and `stream` in manifests, credit and raw streams
-  (section 7), WebRTC data channels.
+- Credit and ending an invocation (section 7) are implemented by the instance and the Python
+  driver. The TypeScript and Rust drivers do not count answers yet.
+- Not implemented: `evaluates` and `stream` in manifests, raw streams (section 7), WebRTC
+  data channels.

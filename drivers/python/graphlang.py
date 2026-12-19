@@ -115,6 +115,117 @@ class _Lost:
     pass
 
 
+class _Flow:
+    """On the answering side: how many more answers one invocation may be sent."""
+
+    def __init__(self, credit):
+        self._change = threading.Condition()
+        self.credit = credit      # None: the asker does not count
+        self.cancelled = False
+
+    def grant(self, n):
+        with self._change:
+            if self.credit is not None:
+                self.credit += n
+            self._change.notify_all()
+
+    def cancel(self):
+        with self._change:
+            self.cancelled = True
+            self._change.notify_all()
+
+    def spend(self):
+        """Wait until one more answer has been asked for. False if the asker has had enough."""
+        with self._change:
+            while not self.cancelled and self.credit == 0:
+                self._change.wait()
+            if self.cancelled:
+                return False
+            if self.credit is not None:
+                self.credit -= 1
+            return True
+
+
+class Stream:
+    """The answers to one invocation, taken as they are asked for. The capability computes
+    an answer only once it has been asked for: `take(n)` grants what it needs and no more."""
+
+    def __init__(self, connection, path, token, body, credit):
+        if credit < 1:
+            raise ValueError("ask for at least one answer to start with")
+        self._connection = connection
+        self.path = list(path)
+        self._token = token
+        body = dict(body or {})
+        body["credit"] = credit
+        self.goal, replies = connection._deliver(self.path, "goal", body, token, first_only=True)
+        with connection._state:
+            self._q = connection._waiting.get(self.goal)
+        self._first = [replies[0]]
+        self._granted = credit    # asked for and not yet received
+        self.ended = False
+
+    def _next(self, timeout):
+        if self._first:
+            return self._first.pop()
+        try:
+            env = self._q.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError(f"no answer on {'/'.join(self.path)}")
+        if env is _Lost:
+            self.ended = True
+            raise ConnectionError("the connection was lost while the stream was open")
+        return env
+
+    def _close(self):
+        self.ended = True
+        with self._connection._state:
+            self._connection._waiting.pop(self.goal, None)
+
+    def take(self, n=1, timeout=60):
+        """Up to `n` more answers: fewer only if the stream has ended."""
+        out = []
+        while len(out) < n and not self.ended:
+            short = (n - len(out)) - self._granted
+            if short > 0 and not self._first:
+                self._connection.send(self.path, "goal", {"goal": self.goal, "credit": short}, self._token)
+                self._granted += short
+            env = self._next(timeout)
+            kind = env["path"][0]
+            if kind == "answer":
+                self._granted -= 1
+                out.append(env["body"]["value"])
+            else:
+                self._close()
+                if kind == "refuse":
+                    raise Refused(env["body"].get("reason"), env["body"].get("detail"))
+        return out
+
+    def cancel(self):
+        """Stop: the capability is told, and computes no more."""
+        if self.ended:
+            return
+        self._close()
+        try:
+            self._connection.send(["end"] + self.path, "proof", {"goal": self.goal}, self._token)
+        except Refused:
+            pass
+
+    def __iter__(self):
+        while True:
+            got = self.take(1)
+            if not got:
+                return
+            yield got[0]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, error, trace):
+        self.cancel()
+        return False
+
+
 class Subscription:
     def __init__(self, connection, path, token, callback, cursor):
         self._connection = connection
@@ -139,6 +250,7 @@ class Connection:
         self._waiting = {}     # goal -> queue of replies
         self._subs = {}        # goal -> Subscription
         self._served = {}      # capability path -> (function, manifest, token)
+        self._flows = {}       # goal -> _Flow, for invocations being answered here
         self._closing = False
 
     # -- the socket --------------------------------------------------------------------
@@ -219,12 +331,25 @@ class Connection:
         kind = env["path"][0]
         body = env.get("body") or {}
         if kind == "cap" and env["verb"] == "goal":
-            threading.Thread(target=self._invoked, args=(env["path"], body), daemon=True).start()
+            if body.get("more"):
+                with self._state:
+                    flow = self._flows.get(body.get("goal"))
+                if flow is not None:
+                    flow.grant(body.get("credit", 0))
+                return
+            flow = _Flow(body.get("credit"))
+            with self._state:
+                self._flows[body.get("goal")] = flow
+            threading.Thread(target=self._invoked, args=(env["path"], body, flow), daemon=True).start()
             return
         goal = body.get("goal")
         with self._state:
             q = self._waiting.get(goal)
             sub = self._subs.get(goal)
+            flow = self._flows.get(goal)
+        if q is None and sub is None and flow is not None and kind in ("end", "refuse"):
+            flow.cancel()   # the asker has had enough, or has gone
+            return
         if q is not None:
             q.put(env)
         elif sub is not None:
@@ -341,17 +466,28 @@ class Connection:
 
     # -- capabilities ------------------------------------------------------------------
 
-    def _invoked(self, path, body):
+    def _invoked(self, path, body, flow):
         entry = self._served.get(tuple(path))
         goal = body.get("goal")
         if entry is None:
+            with self._state:
+                self._flows.pop(goal, None)
             return
         fn, _, token = entry
         reply_path = list(path)
         try:
             result = fn(body.get("args"), body.get("from"))
-            values = result if isinstance(result, types.GeneratorType) else [result]
-            for value in values:
+            values = result if isinstance(result, types.GeneratorType) else iter([result])
+            while True:
+                # Nothing is computed until it has been asked for.
+                if not flow.spend():
+                    if isinstance(result, types.GeneratorType):
+                        result.close()
+                    return
+                try:
+                    value = next(values)
+                except StopIteration:
+                    break
                 self.send(["answer"] + reply_path, "proof", {"goal": goal, "value": value}, token)
             self.send(["end"] + reply_path, "proof", {"goal": goal}, token)
         except Refused as e:
@@ -371,6 +507,9 @@ class Connection:
                           {"goal": goal, "reason": "handler_error", "detail": type(e).__name__}, token)
             except (ConnectionError, OSError, Refused):
                 pass
+        finally:
+            with self._state:
+                self._flows.pop(goal, None)
 
 
 class Transaction:
@@ -497,6 +636,13 @@ class Handle:
     def write(self, body=None, timeout=60):
         """Send a proof here. Returns the answers."""
         return self._connection.send(list(self.path), "proof", body, self._token, timeout)
+
+    def stream(self, body=None, credit=1):
+        """Under `cap/<name…>`: invoke, and take the answers as they are wanted. The
+        capability is asked for `credit` answers to begin with; `take(n)` on what is
+        returned asks for more, and `cancel()` stops it. `credit` is a reserved key of the
+        body."""
+        return Stream(self._connection, self.path, self._token, body, credit)
 
     def narrow(self, read=None, write=None, ops=None, seconds=3600):
         """A handle at the same position with less authority. `None` leaves a limit as it is."""

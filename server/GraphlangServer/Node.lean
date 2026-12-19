@@ -5,6 +5,7 @@ import GraphlangEngine.Rows
 import GraphlangAccounts.Tokens
 import Graphlang.Mesh.Protocol
 import Graphlang.Mesh.Goal
+import Graphlang.Mesh.Linear
 import Graphlang.Mesh.Ready
 import Graphlang.Mesh.Role
 import Graphlang.Mesh.Effect
@@ -212,6 +213,11 @@ structure Pending where
   closed : Bool := false
   /-- What the arguments bound, and the fields every answer must then inhabit. -/
   contract : Option (Graphlang.Mesh.Env × List Field) := none
+  /-- The linear goals the asker has put on the stream, if it counts answers: one for each
+  answer asked for, discharged by the answer passed on (`Credit`). -/
+  credit : Option Graphlang.Mesh.Credit := none
+  /-- Where the handler is told of more credit, and that the asker has had enough. -/
+  handlerConn : Option Conn := none
 
 /-- Someone following the facts under a prefix. Who they are is kept, so that each change
 is shown to them only if they may see it then. -/
@@ -1444,6 +1450,14 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
           inst.refresh [key] []
           return ← inst.done goalPath goal next.value
     unless canInvoke do return ← inst.refuse goalPath goal "forbidden"
+    -- More credit for an invocation this connection has open: the handler may send that many more.
+    if let (.ok about, .ok more) := (args.getObjValAs? String "goal", args.getObjValAs? Nat "credit") then
+      if let some p := (← inst.pending.get)[about]? then
+        if p.asker.id == conn.id && p.handler == handler.id then
+          inst.pending.modify (·.insert about { p with credit := p.credit.map (·.grant more) })
+          handler.push (← inst.envelope goalPath "goal" (Lean.Json.mkObj
+            [("goal", about), ("credit", more), ("more", true)]))
+          return #[← inst.finish goalPath goal]
     if readOnly then return ← inst.refuse goalPath goal "read_only"
     unless fact.ready do
       return ← inst.refuse goalPath goal "not_ready" (factJson facts see fact)
@@ -1455,11 +1469,15 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
     let contract := (fieldsIn fact.manifest "outcomes").map fun outcomes => (bound, outcomes)
     let linear := (fact.manifest.getObjValAs? String "mode").toOption == some "linear"
     if linear then inst.board.modify fun b => ⟨goal :: b.pending, []⟩
+    -- An asker that names a credit gets at most that many answers until it grants more.
+    let credit := if linear then none else (args.getObjValAs? Nat "credit").toOption
     inst.pending.modify (·.insert goal
-      { asker := conn, askerPath := goalPath, handler := handler.id, linear, contract })
+      { asker := conn, askerPath := goalPath, handler := handler.id, linear, contract,
+        credit := credit.map fun n => Graphlang.Mesh.Credit.grant n {}, handlerConn := some handler })
     -- The handler sees who is asking, and never the asker's token.
     handler.push (← inst.envelope goalPath "goal" (Lean.Json.mkObj
-      [("goal", goal), ("from", Lean.Json.mkObj [("id", actor.id), ("login", actor.login)]), ("args", args)]))
+      ([("goal", (goal : Lean.Json)), ("from", Lean.Json.mkObj [("id", actor.id), ("login", actor.login)]),
+        ("args", args)] ++ (credit.map fun n => [("credit", (n : Lean.Json))]).getD [])))
     return #[]
   | some (.answer _ body) =>
     let .ok about := body.getObjValAs? String "goal" | inst.refuse goalPath goal "invalid_request"
@@ -1485,11 +1503,25 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
       p.asker.push (← inst.answer p.askerPath about value)
       p.asker.push (← inst.finish p.askerPath about)
       return #[← inst.finish goalPath goal]
+    -- Nothing is passed on that was not asked for.
+    let credit ← match p.credit with
+      | none => pure none
+      | some c =>
+        match c.pass with
+        | none => return ← inst.refuse goalPath goal "no_credit"
+        | some c => pure (some c)
+    inst.pending.modify (·.insert about { p with credit })
     p.asker.push (← inst.answer p.askerPath about value)
     return #[← inst.finish goalPath goal]
   | some (.finish _ body) =>
     let .ok about := body.getObjValAs? String "goal" | inst.refuse goalPath goal "invalid_request"
     if let some p := (← inst.pending.get)[about]? then
+      if p.asker.id == conn.id && p.handler != conn.id then
+        -- The asker has had enough. The handler is told, and nothing more is passed on.
+        inst.pending.modify (·.erase about)
+        inst.board.modify fun b => ⟨b.pending.filter (· != about), []⟩
+        if let some h := p.handlerConn then h.push (← inst.finish p.askerPath about)
+        return #[← inst.finish goalPath goal]
       unless p.handler == conn.id do return ← inst.refuse goalPath goal "unknown_goal"
       inst.pending.modify (·.erase about)
       inst.board.modify fun b => ⟨b.pending.filter (· != about), []⟩
@@ -1631,6 +1663,9 @@ def Instance.closed (inst : Instance) (conn : Conn) : IO Unit := do
   for (goal, p) in waiting do
     if p.handler == conn.id && !p.closed then
       p.asker.push (← inst.refusal p.askerPath goal "handler_gone")
+    -- An asker that has gone has had enough: its handlers stop computing for it.
+    if p.asker.id == conn.id && p.handler != conn.id then
+      if let some h := p.handlerConn then h.push (← inst.finish p.askerPath goal)
     if p.handler == conn.id || p.asker.id == conn.id then
       inst.pending.modify (·.erase goal)
 

@@ -85,6 +85,7 @@ import Graphlang.Mesh.Role
 import Graphlang.Mesh.Effect
 import Graphlang.Mesh.Data
 import Graphlang.Mesh.Lease
+import Graphlang.Mesh.Linear
 import Graphlang.Mesh.Transaction
 import Graphlang.Mesh.Dependent
 import Graphlang.Mesh.Preserve

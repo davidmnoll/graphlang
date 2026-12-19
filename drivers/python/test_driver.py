@@ -132,6 +132,46 @@ def main(binary):
                 except graphlang.Refused as e:
                     assert e.reason == "unbound", e.reason
 
+            # A stream that never ends, taken as it is wanted. The capability computes an
+            # answer only once it has been asked for, and stops when the asker has had enough.
+            made = []
+
+            def ticks(args, caller):
+                n = args.get("from", 0)
+                try:
+                    while True:
+                        made.append(n)
+                        yield n
+                        n += 1
+                finally:
+                    made.append("stopped")
+
+            ada.step("cap").step("ada").step("ticks").serve(ticks, {"mode": "persistent"})
+            with graphlang.login(55441, "ada", env["GRAPHLANG_PASSWORD"]) as caller:
+                stream = caller.step("cap").step("ada").step("ticks").stream({"from": 10}, credit=2)
+                assert stream.take(2) == [10, 11], "the first two"
+                time.sleep(0.3)
+                assert made == [10, 11], made          # nothing computed ahead of demand
+                assert stream.take(3) == [12, 13, 14]
+                time.sleep(0.3)
+                assert made == [10, 11, 12, 13, 14], made
+                stream.cancel()
+                time.sleep(0.3)
+                assert made[-1] == "stopped" and len(made) == 6, made
+                # A stream that ends: asking for more than there is gives what there is.
+                short = caller.step("cap").step("ada").step("echo").stream({"say": "hi", "times": 3}, credit=1)
+                assert [a["n"] for a in short.take(5)] == [0, 1, 2] and short.ended
+                # An asker that goes away is one that has had enough.
+                made.clear()
+                leaving = graphlang.login(55441, "ada", env["GRAPHLANG_PASSWORD"])
+                gone = leaving.step("cap").step("ada").step("ticks").stream({}, credit=1)
+                assert gone.take(1) == [0]
+                leaving._connection.close()
+                time.sleep(0.5)
+                assert made == [0, "stopped"], made
+                # Without a credit nothing is counted: every answer comes, as before.
+                assert len(cap.read({"say": "hi", "times": 4})) == 4
+
             # Manifests. A station is ready only when its camera and arm are.
             station = ada.step("cap").step("ada").step("station")
             seen = []
