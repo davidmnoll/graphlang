@@ -1,4 +1,4 @@
-import GraphlangEngine.History
+import GraphlangEngine.View
 import GraphlangEngine.Wire
 
 namespace PuddingDB.Query

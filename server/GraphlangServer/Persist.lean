@@ -1,5 +1,5 @@
 import GraphlangEngine.Graph
-import Graphlang.Store.State
+import GraphlangEngine.Shapes
 import GraphlangServer.Eval
 
 /-!

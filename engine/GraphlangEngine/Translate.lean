@@ -1,4 +1,4 @@
-import GraphlangEngine.History
+import GraphlangEngine.View
 import Graphlang.Store.Rule
 
 /-! The server's translations. Rules are stored in the `rules` scope, one pointer per rule. Every query
@@ -7,16 +7,9 @@ without knowing which format or shape the objects are stored in. A translated ob
 back: only the place it was read from changes. -/
 
 namespace PuddingDB.Translate
-open History Repo
+open Repo
 
 def scope := "rules"
-
-def rules (v : Version) : IO (Array (String × Rule)) := do
-  match v.log, v.commit with
-  | some log, some commit =>
-    return (← pointers log commit scope).filterMap fun (name, t) =>
-      ((decode t.value : Except String Rule).toOption).map (name, ·)
-  | _, _ => return #[]
 
 /-- The visible objects, and what each rule reads from each of them. Translated objects are not
 translated again. -/
@@ -33,39 +26,5 @@ structure Origin where
   name : String
   path : List Step
   deriving Lean.ToJson, Lean.FromJson, Repr, BEq
-
-/-- Every translated object that matches a type, with where it was read from. Only pointers are
-searched, since a write must say which pointer changes. -/
-def origins (v : Version) (visible : String → Bool) (rules : Array (String × Rule)) (schema : Schema) :
-    IO (Array (Value × Origin)) := do
-  let (some log, some commit) := (v.log, v.commit) | return #[]
-  let mut out := #[]
-  for s in (← Repo.scopes log commit).filter visible do
-    for (name, t) in ← pointers log commit s do
-      for (ruleName, r) in rules do
-        for (path, view) in r.occurrences t.value do
-          if schema.accepts 0 view then out := out.push (view, ⟨ruleName, s, name, path⟩)
-  return out
-
-/-- Write a changed translated object back where it was read from. The rest of the pointer's target,
-and its layout, stay as they were. With `schema`, the type the writer read the object at, fields of
-the stored object that the type does not list are kept (`Schema.carry`), so a reader that knows
-only some of an object's fields cannot erase the others by writing it back. -/
-def put (root : System.FilePath) (author base : String) (origin : Origin) (value : Value)
-    (schema : Option Schema := none) : IO (Except String String) := do
-  let head ← Version.current root
-  let some version ← head.find? base | return .error "unknown base"
-  let some (_, rule) := (← rules version).find? (·.1 == origin.rule) | return .error s!"no rule {origin.rule}"
-  let some target ← version.pointer? origin.scope origin.name | return .error s!"no pointer {origin.name}"
-  let lens := (focus origin.path).comp rule.lens
-  let value := match schema, lens.get target.value with
-    | some schema, some old => schema.carry 0 old value
-    | _, _ => value
-  let some written := lens.put value target.value
-    | return .error "this value cannot be written there: it would not read back as written"
-  let move : Move := ⟨origin.scope, origin.name, some { target with value := written }⟩
-  match ← publish root author { base, message := s!"Write through {origin.rule}", changes := #[], moves := some #[move] } with
-  | .ok id => return .ok id
-  | .error e => return .error s!"{repr e}"
 
 end PuddingDB.Translate

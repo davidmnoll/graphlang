@@ -1,5 +1,5 @@
 import Graphlang.Store.Load
-import GraphlangEngine.Repo
+import GraphlangEngine.Shapes
 import Graphlang.Store.Fixpoint
 
 /-! One version of the database, limited to what the caller may see. Type queries, SQL and Datalog all read
@@ -31,9 +31,6 @@ def ofValues (values : Array Value) : View := ofLoaded ((values.forM visit : Sta
 def extend (v : View) (extra : Array Value) : View :=
   ofLoaded ((extra.forM visit : StateM Loaded Unit).run
     { objects := v.objects, values := v.values, triples := v.triples }).2
-
-def load (log : Log) (commit : Repo.Commit) (visible : String → Bool) : IO View := do
-  return ofLoaded (← loadState log.store commit.state visible)
 
 /-- The visible objects whose structure matches a pattern. -/
 def select (v : View) (schema : Schema) : Array Value :=

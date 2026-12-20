@@ -166,11 +166,10 @@ Kept current; remove an item when it is no longer true.
 - **The account authority's passwords are beside the graph.** Accounts, sessions, grants
   and groups are nodes in a graph of their own; password verifiers and signing keys are a
   JSON file, readable only by the owner.
-- **The earlier store is still in the tree and nothing uses it to keep anything.** Its
-  query languages (types, SQL, Datalog, translation rules) run on records read from nodes.
-  Its versions, trees and values (`Store/State`, `Store/Tree`, `Store/Values` and what is
-  proved of them, and `GraphlangEngine/Repo`, `History`) are used only by their own tests
-  and by the wire's names for a commit.
+- **The query languages read records, not nodes.** Types, SQL, Datalog and translation
+  rules (`Store/Value`, `Store/Rule`, `Store/Fixpoint`, `GraphlangEngine/View`) run on
+  records read from the nodes a caller may see, made again for each query. The earlier
+  store's versions, trees and stored values are gone.
 - **Every node is held as a whole tree.** Long text is slow: nothing is shared or unfolded
   on demand, and a node given by a function has no form yet.
 - **What a box says is keyed by position.** A box's mode, place and names are a list

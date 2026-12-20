@@ -3,7 +3,7 @@ open System Lake DSL
 
 package «graphlang-engine» where
   version := v!"0.1.0"
-  testDriver := "storeTests"
+  testDriver := "graphTests"
 
 require graphlang from "../formal"
 
@@ -27,9 +27,6 @@ lean_exe fileTests where
   root := `FileTests
   srcDir := "tests"
 
-lean_exe storeTests where
-  root := `StoreTests
-  srcDir := "tests"
 
 lean_exe graphTests where
   root := `GraphTests

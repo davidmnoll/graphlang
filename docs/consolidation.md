@@ -31,7 +31,7 @@ The term model is the same in fos and graphlang, so the fos kernel is graphlang'
 | Computable evaluator, traces, budgets | `Kernel/Finite`, `Kernel/Semantics` | proved (from fos) |
 | Receipts, escrow, quorums, delegation trees with quotas | `Kernel/Distributed` | proved (from fos) |
 | Values, schemas, matching | `Store/Value`, `Store/Correctness` | proved (from pudding) |
-| Versions, commits, merge, load | `Store/State*`, `Store/Merge`, `Store/Load` | proved (from pudding) |
+| Records, lenses, rules and queries over them | `Store/Value`, `Store/Rule`, `Store/Fixpoint`, `Store/Load` | proved (from pudding); the store they came with is removed |
 | Datalog meaning and solver | `Store/Fixpoint` | proved (from pudding) |
 | Text CRDT | `Sync/Text` | proved (from pudding) |
 | Streams, replay | `Mesh/Stream` | proved (new) |
@@ -181,7 +181,7 @@ by a rows-preserving map.
 2. *Commits.* A commit is an extension of the source: earlier walks and earlier typings
    survive it. Shown of pudding's `makeCommit`. A commit is itself a node, with its version
    and its predecessor one keyed step away, so history is walked with the same handle
-   (`Mesh/Commit`). pudding edges are read as rows `(child, name)` so the name is the key.
+   (removed with the store it was about). pudding edges are read as rows `(child, name)` so the name is the key.
 3. *Schemas are types.* pudding's `Schema` and values are read as nodes of one source and
    whatever `Schema.accepts` accepts is a term of the type (`Mesh/Schema`). Sequences need
    nothing new: a sequence type is a type that contains itself.
