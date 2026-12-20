@@ -119,6 +119,9 @@ structure Log where
   /-- Records that this log has decoded, so that each one is decoded only once. -/
   private entries : IO.Ref (Std.HashMap Nat Entry)
   private atoms : IO.Ref (Std.HashMap Atom Hash)
+  /-- Hash function for packed literal atoms (defaults to `Merkle.atomHash`; graph logs pass
+  `Cid.atomCid` so packed literals share the exact row-based `Mesh/Cid` identity). -/
+  private atomHasher : Atom → Hash := Merkle.atomHash
   /-- Set while publishing, and left set if that fails. The file may then hold either version, so
   carrying on could overwrite data that it needs. -/
   private uncertain : IO.Ref Bool
@@ -205,7 +208,7 @@ def Log.atom? (log : Log) : Link → IO (Option Atom)
 
 def Log.atomHash (log : Log) (a : Atom) : IO Hash := do
   if let some h := (← log.atoms.get)[a]? then return h
-  let h := Merkle.atomHash a
+  let h := log.atomHasher a
   log.atoms.modify (·.insert a h)
   return h
 
@@ -248,7 +251,11 @@ def Log.putAtom (log : Log) (a : Atom) : IO Stored := do
   let h ← log.atomHash a
   if a.text.utf8ByteSize ≤ maxInline then return ⟨.atom a, h⟩
   if let some offset ← log.locate h then
-    unless (← log.atom? (.at offset)) == some a do corrupt "two different values have the same hash"
+    match ← log.entry offset with
+    | .atom a' =>
+      unless a' == a do corrupt "two different values have the same hash"
+    | .node nd =>
+      unless nd.hash == h do corrupt "two different values have the same hash"
     return ⟨.at offset, h⟩
   return ⟨.at (← log.append h fun self => (Record.atom a).encode self), h⟩
 
@@ -257,8 +264,11 @@ suggest a node to fall back to, which never affects the hash. -/
 def Log.putNode (log : Log) (edges : List (Stored × Stored)) (older : Option Nat := none) : IO Stored := do
   let (h, links) := Graphlang.Mesh.Stored.setNodeOf edges
   if let some offset ← log.locate h then
-    if (← log.atom? (.at offset)).isSome || (← log.node offset).edges != links then
-      corrupt "two different values have the same hash"
+    match ← log.entry offset with
+    | .node nd =>
+      unless nd.edges == links do corrupt "two different values have the same hash"
+    | .atom a =>
+      unless (← log.atomHash a) == h do corrupt "two different values have the same hash"
     return ⟨.at offset, h⟩
   let base ← older.mapM log.node
   let offset ← log.append h fun self =>
@@ -381,7 +391,7 @@ private def rebuildIndex (log : Log) (path : System.FilePath) : IO Index := do
   let index ← Index.create temporary 1024
   log.forRecords fun offset record => do
     let h ← match record with
-      | .atom a => pure (Merkle.atomHash a)
+      | .atom a => log.atomHash a
       | .full h _ | .fallback h .. => pure h
     index.insert h offset
   IO.FS.rename temporary path
@@ -392,7 +402,8 @@ private def rebuildIndex (log : Log) (path : System.FilePath) : IO Index := do
 
 /-- Open a log. Writers must hold the database's exclusive lock. Readers need no lock, because nothing
 before the committed length ever changes. -/
-def Log.open (path : System.FilePath) (writable := false) : IO Log := do
+def Log.open (path : System.FilePath) (writable := false)
+    (atomHasher : Atom → Hash := Merkle.atomHash) : IO Log := do
   if writable && !(← path.pathExists) then create path
   let file ← File.open path writable
   let header ← file.read 0 16
@@ -401,7 +412,7 @@ def Log.open (path : System.FilePath) (writable := false) : IO Log := do
   let id := getWord header 8
   let tip ← readTip file id
   let log : Log := ⟨file, id, none, ← IO.mkRef tip, ← IO.mkRef .empty, ← IO.mkRef {}, ← IO.mkRef {},
-    ← IO.mkRef {}, ← IO.mkRef {}, ← IO.mkRef false⟩
+    ← IO.mkRef {}, ← IO.mkRef {}, atomHasher, ← IO.mkRef false⟩
   unless writable do return log
   let indexPath := path.addExtension "index"
   let index ← match ← openIndex indexPath id tip with
@@ -414,7 +425,7 @@ def Log.verify (log : Log) : IO Nat := do
   let seen ← IO.mkRef (∅ : Std.HashSet Hash)
   log.forRecords fun offset record => do
     let h ← match record with
-      | .atom a => pure (Merkle.atomHash a)
+      | .atom a => log.atomHash a
       | _ =>
         let node ← log.node offset
         let pairs ← node.edges.mapM fun (e, c) => do return (← log.hash e, ← log.hash c)

@@ -176,4 +176,180 @@ theorem cid_ext {a b : List (FNode × FNode)} (h : ∀ z, z ∈ a ↔ z ∈ b) :
     cid (ofFRows a) = cid (ofFRows b) := by
   rw [cid, cid, canon_ext h]
 
+/-! ## Fast proved literal identities (no `FNode` tree allocation) -/
+
+theorem idOf_row (a b : FNode) : idOf (FNode.row a b) = Stored.setHash [(idOf b, idOf a)] := rfl
+
+def zeroHash : Hash := idOf fZero
+def oneHash : Hash := idOf fOne
+def bitHash (b : Bool) : Hash := if b then oneHash else zeroHash
+
+/-- Hash of `Data.pos n` computed directly by binary recursion without building `FNode`s. -/
+def idOfPos (n : Nat) : Hash :=
+  if h : n = 0 then zeroHash
+  else Stored.setHash [(idOfPos (n / 2), bitHash (n % 2 == 1))]
+decreasing_by omega
+
+theorem idOfPos_zero : idOfPos 0 = zeroHash := by rw [idOfPos]; simp
+theorem idOfPos_succ {n : Nat} (h : n ≠ 0) :
+    idOfPos n = Stored.setHash [(idOfPos (n / 2), bitHash (n % 2 == 1))] := by
+  rw [idOfPos]; simp [h]
+
+theorem idOf_fZero : idOf fZero = zeroHash := rfl
+theorem idOf_fOne : idOf fOne = oneHash := rfl
+
+theorem idOf_encBit (b : Bool) : idOf (encBit b) = bitHash b := by
+  cases b
+  · simp only [encBit, bitHash, Bool.false_eq_true, ↓reduceIte, idOf_fZero]
+  · simp only [encBit, bitHash, ↓reduceIte, idOf_fOne]
+
+theorem idOf_pos (n : Nat) : idOf (pos n) = idOfPos n := by
+  induction n using Nat.strongRecOn with
+  | _ n ih =>
+    by_cases h : n = 0
+    · subst h; rw [pos_zero, idOfPos_zero, idOf_fZero]
+    · rw [pos_succ h, idOfPos_succ h, idOf_row, ih (n / 2) (by omega), idOf_encBit]
+
+private def posTableGo : Nat → Array Hash → Array Hash
+  | 0, acc => acc
+  | n + 1, acc =>
+    let i := acc.size
+    let h := if h0 : i = 0 then zeroHash
+      else Stored.setHash [(acc[i / 2]'(by omega), bitHash (i % 2 == 1))]
+    posTableGo n (acc.push h)
+
+/-- Bottom-up table `[idOfPos 0, ..., idOfPos (len - 1)]` in linear time. -/
+def posTable (len : Nat) : Array Hash := posTableGo len (Array.mkEmpty len)
+
+private theorem posTableGo_inv : ∀ (n : Nat) (acc : Array Hash),
+    (∀ j (hj : j < acc.size), acc[j] = idOfPos j) →
+    (posTableGo n acc).size = acc.size + n ∧
+    (∀ j (hj : j < (posTableGo n acc).size), (posTableGo n acc)[j] = idOfPos j)
+  | 0, acc, hacc => ⟨by simp [posTableGo], hacc⟩
+  | n + 1, acc, hacc => by
+    simp only [posTableGo]
+    let hval : Hash := if h0 : acc.size = 0 then zeroHash
+      else Stored.setHash [(acc[acc.size / 2]'(by omega), bitHash (acc.size % 2 == 1))]
+    have hnext : hval = idOfPos acc.size := by
+      dsimp only [hval]
+      by_cases h0 : acc.size = 0
+      · simp [h0, idOfPos_zero]
+      · simp only [h0, ↓reduceDIte]
+        rw [idOfPos_succ h0, hacc (acc.size / 2) (by omega)]
+    have hacc' : ∀ j (hj : j < (acc.push hval).size), (acc.push hval)[j] = idOfPos j := by
+      intro j hj
+      rw [Array.size_push] at hj
+      by_cases hlt : j < acc.size
+      · rw [Array.getElem_push_lt hlt]
+        exact hacc j hlt
+      · have heq : j = acc.size := by omega
+        subst heq
+        rw [Array.getElem_push_eq]
+        exact hnext
+    obtain ⟨hsz, hget⟩ := posTableGo_inv n (acc.push hval) hacc'
+    refine ⟨?_, hget⟩
+    rw [hsz, Array.size_push]
+    omega
+
+theorem posTable_size (len : Nat) : (posTable len).size = len := by
+  have ⟨hsz, _⟩ := posTableGo_inv len (Array.mkEmpty len) (fun j hj => by simp at hj)
+  simpa [posTable] using hsz
+
+theorem posTable_get (len : Nat) (j : Nat) (hj : j < (posTable len).size) :
+    (posTable len)[j] = idOfPos j :=
+  (posTableGo_inv len (Array.mkEmpty len) (fun j hj => by simp at hj)).2 j hj
+
+def idOfPosCached (tbl : Array Hash) (n : Nat) : Hash :=
+  if h : n < tbl.size then tbl[n] else idOfPos n
+
+theorem idOfPosCached_eq (len n : Nat) : idOfPosCached (posTable len) n = idOfPos n := by
+  unfold idOfPosCached
+  split
+  · exact posTable_get len n _
+  · rfl
+
+private def strPairsFast (tbl : Array Hash) : Nat → List Char → List Pair
+  | _, [] => []
+  | i, c :: cs => (idOfPosCached tbl i, idOfPosCached tbl c.toNat) :: strPairsFast tbl (i + 1) cs
+
+private theorem pairsOf_listToFRowList : ∀ (xs : List (FNode × FNode)),
+    pairsOf (listToFRowList xs) = xs.map fun p => (idOf p.2, idOf p.1)
+  | [] => rfl
+  | (l, r) :: rest => by
+    simp only [listToFRowList, pairsOf, List.map_cons, pairsOf_listToFRowList rest]
+
+theorem idOf_ofFRows (xs : List (FNode × FNode)) :
+    idOf (ofFRows xs) = Stored.setHash (xs.map fun p => (idOf p.2, idOf p.1)) := by
+  unfold ofFRows
+  simp only [idOf, pairsOf_listToFRowList]
+
+private theorem strPairsFast_eq (len : Nat) : ∀ (i : Nat) (cs : List Char),
+    strPairsFast (posTable len) i cs =
+      (indexed i (cs.map fun c => encNat c.toNat)).map fun p => (idOf p.2, idOf p.1)
+  | _, [] => rfl
+  | i, c :: cs => by
+    simp only [strPairsFast, List.map_cons, indexed, encNat, idOfPosCached_eq, idOf_pos]
+    congr 1
+    exact strPairsFast_eq len (i + 1) cs
+
+def kind2Hash : Hash := idOf (kind 2)
+def kind3Hash : Hash := idOf (kind 3)
+
+/-- Identity of `Read.ofStr s` (specification). -/
+def cidStr (s : String) : Hash := cid (Read.ofStr s)
+
+/-- Fast identity of `Read.ofStr s` computed directly from its characters without allocating
+any `FNode` tree (`cidStr_eq_fast`). -/
+def cidStrFast (s : String) : Hash :=
+  let cs := s.toList
+  let tbl := posTable (max cs.length 128)
+  Stored.setHash [(kind3Hash, Stored.setHash (strPairsFast tbl 0 cs))]
+
+@[csimp] theorem cidStr_eq_fast : @cidStr = @cidStrFast := by
+  funext s
+  unfold cidStr cidStrFast cid
+  dsimp only
+  rw [canon_ofStr, Read.ofStr, tagged, idOf_row, encStr, encList, idOf_ofFRows,
+    ← strPairsFast_eq (max s.toList.length 128) 0 s.toList]
+  rfl
+
+/-- Identity of `Read.ofInt i` (specification). -/
+def cidInt (i : Int) : Hash := cid (Read.ofInt i)
+
+/-- Fast identity of `Read.ofInt i` without allocating `FNode`s (`cidInt_eq_fast`). -/
+def cidIntFast (i : Int) : Hash :=
+  Stored.setHash [(kind2Hash, Stored.setHash [(idOfPos i.natAbs, bitHash (decide (i < 0)))])]
+
+@[csimp] theorem cidInt_eq_fast : @cidInt = @cidIntFast := by
+  funext i
+  unfold cidInt cidIntFast cid
+  rw [canon_ofInt, Read.ofInt, tagged, idOf_row, encInt, idOf_row, encNat, idOf_pos, idOf_encBit]
+  rfl
+
+/-- The canonical node identity of a packed literal (`Atom`), matching `cid` on its expanded
+`FNode` (`atomCid_literal?`). -/
+def atomCid : Atom → Option Hash
+  | ⟨.str, s⟩ => some (cidStr s)
+  | ⟨.int, s⟩ => s.toInt?.map cidInt
+  | _ => none
+
+/-- A packed literal's `atomCid` equals the row-based `cid` of the node it encodes. -/
+theorem atomCid_literal? {n : FNode} {a : Atom} (h : literal? n = some a) :
+    atomCid a = some (cid n) := by
+  have hof := ofLiteral_literal? h
+  unfold literal? at h
+  split at h
+  · split at h
+    · rename_i s hs
+      cases h
+      simp [atomCid, cidStr, hs]
+    · cases h
+  · split at h
+    · split at h
+      · rename_i i hi
+        cases h
+        simp [atomCid, cidInt, Int.toInt?_repr, hi.2]
+      · cases h
+    · cases h
+
 end Graphlang.Mesh.Cid

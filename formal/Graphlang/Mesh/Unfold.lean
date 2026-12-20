@@ -29,9 +29,9 @@ Left out: the kernel's hit events, and so coherence, budgets and linearity; `ste
 the nodes reached and not how.
 
 A definition is identified by its name and state, so two definitions of the same rows are
-different references. That they are the same node is not decided; it is claimed with
-evidence that is checked (`checkSame`). The evidence is a node, and a hit takes it
-(`steps_given`).
+different references. Whether two nodes are equal is not decided by comparing what they
+unfold to. As in the kernel, an equation is a claim, and it holds in a scope by a proof
+that is checked ("Claims and their proofs").
 -/
 
 namespace Graphlang.Mesh.Unfold
@@ -45,7 +45,7 @@ structure Nodes (m : Type → Type) (A : Type) where
 
 section Eval
 
-variable {m : Type → Type} [Monad m] {A : Type}
+variable {m : Type → Type} [Monad m] {A : Type} [BEq A]
 
 /-- Gather what `f` finds for each. -/
 def each {α β : Type} (f : α → m (List β)) : List α → m (List β)
@@ -55,11 +55,11 @@ def each {α β : Type} (f : α → m (List β)) : List α → m (List β)
     let xs ← each f as
     pure (x ++ xs)
 
-/-- Hit and id at a scope. `same` says when a key is what was asked for. -/
-def top (N : Nodes m A) (same : A → A → Bool) (zero env x : A) : m (List A) := do
+/-- Hit and id at a scope. -/
+def top (N : Nodes m A) (zero env x : A) : m (List A) := do
   let rs ← N.rows env
   pure (rs.flatMap fun p =>
-    (if same p.2 x then [p.1] else []) ++ (if same p.1 zero && same p.2 zero then [x] else []))
+    (if p.2 == x then [p.1] else []) ++ (if p.1 == zero && p.2 == zero then [x] else []))
 
 /-- Chain at a scope, with `sub` for the two steps inside it. -/
 def chain (N : Nodes m A) (sub : A → A → m (List A)) (env x : A) : m (List A) := do
@@ -88,69 +88,31 @@ def descend (N : Nodes m A) (stepEnv : A → A → m (List A)) (env : A) : Nat �
     pure (here ++ below)
 
 /-- Every node one step away, with chains nested at most `d` deep. -/
-def steps (N : Nodes m A) (same : A → A → Bool) (zero : A) (depth : Nat) :
-    Nat → A → A → m (List A)
-  | 0, env, x => descend N (top N same zero) env depth x
+def steps (N : Nodes m A) (zero : A) (depth : Nat) : Nat → A → A → m (List A)
+  | 0, env, x => descend N (top N zero) env depth x
   | d + 1, env, x =>
     descend N (fun e y => do
-      let a ← top N same zero e y
-      let b ← chain N (steps N same zero depth d) e y
+      let a ← top N zero e y
+      let b ← chain N (steps N zero depth d) e y
       pure (a ++ b)) env depth x
 
 /-- The nodes reached from which there is no step, within `fuel` steps. -/
-def values [BEq A] (N : Nodes m A) (same : A → A → Bool) (zero : A) (depth d : Nat) (env : A) :
-    Nat → A → m (List A)
+def values (N : Nodes m A) (zero : A) (depth d : Nat) (env : A) : Nat → A → m (List A)
   | 0, x => pure [x]
   | fuel + 1, x => do
-    let next ← steps N same zero depth d env x
+    let next ← steps N zero depth d env x
     if next.isEmpty then pure [x]
     else do
-      let found ← each (values N same zero depth d env fuel) next
+      let found ← each (values N zero depth d env fuel) next
       pure found.eraseDups
 
 end Eval
 
-/-! ## Over a source, it is the step relation
-
-`StepBy` is the five rules with the comparison in hit and id left open. With equality it is
-the one step relation (`StepBy.step`). -/
+/-! ## Over a source, it is the one step relation -/
 
 section Sound
 
-variable {A : Type}
-
-inductive StepBy (S : Source A) (b : Builder S) (same : A → A → Prop) : A → A → A → Prop where
-  | hit {env x key out : A} : (out, key) ∈ S.rows env → same key x → StepBy S b same env x out
-  | id {env x l r : A} : (l, r) ∈ S.rows env → same l b.zero → same r b.zero →
-      StepBy S b same env x x
-  | chain {env head proj x v out : A} : (head, proj) ∈ S.rows env →
-      StepBy S b same proj x v → StepBy S b same head v out → StepBy S b same env x out
-  | rowLeft {env body l r l' : A} (k : Nat) : (S.rows body)[k]? = some (l, r) →
-      StepBy S b same env l l' →
-      StepBy S b same env body (b.ofRows ((S.rows body).set k (l', r)))
-  | rowRight {env body l r r' : A} (k : Nat) : (S.rows body)[k]? = some (l, r) →
-      StepBy S b same env r r' →
-      StepBy S b same env body (b.ofRows ((S.rows body).set k (l, r')))
-
-theorem StepBy.step {S : Source A} {b : Builder S} {env x out : A}
-    (s : StepBy S b Eq env x out) : Step S b env x out := by
-  induction s with
-  | hit h e => subst e; exact .hit h
-  | id h e₁ e₂ => subst e₁; subst e₂; exact .id h
-  | chain h _ _ ih₁ ih₂ => exact .chain h ih₁ ih₂
-  | rowLeft k h _ ih => exact .rowLeft k h ih
-  | rowRight k h _ ih => exact .rowRight k h ih
-
-/-- A weaker comparison allows every step a stronger one does. -/
-theorem StepBy.mono {S : Source A} {b : Builder S} {same same' : A → A → Prop}
-    (hs : ∀ a c, same a c → same' a c) {env x out : A} (s : StepBy S b same env x out) :
-    StepBy S b same' env x out := by
-  induction s with
-  | hit h e => exact .hit h (hs _ _ e)
-  | id h e₁ e₂ => exact .id h (hs _ _ e₁) (hs _ _ e₂)
-  | chain h _ _ ih₁ ih₂ => exact .chain h ih₁ ih₂
-  | rowLeft k h _ ih => exact .rowLeft k h ih
-  | rowRight k h _ ih => exact .rowRight k h ih
+variable {A : Type} [DecidableEq A]
 
 /-- A source that can build, asked directly. -/
 def ofSource (S : Source A) (b : Builder S) : Nodes Id A := ⟨S.rows, b.ofRows⟩
@@ -167,33 +129,35 @@ theorem mem_each {α β : Type} {f : α → Id (List β)} {l : List α} {y : β}
     y ∈ Id.run (each f l) ↔ ∃ a ∈ l, y ∈ Id.run (f a) := by
   rw [each_id, List.mem_flatMap]
 
-variable {S : Source A} {b : Builder S} {same : A → A → Bool}
+variable {S : Source A} {b : Builder S}
 
-local notation "By" same => fun a c => same a c = true
-
-theorem top_sound {env x out : A} (h : out ∈ Id.run (top (ofSource S b) same b.zero env x)) :
-    StepBy S b (By same) env x out := by
+theorem top_sound {env x out : A} (h : out ∈ Id.run (top (ofSource S b) b.zero env x)) :
+    Step S b env x out := by
   have h' : out ∈ (S.rows env).flatMap fun p =>
-      (if same p.2 x then [p.1] else []) ++
-        (if same p.1 b.zero && same p.2 b.zero then [x] else []) := h
+      (if p.2 == x then [p.1] else []) ++
+        (if p.1 == b.zero && p.2 == b.zero then [x] else []) := h
   obtain ⟨⟨l, r⟩, hp, ho⟩ := List.mem_flatMap.1 h'
   rcases List.mem_append.1 ho with ho | ho
-  · by_cases hx : same r x = true
-    · simp only [hx, ite_true, List.mem_singleton] at ho
+  · by_cases hx : r = x
+    · subst hx
+      simp at ho
       subst ho
-      exact .hit hp hx
+      exact .hit hp
     · simp [hx] at ho
-  · by_cases hz : (same l b.zero && same r b.zero) = true
-    · simp only [hz, ite_true, List.mem_singleton] at ho
+  · by_cases hz : l = b.zero ∧ r = b.zero
+    · obtain ⟨rfl, rfl⟩ := hz
+      simp at ho
       subst ho
-      have hz' := Bool.and_eq_true_iff.1 hz
-      exact .id hp hz'.1 hz'.2
-    · simp [hz] at ho
+      exact .id hp
+    · have : (l == b.zero && r == b.zero) = false := by
+        simpa [Bool.and_eq_false_iff] using fun e => (not_and.1 hz e)
+      simp [this] at ho
 
+omit [DecidableEq A] in
 theorem descend_sound {stepEnv : A → A → Id (List A)} {env : A}
-    (hEnv : ∀ y out, out ∈ Id.run (stepEnv env y) → StepBy S b (By same) env y out) :
+    (hEnv : ∀ y out, out ∈ Id.run (stepEnv env y) → Step S b env y out) :
     ∀ (depth : Nat) (x out : A),
-      out ∈ Id.run (descend (ofSource S b) stepEnv env depth x) → StepBy S b (By same) env x out
+      out ∈ Id.run (descend (ofSource S b) stepEnv env depth x) → Step S b env x out
   | 0, x, out, h => hEnv x out h
   | depth + 1, x, out, h => by
     have h' : out ∈ Id.run (stepEnv env x) ++
@@ -223,9 +187,10 @@ theorem descend_sound {stepEnv : A → A → Id (List A)} {env : A}
         subst e'
         exact .rowRight k hrow (descend_sound hEnv depth r r' hr)
 
+omit [DecidableEq A] in
 theorem chain_sound {sub : A → A → Id (List A)}
-    (hSub : ∀ e y out, out ∈ Id.run (sub e y) → StepBy S b (By same) e y out) {env x out : A}
-    (h : out ∈ Id.run (chain (ofSource S b) sub env x)) : StepBy S b (By same) env x out := by
+    (hSub : ∀ e y out, out ∈ Id.run (sub e y) → Step S b e y out) {env x out : A}
+    (h : out ∈ Id.run (chain (ofSource S b) sub env x)) : Step S b env x out := by
   have h' : out ∈ Id.run (each (fun (p : A × A) =>
       (do
         let vs ← sub p.2 x
@@ -235,113 +200,109 @@ theorem chain_sound {sub : A → A → Id (List A)}
   obtain ⟨v, hv, hout⟩ := mem_each.1 ho'
   exact .chain hp (hSub _ _ _ hv) (hSub _ _ _ hout)
 
-/-- Whatever is found is a step by the comparison given. -/
-theorem steps_by (depth : Nat) : ∀ (d : Nat) (env x out : A),
-    out ∈ Id.run (steps (ofSource S b) same b.zero depth d env x) →
-      StepBy S b (By same) env x out
+/-- Whatever is found is a step. -/
+theorem steps_sound (depth : Nat) : ∀ (d : Nat) (env x out : A),
+    out ∈ Id.run (steps (ofSource S b) b.zero depth d env x) → Step S b env x out
   | 0, env, x, out, h => descend_sound (fun _ _ => top_sound) depth x out h
   | d + 1, env, x, out, h => by
     refine descend_sound (stepEnv := fun e y => do
-      let a ← top (ofSource S b) same b.zero e y
-      let c ← chain (ofSource S b) (steps (ofSource S b) same b.zero depth d) e y
+      let a ← top (ofSource S b) b.zero e y
+      let c ← chain (ofSource S b) (steps (ofSource S b) b.zero depth d) e y
       pure (a ++ c)) (fun y o ho => ?_) depth x out h
-    have ho' : o ∈ Id.run (top (ofSource S b) same b.zero env y) ++
-        Id.run (chain (ofSource S b) (steps (ofSource S b) same b.zero depth d) env y) := ho
+    have ho' : o ∈ Id.run (top (ofSource S b) b.zero env y) ++
+        Id.run (chain (ofSource S b) (steps (ofSource S b) b.zero depth d) env y) := ho
     rcases List.mem_append.1 ho' with ho' | ho'
     · exact top_sound ho'
-    · exact chain_sound (fun e y o => steps_by depth d e y o) ho'
-
-/-- Comparing references, whatever is found is a step of the one step relation. -/
-theorem steps_sound [DecidableEq A] (depth d : Nat) (env x out : A)
-    (h : out ∈ Id.run (steps (ofSource S b) (· == ·) b.zero depth d env x)) :
-    Step S b env x out :=
-  ((steps_by depth d env x out h).mono fun _ _ e => beq_iff_eq.1 e).step
+    · exact chain_sound (fun e y o => steps_sound depth d e y o) ho'
 
 end Sound
 
-/-! ## Equal by a proof
+/-! ## Claims and their proofs
 
-References are compared as references, so two that stand for the same node can differ: two
-definitions of the same rows, or a definition and a table entry. Nothing here decides
-whether they are the same. Instead the claim is made with its evidence: a list of pairs
-said to be equal, in which the rows of each pair match up to the pairs listed. Checking
-that is finite even when the nodes are not, and a list that passes is a bisimulation, the
-kernel's equality (`checkSame_sound`). -/
+This is the kernel's `Certificate`, over references. A row `(out, inp)` of a claim says
+that `inp` reaches `out` by steps in a scope: the right implies the left. An equation
+between `a` and `b` is the claim with the rows `(b, a)` and `(a, b)`.
 
-section Same
+A proof gives a path for each row of the claim. A path is the node the kernel's
+`Certificate.encode` makes: no rows when there is nothing left to do, and otherwise one
+row, the node stepped to and the rest of the path. Checking replays it: each node named
+must be one step from the last. Nothing is searched for and nothing is unfolded that the
+steps do not ask for. A path that replays is a chain of steps (`replay_sound`); that a
+proof which passes has such a path for every row of the claim is checked by example only. -/
 
-variable {A : Type} [DecidableEq A]
+section Certificate
 
-def related (pairs : List (A × A)) (a b : A) : Bool := a == b || pairs.contains (a, b)
+variable {m : Type → Type} [Monad m] {A : Type} [BEq A]
 
-/-- Every row on one side has a row on the other that it is related to. -/
-def covered (pairs : List (A × A)) (ra rb : List (A × A)) : Bool :=
-  ra.all fun p => rb.any fun q => related pairs p.1 q.1 && related pairs p.2 q.2
+/-- Whether `path` leads from `a` to `c` by steps in `env`. -/
+def replay (N : Nodes m A) (zero : A) (depth d : Nat) (env : A) : Nat → A → A → A → m Bool
+  | 0, _, _, _ => pure false
+  | fuel + 1, a, c, path => do
+    let rows ← N.rows path
+    match rows with
+    | [] => pure (a == c)
+    | [(mid, rest)] => do
+      let next ← steps N zero depth d env a
+      if next.contains mid then replay N zero depth d env fuel mid c rest else pure false
+    | _ => pure false
 
-/-- Whether the pairs are evidence for themselves. -/
-def checkSame (S : Source A) (pairs : List (A × A)) : Bool :=
-  pairs.all fun ab =>
-    covered pairs (S.rows ab.1) (S.rows ab.2) &&
-      (S.rows ab.2).all fun q => (S.rows ab.1).any fun p =>
-        related pairs p.1 q.1 && related pairs p.2 q.2
+/-- Whether `paths` has, for each row `(out, inp)` of the claim, a path from `inp` to
+`out`. Its rows are `(row, path)`, where `row` is the node with the one row claimed. -/
+def proves (N : Nodes m A) (zero : A) (depth d fuel : Nat) (env claim paths : A) : m Bool := do
+  let wanted ← N.rows claim
+  let given ← N.rows paths
+  let found ← each (fun (goal : A × A) => do
+    let tried ← each (fun (entry : A × A) => do
+      let row ← N.rows entry.1
+      if row == [goal] then
+        return [← replay N zero depth d env fuel goal.2 goal.1 entry.2]
+      else return []) given
+    return [tried.contains true]) wanted
+  return found.all id
 
-/-- Pairs that pass are equal as the kernel means it. -/
-theorem checkSame_sound {S : Source A} {pairs : List (A × A)} (h : checkSame S pairs = true)
-    {a b : A} (hab : (a, b) ∈ pairs) : Fos.Core.Bisim S.coalgebra a b := by
-  refine ⟨fun a b => related pairs a b = true, ?_, by simp [related, hab]⟩
-  intro (a : A) (b : A) hr
-  have hr' : a = b ∨ (a, b) ∈ pairs := by
-    simpa only [related, Bool.or_eq_true, beq_iff_eq, List.contains_iff_mem] using hr
-  rcases hr' with rfl | hm
-  · have self : ∀ x : A, related pairs x x = true := fun x => by
-      show (x == x || pairs.contains (x, x)) = true
-      rw [beq_self_eq_true, Bool.true_or]
-    exact ⟨fun l r hl => ⟨l, r, hl, self l, self r⟩, fun l r hl => ⟨l, r, hl, self l, self r⟩⟩
-  · have hp := List.all_eq_true.1 h (a, b) hm
-    simp only [covered, Bool.and_eq_true, List.all_eq_true, List.any_eq_true] at hp
-    obtain ⟨h1, h2⟩ := hp
-    constructor
-    · intro l r hl
-      obtain ⟨q, hq, e1, e2⟩ := h1 (l, r) hl
-      exact ⟨q.1, q.2, hq, e1, e2⟩
-    · intro l r hl
-      obtain ⟨p, hp, e1, e2⟩ := h2 (l, r) hl
-      exact ⟨p.1, p.2, hp, e1, e2⟩
+end Certificate
 
-/-! ### The evidence is a node, and a hit takes it
+section CertificateSound
 
-The pairs are the rows of a node, so evidence is kept, sent and held like anything else.
-Given such a node, a key is what was asked for when the two are the same reference or a
-pair of the evidence. Every hit then matched a key equal to what was asked
-(`steps_given`). -/
+variable {A : Type} [DecidableEq A] {S : Source A} {b : Builder S}
 
-/-- The pairs of an evidence node, if they pass. -/
-def evidence (S : Source A) (ev : A) : Option (List (A × A)) :=
-  if checkSame S (S.rows ev) then some (S.rows ev) else none
+/-- Reached by steps. -/
+inductive Reach (S : Source A) (b : Builder S) (env : A) : A → A → Prop where
+  | refl (a : A) : Reach S b env a a
+  | step {a mid c : A} : Step S b env a mid → Reach S b env mid c → Reach S b env a c
 
-theorem related_bisim {S : Source A} {ev : A} {pairs : List (A × A)}
-    (h : evidence S ev = some pairs) {a c : A} (hr : related pairs a c = true) :
-    Fos.Core.Bisim S.coalgebra a c := by
-  unfold evidence at h
-  split at h
-  · rename_i hc
-    cases h
-    have hr' : a = c ∨ (a, c) ∈ S.rows ev := by
-      simpa only [related, Bool.or_eq_true, beq_iff_eq, List.contains_iff_mem] using hr
-    rcases hr' with rfl | hm
-    · exact Fos.Core.bisim_refl _ _
-    · exact checkSame_sound hc hm
-  · cases h
+theorem replay_sound (depth d : Nat) (env : A) : ∀ (fuel : Nat) (a c path : A),
+    Id.run (replay (ofSource S b) b.zero depth d env fuel a c path) = true → Reach S b env a c
+  | 0, _, _, _, h => by cases h
+  | fuel + 1, a, c, path, h => by
+    have e : Id.run (replay (ofSource S b) b.zero depth d env (fuel + 1) a c path) =
+        (match S.rows path with
+        | [] => a == c
+        | [(mid, rest)] =>
+          if (Id.run (steps (ofSource S b) b.zero depth d env a)).contains mid then
+            Id.run (replay (ofSource S b) b.zero depth d env fuel mid c rest)
+          else false
+        | _ => false) := by
+      show Id.run (match S.rows path with
+        | [] => (pure (a == c) : Id Bool)
+        | [(mid, rest)] => (do
+          let next ← steps (ofSource S b) b.zero depth d env a
+          if next.contains mid then replay (ofSource S b) b.zero depth d env fuel mid c rest
+          else pure false : Id Bool)
+        | _ => pure false) = _
+      split <;> rfl
+    have h' := e ▸ h
+    split at h'
+    · rw [beq_iff_eq.1 h']
+      exact .refl _
+    · split at h'
+      · rename_i hmid
+        exact .step (steps_sound depth d env a _ (List.contains_iff_mem.1 hmid))
+          (replay_sound depth d env fuel _ c _ h')
+      · cases h'
+    · cases h'
 
-/-- With evidence, whatever is found is a step in which each key hit is equal, as the
-kernel means it, to what was asked. -/
-theorem steps_given {S : Source A} {b : Builder S} {ev : A} {pairs : List (A × A)}
-    (h : evidence S ev = some pairs) (depth d : Nat) (env x out : A)
-    (hs : out ∈ Id.run (steps (ofSource S b) (related pairs) b.zero depth d env x)) :
-    StepBy S b (Fos.Core.Bisim S.coalgebra) env x out :=
-  (steps_by depth d env x out hs).mono fun _ _ e => related_bisim h e
-
-end Same
+end CertificateSound
 
 /-! ## A table of shared nodes, and definitions
 
@@ -434,7 +395,7 @@ def viaTable (d : Nat) (env x : FNode) : List FNode :=
   let run : StateM Table (List Nat) := do
     let e ← Table.put env
     let a ← Table.put x
-    steps (Table.asNodes noDefs) (· == ·) (held 0) (size x) d e a
+    steps (Table.asNodes noDefs) (held 0) (size x) d e a
   let (found, t) := run {}
   found.map fun ref => Canon.canon (Table.tree noDefs t (size env + size x + 1) ref)
 
@@ -477,7 +438,7 @@ def omega : Nat := defined 0 2
     let env ← Table.intern [(omega, held 0)]
     let x ← Table.intern [(held 0, omega)]
     let want ← Table.intern [(omega, omega)]
-    return (x, want, ← steps (Table.asNodes omegaDefs) (· == ·) (held 0) 2 0 env x)
+    return (x, want, ← steps (Table.asNodes omegaDefs) (held 0) 2 0 env x)
   let ((_, want, found), _) := run {}
   found.contains want
 
@@ -494,42 +455,38 @@ def countDefs : Definitions := fun name state =>
 /-! ### Two definitions of one node
 
 `omega` again, written with its row unrolled once: state 3 has the row `(one, 4)` and
-state 4 the row `(one, 3)`. The references differ and the node is the same; the evidence
-is three pairs. A claim that `omega` is the empty node has no evidence. -/
+state 4 the row `(one, 3)`. The references differ. -/
 
 def twoDefs : Definitions := fun name state =>
   if name == 0 then Table.ofGraph 0 omegaTable state
   else if name == 1 then Table.ofGraph 1 [(1, [(0, 0)]), (3, [(1, 4)]), (4, [(1, 3)])] state
   else []
 
-def twoSource : Source Nat := ⟨Table.rows twoDefs {}⟩
-
 #guard omega != defined 1 3
-#guard checkSame twoSource
-  [(omega, defined 1 3), (omega, defined 1 4), (defined 0 1, defined 1 1), (defined 0 0, defined 1 0)]
-#guard !checkSame twoSource [(omega, held 0)]
-#guard !checkSame twoSource [(omega, defined 1 3)]
 
-/-! ### A hit by evidence
+/-! ### An equation and its proof
 
-A scope answers under the unrolled `omega`. Asked for the other `omega` it has nothing,
-until it is given the evidence, which is a node in the table. -/
+The scope says that the two `omega`s step to each other. The equation between them is the
+claim with both rows. The proof has a path for each; with one path missing it does not
+pass, and neither does a path through a node that is not a step away. -/
 
-def givenEvidence (withEvidence : Bool) : Bool :=
-  let run : StateM Table Bool := do
-    let answer ← Table.intern [(held 0, held 0)]
-    let env ← Table.intern [(answer, defined 1 3)]
-    let ev ← Table.intern
-      [(omega, defined 1 3), (omega, defined 1 4), (defined 0 1, defined 1 1), (defined 0 0, defined 1 0)]
-    let t ← get
-    -- Evidence is read with the key first: a row `(asked, key)` says the key is `asked`.
-    let pairs := ((evidence ⟨Table.rows twoDefs t⟩ ev).getD []).map fun p => (p.2, p.1)
-    let same := if withEvidence then related pairs else (· == ·)
-    return (← steps (Table.asNodes twoDefs) same (held 0) 0 0 env omega).contains answer
-  (run {}).1
-
-#guard givenEvidence true
-#guard !givenEvidence false
+#guard
+  let other := defined 1 3
+  let run : StateM Table (Bool × Bool × Bool) := do
+    let N := Table.asNodes twoDefs
+    let scope ← Table.intern [(other, omega), (omega, other)]
+    let claim ← Table.intern [(other, omega), (omega, other)]
+    let forward ← Table.intern [(other, omega)]
+    let back ← Table.intern [(omega, other)]
+    let toOther ← Table.intern [(other, held 0)]
+    let toOmega ← Table.intern [(omega, held 0)]
+    let proof ← Table.intern [(forward, toOther), (back, toOmega)]
+    let half ← Table.intern [(forward, toOther)]
+    let wrong ← Table.intern [(forward, toOmega), (back, toOmega)]
+    return (← proves N (held 0) 0 0 4 scope claim proof,
+      ← proves N (held 0) 0 0 4 scope claim half,
+      ← proves N (held 0) 0 0 4 scope claim wrong)
+  (run {}).1 == (true, false, false)
 
 end Checks
 

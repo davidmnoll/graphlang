@@ -41,7 +41,7 @@ def overStored (dir : System.FilePath) : IO Unit := do
     let some e ← g.heldAt v "s" (Cid.cid (Read.ofStr "env")) | throw (IO.userError "env")
     let some a ← g.heldAt v "s" (Cid.cid (Read.ofStr "x")) | throw (IO.userError "x")
     let zero ← g.log.putNode []
-    let outs ← Unfold.steps g.asNodes (· == ·) zero 16 1 e a
+    let outs ← Unfold.steps g.asNodes zero 16 1 e a
     outs.mapM fun s => g.get s.link
   let t1 ← IO.monoMsNow
   let want := (Fos.Core.Finite.evalStepData 1 [] [] env x).map fun w => Canon.canon w.1
@@ -86,7 +86,25 @@ def main : IO Unit := IO.FS.withTempDir fun dir => do
   let h2 ← graph (dir / "g" / "graph")
   chk ((← h2.head) == v3 && (← h2.at? v3 "x" "k") == some (Canon.canon a)) "reopen"
   chk ((← h2.find? l1.id).isSome) "staged survives"
-  -- long text
+  -- Packed literals preserve exact `Mesh/Cid` identity AND unfold lazily when stepped into!
+  for s in ["", "a", "hello world", "éü😀", String.ofList (List.replicate 50 'x')] do
+    chk (Cid.cidStr s == Cid.cid (Read.ofStr s)) s!"cidStr matches cid on '{s}'"
+  for i in [(0 : Int), 1, -1, 42, -999999, 9223372036854775807, -9223372036854775808] do
+    chk (Cid.cidInt i == Cid.cid (Read.ofInt i)) s!"cidInt matches cid on {i}"
+  -- Step inside a packed literal via `Unfold.steps`: replacing kind 3 with kind 2 turns a packed
+  -- string's outer row lazily into its exact expanded row result!
+  let lazyOk ← withGraph (dir / "g" / "graph") fun g => do
+    let packed ← g.put (Read.ofStr "hi")
+    let k3 ← g.put (Data.kind 3)
+    let target ← g.put (Read.ofNat 9)
+    let env ← g.asNodes.ofRows [(target, k3)]
+    let zero ← g.log.putNode []
+    let outs ← Unfold.steps g.asNodes zero 2 0 env packed
+    let got ← outs.mapM fun s => g.get s.link
+    let want := (Fos.Core.Finite.evalStepData 0 [] [] (Fos.Core.Finite.ofFRows [(Read.ofNat 9, Data.kind 3)]) (Read.ofStr "hi")).map fun w => Canon.canon w.1
+    return !want.isEmpty && got.all (fun x => want.contains (Canon.canon x)) && want.all (fun x => got.any (fun y => Canon.canon y == x))
+  chk lazyOk "packed literal unfolds lazily under Unfold.steps"
+  -- long text: packed literal keeps disk size ~70 KB instead of 3.4 MB!
   let big := Read.ofStr (String.ofList (List.replicate 70000 'q'))
   let t1 ← IO.monoMsNow
   h2.keep "big" [put "s" "big" big]
@@ -94,5 +112,7 @@ def main : IO Unit := IO.FS.withTempDir fun dir => do
   let hd ← h2.head
   let back ← h2.at? hd "s" "big"
   let t3 ← IO.monoMsNow
+  let bytes := (← (dir / "g" / "graph").metadata).byteSize
   chk (back.bind Read.str? |>.map (·.length) |> (· == some 70000)) "big back"
-  IO.println s!"graph tests passed (70,000 characters: kept in {t2-t1} ms, read in {t3-t2} ms, {(← (dir / "g" / "graph").metadata).byteSize} bytes)"
+  chk (bytes < 200000) s!"packed 70,000-char string should be < 200 KB on disk, got {bytes} bytes"
+  IO.println s!"graph tests passed (70,000 characters: kept in {t2-t1} ms, read in {t3-t2} ms, {bytes} bytes)"

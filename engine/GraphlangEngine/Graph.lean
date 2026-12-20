@@ -211,11 +211,20 @@ abbrev GM := StateT Caches IO
 
 namespace Graph
 
-/-- Store a node: its rows, each a pair of references. A node already stored is found. -/
+/-- Hash function for packed literals in a graph log: preserves the exact canonical `Mesh/Cid`
+identity of the expanded row node (`Cid.atomCid_literal?`). -/
+def graphAtomHash (a : Merkle.Atom) : Merkle.Hash :=
+  (Cid.atomCid a).getD (Merkle.atomHash a)
+
+/-- Store a node: strings and 64-bit integers are stored as packed literal atoms with their
+exact `Mesh/Cid` identity (`Cid.atomCid_literal?`); all other nodes are stored as their rows. -/
 partial def put (g : Graph) (n : FNode) : GM Stored := do
   if let some s := (← getThe Caches).written[n]? then return s
-  let edges ← (fRows n).mapM fun (l, r) => do return (← g.put r, ← g.put l)
-  let s ← g.log.putNode edges
+  let s ← match Cid.literal? n with
+    | some a => g.log.putAtom a
+    | none =>
+      let edges ← (fRows n).mapM fun (l, r) => do return (← g.put r, ← g.put l)
+      g.log.putNode edges
   modify fun c => { c with written := (if c.written.size > 200000 then {} else c.written).insert n s }
   return s
 
@@ -223,36 +232,71 @@ partial def put (g : Graph) (n : FNode) : GM Stored := do
 private def ordered (rows : List (FNode × FNode)) : List (FNode × FNode) :=
   rows.mergeSort fun a b => decide (¬ Canon.rowOrder.lt b a)
 
-partial def get (g : Graph) (link : Link) : GM FNode := do
-  let .at offset := link | throw (IO.userError "damaged graph: a literal where a node should be")
-  if let some n := (← getThe Caches).seen[offset]? then return n
-  let rows ← (← g.log.node offset).edges.mapM fun (name, child) => do
-    return (← g.get child, ← g.get name)
-  let n := ofFRows (ordered rows)
-  modify fun c => { c with seen := (if c.seen.size > 200000 then {} else c.seen).insert offset n }
+private def decodeAtom (a : Merkle.Atom) : IO FNode := do
+  let some n := Cid.ofLiteral a | throw (IO.userError s!"damaged graph: invalid literal atom '{a.text}'")
   return n
 
-/-- A stored node's rows as they are stored: key, then value. -/
+partial def get (g : Graph) (link : Link) : GM FNode := do
+  match link with
+  | .atom a => decodeAtom a
+  | .at offset =>
+    if let some n := (← getThe Caches).seen[offset]? then return n
+    let n ← match ← g.log.entry offset with
+      | .atom a => decodeAtom a
+      | .node node =>
+        let rows ← node.edges.mapM fun (name, child) => do
+          return (← g.get child, ← g.get name)
+        pure (ofFRows (ordered rows))
+    modify fun c => { c with seen := (if c.seen.size > 200000 then {} else c.seen).insert offset n }
+    return n
+
+/-- Lazily unfold a packed literal atom into its canonical top-level `(key, value)` row pair(s)
+only when something explicitly inspects its rows (e.g. `Unfold.steps` descending into characters).
+Note that the children (`encStr s`/`encInt i` and `kind 3`/`kind 2`) are not scalars themselves,
+so `g.put` stores their row representations with no recursion back into `putAtom`. -/
+private def unfoldAtomEdges (g : Graph) (a : Merkle.Atom) : GM (List (Stored × Stored)) := do
+  let n ← decodeAtom a
+  (fRows n).mapM fun (l, r) => do return (← g.put r, ← g.put l)
+
+/-- A stored node's rows as they are stored: key, then value. Packed literals unfold lazily
+on demand when their rows are asked for. -/
 def edges (g : Graph) (s : Option Stored) : GM (List (Stored × Stored)) := do
-  let some ⟨.at offset, _⟩ := s | return []
-  (← g.log.node offset).edges.mapM fun (k, v) => do return (← g.log.stored k, ← g.log.stored v)
+  match s with
+  | none => return []
+  | some ⟨.atom a, _⟩ => g.unfoldAtomEdges a
+  | some ⟨.at offset, _⟩ =>
+    match ← g.log.entry offset with
+    | .node node => node.edges.mapM fun (k, v) => do return (← g.log.stored k, ← g.log.stored v)
+    | .atom a => g.unfoldAtomEdges a
 
 /-- The graph as what an evaluator over references asks (`Mesh/Unfold`): a reference is a
-stored node, its rows are read when asked for, and a node made is written, and forgotten
-unless something permanent comes to hold it. An experiment. -/
+stored node, its rows are read when asked for (lazily unfolding packed literals if descended
+into), and a node made is written, and forgotten unless something permanent comes to hold it. -/
 def asNodes (g : Graph) : Unfold.Nodes GM Stored where
   rows s := do return (← g.edges (some s)).map fun (k, v) => (v, k)
   ofRows rows := g.log.putNode (rows.map fun (l, r) => (r, l))
 
-def field (g : Graph) (s : Option Stored) (key : Merkle.Hash) : GM (Option Stored) :=
-  return ((← g.edges s).find? (·.1.hash == key)).map (·.2)
+def field (g : Graph) (s : Option Stored) (key : Merkle.Hash) : GM (Option Stored) := do
+  match s with
+  | none => return none
+  | some ⟨.atom a, _⟩ =>
+    return ((← g.unfoldAtomEdges a).find? (·.1.hash == key)).map (·.2)
+  | some ⟨.at offset, _⟩ =>
+    match ← g.log.entry offset with
+    | .node node =>
+      for (k, v) in node.edges do
+        if (← g.log.hash k) == key then
+          return some (← g.log.stored v)
+      return none
+    | .atom a =>
+      return ((← g.unfoldAtomEdges a).find? (·.1.hash == key)).map (·.2)
 
-def name (g : Graph) (text : String) : GM Stored := g.put (Read.ofStr text)
+def name (g : Graph) (text : String) : GM Stored := g.log.putAtom ⟨.str, text⟩
 
-/-- A name's identity, without storing it. -/
+/-- A name's identity, without storing it or allocating `FNode`s (`Cid.cidStr_eq_fast`). -/
 def nameId (g : Graph) (text : String) : GM Merkle.Hash := do
   if let some h := (← getThe Caches).names[text]? then return h
-  let h := Cid.cid (Read.ofStr text)
+  let h := Cid.cidStr text
   modify fun c => { c with names := c.names.insert text h }
   return h
 
@@ -270,6 +314,7 @@ def heldAt (g : Graph) (v : Version) (scope : String) (key : Merkle.Hash) : GM (
 
 def text (g : Graph) (s : Option Stored) : GM (Option String) := do
   let some s := s | return none
+  if let some ⟨.str, t⟩ ← g.log.atom? s.link then return some t
   return Read.str? (← g.get s.link)
 
 def head (g : Graph) : GM Version := do
@@ -379,6 +424,8 @@ def net (g : Graph) (old next : Version) : GM (List Write) := do
 def literalKeys : List Merkle.Hash := [Cid.cid (Data.kind 2), Cid.cid (Data.kind 3)]
 
 def meet (g : Graph) (s : Stored) : GM Met := do
+  if let some a ← g.log.atom? s.link then
+    return .literal a.kind a.text
   if let [(k, _)] ← g.edges (some s) then
     if literalKeys.contains k.hash then
       if let some ⟨kind, text⟩ := Cid.literal? (← g.get s.link) then return .literal kind text
@@ -417,7 +464,7 @@ def graph (path : System.FilePath) (writable : Bool := true) : IO Handler := do
   -- permanent is forgotten with the log it was written to.
   let run := fun {α : Type} (nothing : α) (act : Graph → GM α) => turn.atomically (m := IO) do
     if !writable && !(← path.pathExists) then return nothing
-    let log ← Log.open path (writable := writable)
+    let log ← Log.open path (writable := writable) (atomHasher := Graph.graphAtomHash)
     let before ← kept.swap {}
     try
       let (out, after) ← (act ⟨log⟩).run { before with permanent := false }
@@ -453,7 +500,7 @@ def graph (path : System.FilePath) (writable : Bool := true) : IO Handler := do
 
 /-- Use the graph in the file at `path` directly, without the capability. For experiments. -/
 def withGraph {α : Type} (path : System.FilePath) (act : Graph → GM α) : IO α := do
-  let log ← Log.open path (writable := true)
+  let log ← Log.open path (writable := true) (atomHasher := Graph.graphAtomHash)
   (act ⟨log⟩).run' {}
 
 end Graphlang.Persist
