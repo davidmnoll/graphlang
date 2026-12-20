@@ -509,27 +509,57 @@ theorem graphMode_box_discipline (d : Nat) :
     have h1 := h.1.1 rfl
     cases h1
 
-/-! ## 6. Spatial / Locality Modality (`PlaceMode` & 3D `SpatialGraphMode`)
+/-! ## 6. Places (`PlaceMode`, `SpatialGraphMode`)
 
-Models remote execution and quorum computation directly as a third orthogonal modality axis
-(ML5 / S5 spatial modal logic) composed via `ModeTheory.prod`:
+Where something is valid, as a third axis beside resource discipline and evaluation mode
+(after ML5), composed with them by `ModeTheory.prod`:
 
-- `.mobile`: pure, portable values and computations valid at *every* machine (including offline
-  WASM evaluators); may be boxed inside any place and shipped over the wire.
-- `.atPlace p`: pinned to a specific machine/peer `p` (e.g. a phone camera, robot actuator, or
-  edge node hosting local ephemeral handlers).
-- `.quorum ms k`: requires threshold-`k` agreement across cluster group `ms` (`Mesh/Group`).
+- `.mobile`: valid everywhere, so it may be used at any place and sent between places.
+- `.atPath path`: held at one place, named by the route to it. `.atPlace p` is the one-hop
+  route `[p]`: a phone's camera, an actuator, whatever a connection to `p` answers for.
+- `.quorum ms k`: what `k` of the members `ms` agree on (`Mesh/Group`).
+
+The boundary policy says what may be used *directly*: anything may use what is mobile, and
+otherwise only what is at its own place. Going to another place is not a box of this
+theory. It is a request sent there whose answer is mobile, and nothing here models the
+request, the answer, or agreement among replicas.
 -/
 
 inductive PlaceMode (P : Type) where
   | mobile
-  | atPlace (place : P)
+  | atPath (path : List P)
   | quorum (members : List P) (threshold : Nat)
   deriving DecidableEq, Repr
 
 namespace PlaceMode
 
-/-- Portability preorder: `.mobile` is portable to every place; pinned and quorum places are
+/-- Single-hop pinned place `@p` is the singleton path `[p]`. -/
+abbrev atPlace {P : Type} (place : P) : PlaceMode P := .atPath [place]
+
+/-- Current local place (empty relative path `[]`). -/
+abbrev here {P : Type} : PlaceMode P := .atPath []
+
+/-- A place as seen from one route further back: `prefix_` is put before a route. What is
+mobile stays mobile, and a quorum is not on any route. -/
+def subPlace {P : Type} : List P → PlaceMode P → PlaceMode P
+  | _, .mobile => .mobile
+  | prefix_, .atPath rest => .atPath (prefix_ ++ rest)
+  | _, .quorum ms k => .quorum ms k
+
+theorem subPlace_nil {P : Type} (m : PlaceMode P) : subPlace [] m = m := by
+  cases m <;> rfl
+
+theorem subPlace_append {P : Type} (p₁ p₂ : List P) (m : PlaceMode P) :
+    subPlace (p₁ ++ p₂) m = subPlace p₁ (subPlace p₂ m) := by
+  cases m with
+  | mobile => rfl
+  | atPath rest => simp [subPlace, List.append_assoc]
+  | quorum ms k => rfl
+
+theorem atPath_cons_eq_subPlace {P : Type} (p : P) (rest : List P) :
+    PlaceMode.atPath (p :: rest) = subPlace [p] (.atPath rest) := rfl
+
+/-- Portability preorder: `.mobile` is portable to every place; pinned paths and quorum places are
 incomparable with other places. -/
 def le {P : Type} (a b : PlaceMode P) : Prop :=
   a = .mobile ∨ a = b
@@ -542,8 +572,8 @@ theorem le_trans {P : Type} {a b c : PlaceMode P} (h₁ : le a b) (h₂ : le b c
   · exact h₂
 
 /-- Spatial mode theory: any place may box a `.mobile` subcomputation or stay in the same place,
-while `.mobile` cannot directly box pinned/quorum places and distinct machines cannot leak
-non-mobile handles across boundaries. -/
+while `.mobile` cannot directly box pinned/quorum places and distinct place paths (`@A`, `@A.B`,
+`@A.C`) cannot leak non-mobile handles across boundaries. -/
 def theory (P : Type) : ModeTheory (PlaceMode P) where
   le := le
   le_refl := le_refl
@@ -560,22 +590,35 @@ theorem any_place_allows_mobile {P : Type} (outer : PlaceMode P) :
     (theory P).allowBox outer .mobile :=
   Or.inl rfl
 
-theorem mobile_cannot_box_atPlace {P : Type} (p : P) :
-    ¬ (theory P).allowBox .mobile (.atPlace p) := by
+theorem mobile_cannot_box_atPath {P : Type} (path : List P) :
+    ¬ (theory P).allowBox .mobile (.atPath path) := by
   intro h
   rcases h with h | h <;> cases h
+
+theorem mobile_cannot_box_atPlace {P : Type} (p : P) :
+    ¬ (theory P).allowBox .mobile (.atPlace p) :=
+  mobile_cannot_box_atPath [p]
 
 theorem mobile_cannot_box_quorum {P : Type} (ms : List P) (k : Nat) :
     ¬ (theory P).allowBox .mobile (.quorum ms k) := by
   intro h
   rcases h with h | h <;> cases h
 
-theorem distinct_places_isolated {P : Type} {p q : P} (hne : p ≠ q) :
-    ¬ (theory P).allowBox (.atPlace p) (.atPlace q) := by
+theorem distinct_paths_isolated {P : Type} {p₁ p₂ : List P} (hne : p₁ ≠ p₂) :
+    ¬ (theory P).allowBox (.atPath p₁) (.atPath p₂) := by
   intro h
   rcases h with h | h
   · cases h
   · cases h; exact hne rfl
+
+theorem distinct_places_isolated {P : Type} {p q : P} (hne : p ≠ q) :
+    ¬ (theory P).allowBox (.atPlace p) (.atPlace q) :=
+  distinct_paths_isolated fun h => hne (List.cons.inj h).1
+
+/-- A place on the way does not hold what is one hop past it. -/
+theorem subPlace_isolated {P : Type} (a b : P) :
+    ¬ (theory P).allowBox (.atPlace a) (.atPath [a, b]) :=
+  distinct_paths_isolated (by simp)
 
 end PlaceMode
 
@@ -586,12 +629,10 @@ abbrev SpatialGraphMode (P : Type) := GraphMode × PlaceMode P
 def spatialGraphModeTheory (P : Type) : ModeTheory (SpatialGraphMode P) :=
   ModeTheory.prod graphModeTheory (PlaceMode.theory P)
 
-/-- **Theorem (3D Spatial Modal Discipline):**
-1. Any machine `p` can box a `mobile` pure or linear computation.
-2. A `mobile` evaluator (such as standalone WASM) cannot directly box a computation pinned to `p`
-   or requiring a cluster quorum `(ms, k)`.
-3. Two distinct machines `p ≠ q` cannot directly unbox each other's pinned local contexts
-   (crossing places requires an explicit remote RPC returning a `mobile` value). -/
+/-- The three axes together:
+1. Any place may box what is mobile, pure or linear.
+2. What is mobile cannot box what is held at a place or needs a quorum.
+3. Two different places cannot box what the other holds. -/
 theorem spatialMode_box_discipline {P : Type} (d : Nat) (p q : P) (hne : p ≠ q)
     (ms : List P) (k : Nat) :
     (spatialGraphModeTheory P).allowBox (GraphMode.eval d, .atPlace p) (GraphMode.pureData, .mobile) ∧

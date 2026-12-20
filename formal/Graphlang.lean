@@ -5,7 +5,6 @@ import Graphlang.Kernel.List
 import Graphlang.Kernel.Nat
 import Graphlang.Kernel.Record
 import Graphlang.Kernel.Semantics
-import Graphlang.Kernel.Storage
 import Graphlang.Kernel.String
 import Graphlang.Store.Basic
 import Graphlang.Store.Correctness
@@ -82,6 +81,13 @@ import Graphlang.Mesh.Step
 import Graphlang.Mesh.Stored
 import Graphlang.Mesh.Ready
 import Graphlang.Mesh.Role
+import Graphlang.Mesh.Box
+import Graphlang.Mesh.Read
+import Graphlang.Mesh.Canon
+import Graphlang.Mesh.Cid
+import Graphlang.Mesh.Journal
+import Graphlang.Mesh.Persist
+import Graphlang.Mesh.Compensation
 import Graphlang.Mesh.Effect
 import Graphlang.Mesh.Data
 import Graphlang.Mesh.Lease

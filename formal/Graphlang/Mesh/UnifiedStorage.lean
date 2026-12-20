@@ -1,140 +1,29 @@
-import Graphlang.Kernel.Storage
-import Graphlang.Store.Lens
 import Graphlang.Store.Model
 import Graphlang.Mesh.Sources
 import Graphlang.Mesh.Stored
 import Graphlang.Mesh.Types
 
 /-!
-# Unified storage and lenses across Kernel, Mesh, and Store
+# The store as a source of rows
 
-Closes the open duplication noted in `docs/consolidation.md` ("Two store interfaces and two
-lens definitions (`Store/Store`, `Store/Lens` from pudding; `Kernel/Storage` from fos) now sit
-side by side"):
+pudding's `Log.Model` answers "what are the rows here?" (`Source.ofModel`). Growing it by
+appending leaves the rows of everything already stored as they were (`ofModel_le_rows`),
+and with them every typing over stored links (`ofModel_le_preserves_inhabits`). A stored
+node with no repeated edge has the hash of its rows as a set (`model_node_setHash_eq`).
 
-1. **One lens hierarchy (`LawfulLens` ↔ `PuddingDB.Lens`).**
-   - Every total `Fos.Core.Storage.LawfulLens S A` embeds faithfully into a partial
-     `PuddingDB.Lens S A` (`toPuddingLens`), preserving `id` and `comp` (`toPuddingLens_id`,
-     `toPuddingLens_comp`), so kernel row lenses (`rowLeftLens`, `rowRightLens`) compose
-     directly with pudding's `Format.lens`.
-   - Conversely, every total, put-idempotent `PuddingDB.Lens` induces a `Fos.Core.Storage.LawfulLens`
-     (`toLawfulLens`).
-
-2. **One storage-as-`Source` view (`graphStoreSource` ↔ `Source.ofModel` ↔ `Mesh/Stored.setStore`).**
-   - Any `Fos.Core.Storage.GraphStore S H` at state `s` is a `Mesh.Source H` (`graphStoreSource`),
-     just as `PuddingDB.Log.Model` is a `Mesh.Source Link` (`Source.ofModel`).
-   - Writing new nodes to ANY lawful `GraphStore` (or `Stored.setStore`) preserves the rows of
-     every existing handle (`graphStore_put_preserves_rows`) and preserves every `Source.Inhabits`
-     typing over stored handles (`graphStore_put_preserves_inhabits`).
-   - Symmetrically, any append-only growth `Model.Le s t` of pudding's `Log.Model` preserves
-     rows (`ofModel_le_rows`) and every `Source.Inhabits` typing over stored links
-     (`ofModel_le_preserves_inhabits`).
-   - When a valid stored node in `PuddingDB.Log.Model` has no duplicate edge hashes, its Merkle
-     hash coincides with `Mesh.Stored.setHash` (`model_node_setHash_eq`).
+The kernel has no store of its own: persistence is something done with the graph, not part
+of it.
 -/
 
 namespace Graphlang.Mesh.UnifiedStorage
 
-open Fos.Core.Storage
 open Graphlang.Mesh
 open Graphlang.Mesh.Source
 open Graphlang.Mesh.Stored
 open Graphlang.Mesh.Rows
 
-/-! ## 1. Unifying `Kernel/Storage.LawfulLens` and `Store/Lens.Lens` -/
-
-/-- Embed any total `Fos.Core.Storage.LawfulLens S A` into a partial `PuddingDB.Lens S A`
-with an explicit `create` constructor. -/
-def toPuddingLensWithCreate {S A : Type} (l : LawfulLens S A)
-    (create : A → Option S) (hcreate : ∀ a s, create a = some s → l.get s = a) :
-    PuddingDB.Lens S A where
-  get s := some (l.get s)
-  put a s := some (l.set s a)
-  create := create
-  get_put s a h := by
-    simp only [Option.some.injEq] at h
-    rw [← h, l.set_get]
-  put_get s s' a h := by
-    simp only [Option.some.injEq] at h
-    rw [← h, l.get_set]
-  create_get a s h := by
-    rw [hcreate a s h]
-
-/-- Embed any total `Fos.Core.Storage.LawfulLens S A` into a partial `PuddingDB.Lens S A`. -/
-def toPuddingLens {S A : Type} (l : LawfulLens S A) : PuddingDB.Lens S A :=
-  toPuddingLensWithCreate l (fun _ => none) (fun _ _ h => by cases h)
-
-/-- Functoriality on identity: `lensId` maps to `PuddingDB.Lens.id` on `get` and `put`. -/
-theorem toPuddingLens_id (S : Type) (s a : S) :
-    (toPuddingLens (lensId S)).get s = PuddingDB.Lens.id.get s ∧
-    (toPuddingLens (lensId S)).put a s = PuddingDB.Lens.id.put a s :=
-  ⟨rfl, rfl⟩
-
-/-- Functoriality on composition: `lensComp l₁ l₂` maps to `PuddingDB.Lens.comp` on `get` and `put`. -/
-theorem toPuddingLens_comp {S A B : Type} (l₁ : LawfulLens S A) (l₂ : LawfulLens A B)
-    (s : S) (b : B) :
-    (toPuddingLens (lensComp l₁ l₂)).get s =
-      ((toPuddingLens l₁).comp (toPuddingLens l₂)).get s ∧
-    (toPuddingLens (lensComp l₁ l₂)).put b s =
-      ((toPuddingLens l₁).comp (toPuddingLens l₂)).put b s :=
-  ⟨rfl, rfl⟩
-
-/-- Conversely, any total, put-total, put-idempotent `PuddingDB.Lens` induces a `LawfulLens`. -/
-def toLawfulLens {S A : Type} (l : PuddingDB.Lens S A)
-    (getT : S → A) (hget : ∀ s, l.get s = some (getT s))
-    (putT : S → A → S) (hput : ∀ s a, l.put a s = some (putT s a))
-    (hputPut : ∀ s a b, putT (putT s a) b = putT s b) :
-    LawfulLens S A where
-  get := getT
-  set := putT
-  get_set s a := by
-    have h := l.put_get s (putT s a) a (hput s a)
-    rw [hget] at h
-    exact Option.some.inj h
-  set_get s := by
-    have h := l.get_put s (getT s) (hget s)
-    rw [hput] at h
-    exact Option.some.inj h
-  set_set := hputPut
-
-/-- Kernel row endpoint lenses lifted into `PuddingDB.Lens`, composable with file formats. -/
-def rowLeftPuddingLens : PuddingDB.Lens (Fos.Core.Finite.FNode × Fos.Core.Finite.FNode)
-    Fos.Core.Finite.FNode :=
-  toPuddingLens rowLeftLens
-
-def rowRightPuddingLens : PuddingDB.Lens (Fos.Core.Finite.FNode × Fos.Core.Finite.FNode)
-    Fos.Core.Finite.FNode :=
-  toPuddingLens rowRightLens
-
-/-! ## 2. Every `GraphStore` snapshot is a `Mesh.Source` -/
-
-/-- View any `Fos.Core.Storage.GraphStore` snapshot `s` as a `Mesh.Source H`. -/
-def graphStoreSource {S H : Type} (st : GraphStore S H) (s : S) : Source H where
-  rows h := (st.getRows s h).getD []
-
-/-- Writing `rs` to `Stored.setStore o st` yields a handle whose `Source` rows are the
-canonical sorted set `canon o rs` (independent of write order or duplicate rows). -/
-theorem setStore_source_canon {S H : Type} [DecidableEq H]
-    (o : StrictOrder (H × H)) [DecidableRel o.lt]
-    {st : GraphStore S H} (law : LawfulStore st) (s : S) (rs : List (H × H)) :
-    let st' := setStore o st
-    let (s', h) := st'.putRows s rs
-    (graphStoreSource st' s').rows h = canon o rs := by
-  dsimp only [graphStoreSource]
-  rw [setStore_get_put o law s rs]
-  rfl
-
-/-- Writing to ANY lawful `GraphStore` leaves the `Source` rows of every previously stored
-handle untouched. -/
-theorem graphStore_put_preserves_rows {S H : Type} {st : GraphStore S H} (law : LawfulStore st)
-    (s : S) (rs : List (H × H)) {h : H} {rs' : List (H × H)}
-    (hget : st.getRows s h = some rs') :
-    (graphStoreSource st (st.putRows s rs).1).rows h = (graphStoreSource st s).rows h := by
-  simp only [graphStoreSource, law.get_put_mono s rs h rs' hget, hget]
-
-/-- Helper: if two `Source`s agree on `rows` over a closed subset of nodes `Dom` (every node
-reached from `Dom` stays in `Dom` and has identical rows), then `Source.Inhabits` is preserved
-from `S` to `S'`. -/
+/-- If two sources agree on the rows of a set of nodes closed under rows, whatever is typed
+over one within that set is typed over the other. -/
 theorem inhabits_of_agree_on {A : Type} [DecidableEq A] {S S' : Source A}
     {rd : A → Reading A} (Dom : A → Prop)
     (hagree : ∀ a, Dom a → S'.rows a = S.rows a)
@@ -182,38 +71,7 @@ theorem inhabits_of_agree_on {A : Type} [DecidableEq A] {S S' : Source A}
       simp only [hrd] at hm
       exact hm
 
-/-- A handle `h` is closed in a `GraphStore` snapshot `s` if it is present and every referenced
-child handle is also present (normal DAG invariant for stored nodes). -/
-def ClosedStore {S H : Type} (st : GraphStore S H) (s : S) : Prop :=
-  ∀ h rs l r, st.getRows s h = some rs → (l, r) ∈ rs →
-    (st.getRows s l).isSome ∧ (st.getRows s r).isSome
-
-/-- **Theorem (Lawful `GraphStore` Writes Preserve All Existing Typings):**
-    In any closed lawful `GraphStore` (including `logStore`, `addrStore`, and `Stored.setStore`),
-    writing new rows never invalidates any existing `Source.Inhabits` typing! -/
-theorem graphStore_put_preserves_inhabits {S H : Type} [DecidableEq H]
-    {st : GraphStore S H} (law : LawfulStore st)
-    (s : S) (hclosed : ClosedStore st s) (rs : List (H × H))
-    {rd : H → Reading H} {T w : H}
-    (hT : (st.getRows s T).isSome) (hw : (st.getRows s w).isSome)
-    (h : Source.Inhabits (graphStoreSource st s) rd T w) :
-    Source.Inhabits (graphStoreSource st (st.putRows s rs).1) rd T w := by
-  apply inhabits_of_agree_on (fun a => (st.getRows s a).isSome)
-  · intro a ha
-    cases hget : st.getRows s a with
-    | none => simp [hget] at ha
-    | some rs' => exact graphStore_put_preserves_rows law s rs hget
-  · intro a l r ha hmem
-    cases hget : st.getRows s a with
-    | none => simp [hget] at ha
-    | some rs' =>
-      simp only [graphStoreSource, hget, Option.getD_some] at hmem
-      exact hclosed a rs' l r hget hmem
-  · exact hT
-  · exact hw
-  · exact h
-
-/-! ## 3. Bridging `PuddingDB.Log.Model` to `Source`, `Inhabits`, and `Mesh/Stored.setHash` -/
+/-! ## The store's model -/
 
 open PuddingDB.Log
 

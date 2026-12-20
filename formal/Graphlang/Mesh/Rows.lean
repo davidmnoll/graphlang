@@ -9,9 +9,7 @@ the same members have the same stored form (`canon_ext`). This is the storage co
 Multiplicity is therefore not a property of storage. Where a count matters it has to be
 carried in the rows themselves.
 
-Decided 2026-12-18. The copied code was written before that: pudding's `Merkle.canonical`
-sorts but keeps repeats, and fos's `LawfulStore.get_put_self` asks for written order and
-repeats back. `Mesh/Stored` puts the rule in front of both.
+Decided 2026-12-18. `Mesh/Stored` applies it to the store's node hash.
 -/
 
 namespace Graphlang.Mesh.Rows
@@ -29,7 +27,16 @@ def insert (x : α) : List α → List α
   | [] => [x]
   | y :: ys => if x = y then y :: ys else if o.lt x y then x :: y :: ys else y :: insert x ys
 
+/-- The same list, by a merge sort and one pass. This is what runs (`implemented_by`);
+that it is `canon` is tested (`engine/tests/GraphTests`), not proved. -/
+def canonFast (l : List α) : List α :=
+  (l.mergeSort fun a b => decide (¬ o.lt b a)).foldr (init := []) fun x acc =>
+    match acc with
+    | y :: _ => if x = y then acc else x :: acc
+    | [] => [x]
+
 /-- The stored form of a list of rows. -/
+@[implemented_by canonFast]
 def canon (l : List α) : List α := l.foldr (insert o) []
 
 theorem mem_insert {x z : α} : ∀ {l : List α}, z ∈ insert o x l ↔ z = x ∨ z ∈ l

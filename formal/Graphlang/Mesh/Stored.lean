@@ -1,71 +1,24 @@
+import Std.Data.HashSet
 import Graphlang.Mesh.Rows
-import Graphlang.Kernel.Storage
 import Graphlang.Store.Merkle
 import Graphlang.Store.Store
 
 /-!
 # The row rule, applied
 
-`Mesh/Rows` fixes the stored form of a node: its rows sorted, with no repeats. The copied
-code was written before that was decided. Neither copy is edited; the rule goes in front.
+`Mesh/Rows` fixes the stored form of a node: its rows sorted, with no repeats.
 
-**fos.** `LawfulStore` asks a backend to hand back exactly the list it was given. That is a
-fair law for a backend, and it stays. `setStore` puts the rule in front of any backend: rows
-are put in stored form before they are written. Then two writes with the same members are
-the same write, with the same resulting state and the same handle (`setStore_ext`), and on
-fos's address store a row written twice gets the handle of the row written once
-(`setStore_repeat_same_handle`; compare `addrStore_preserves_multiplicity_and_shares`).
+`setHash` is the hash of the stored form. It depends only on which pairs are present
+(`setHash_ext`), and for a node with no repeated pair it is pudding's `nodeHash`, unchanged
+(`setHash_eq_nodeHash`).
 
-**pudding.** `nodeHash` sorts but keeps repeats. `setHash` is the hash of the stored form.
-It depends only on which pairs are present (`setHash_ext`), and for a node with no repeated
-pair it is pudding's hash, unchanged (`setHash_eq_nodeHash`). So existing pudding data
-without repeats keeps its hashes.
-
-The on-disk engine (`Log.putNode`) now calls `setNodeOf`, which applies the same sorted-set rule
-and matches `setHash` for all edge lists including duplicates (`setNodeOf_hash_eq_setHash`).
+The on-disk engine (`Log.putNode`) calls `setNodeOf`, which applies the same rule and
+matches `setHash` for all edge lists including duplicates (`setNodeOf_hash_eq_setHash`).
 -/
 
 namespace Graphlang.Mesh.Stored
 
 open Rows
-
-/-! ## fos's storage law -/
-
-section
-open Fos.Core.Storage
-
-variable {S H : Type} [DecidableEq H] (o : StrictOrder (H × H)) [DecidableRel o.lt]
-
-/-- Any backend, with rows put in stored form before they are written. -/
-def setStore (st : GraphStore S H) : GraphStore S H :=
-  { st with putRows := fun s rs => st.putRows s (canon o rs) }
-
-/-- What is read back is the stored form. -/
-theorem setStore_get_put {st : GraphStore S H} (law : LawfulStore st) (s : S) (rs : List (H × H)) :
-    (setStore o st).getRows ((setStore o st).putRows s rs).1 ((setStore o st).putRows s rs).2 =
-      some (canon o rs) :=
-  law.get_put_self s (canon o rs)
-
-/-- Writing never disturbs what was already there. -/
-theorem setStore_mono {st : GraphStore S H} (law : LawfulStore st) (s : S) (rs : List (H × H))
-    (h : H) (rs' : List (H × H)) (hget : (setStore o st).getRows s h = some rs') :
-    (setStore o st).getRows ((setStore o st).putRows s rs).1 h = some rs' :=
-  law.get_put_mono s (canon o rs) h rs' hget
-
-/-- Order and repeats cannot be observed: writes with the same members are the same write. -/
-theorem setStore_ext (st : GraphStore S H) (s : S) {a b : List (H × H)}
-    (h : ∀ z, z ∈ a ↔ z ∈ b) : (setStore o st).putRows s a = (setStore o st).putRows s b := by
-  simp [setStore, canon_ext o h]
-
-end
-
-/-- On fos's address store, a row written twice gets the handle of the row written once. -/
-theorem setStore_repeat_same_handle :
-    let st := setStore pairOrder Fos.Core.Storage.addrStore
-    let (s1, hSingle) := st.putRows st.empty [(0, 0)]
-    let (_, hDup) := st.putRows s1 [(0, 0), (0, 0)]
-    hDup = hSingle := by
-  decide
 
 /-! ## pudding's node hash -/
 
@@ -89,10 +42,19 @@ theorem setHash_eq_nodeHash {pairs : List Pair} (h : pairs.Nodup) : setHash pair
 
 open PuddingDB.Log
 
+deriving instance Hashable for Stored
+
+/-- The same list, found in one pass. This is what runs (`implemented_by`); that it is
+`dedupExactEdges` is tested (`engine/tests/GraphTests`), not proved. -/
+def dedupExactEdgesFast (xs : List (Stored × Stored)) : List (Stored × Stored) :=
+  (xs.foldl (init := ((∅ : Std.HashSet (Stored × Stored)), #[])) fun (seen, out) x =>
+    if seen.contains x then (seen, out) else (seen.insert x, out.push x)).2.toList
+
 /-- Remove exact duplicate `(Stored × Stored)` edges while preserving order.
 Comparing both `link` and `hash` guarantees that true duplicate rows are collapsed into a single
 stored edge while distinct colliding atoms (tested by `StoreTests.collisions`) are never silently
 dropped. -/
+@[implemented_by dedupExactEdgesFast]
 def dedupExactEdges : List (Stored × Stored) → List (Stored × Stored)
   | [] => []
   | x :: xs => x :: (dedupExactEdges xs).filter (· != x)
