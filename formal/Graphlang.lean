@@ -71,6 +71,7 @@ import Graphlang.Mesh.View
 import Graphlang.Mesh.Held
 import Graphlang.Mesh.Schema
 import Graphlang.Mesh.Step
+import Graphlang.Mesh.Unfold
 import Graphlang.Mesh.Stored
 import Graphlang.Mesh.Ready
 import Graphlang.Mesh.Role

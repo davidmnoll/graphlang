@@ -57,6 +57,7 @@ covers, and what is still missing, are in [`../docs/consolidation.md`](../docs/c
 | `Journal` | What a transaction's journal holds, as nodes. `dec_enc`, `dec_owed`: an entry, and what is owed for it, read back as the entry |
 | `Compensation` | An abort sorts the journal into what was reversed and what is owed. `unwind_accounts`, `unwind_none`, `repay_once` |
 | `Persist` | To persist is a capability: nodes at places. `held_keep_last`: a place holds what was last written to it. `held_keep_untouched` |
+| `Unfold` | An experiment: the five rules over references that are only asked for their rows, so a node can be a tree, an entry in a table of shared nodes, a stored node, or a definition with no finite unfolding. `steps_sound`: whatever it finds is a step |
 | `Bridge` | `register_conservative`, `reach_after_register`: registering a handler row preserves every existing step |
 
 ## Provenance of copied files

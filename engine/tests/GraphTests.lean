@@ -23,7 +23,34 @@ def fastForms : IO Unit := do
       | x :: xs => x :: (dedup xs).filter (· != x)
     chk (Stored.dedupExactEdges edges == dedup edges) s!"dedup of {size} edges"
 
+/-- The five rules over stored nodes (`Mesh/Unfold`): the kernel's first program, kept
+beside a long text, steps to what the kernel's evaluator finds on trees, and the text is
+never read. -/
+def overStored (dir : System.FilePath) : IO Unit := do
+  let path := dir / "u" / "graph"
+  let h ← graph path
+  let env := Fos.Core.Finite.ws1
+  let x := Fos.Core.Finite.prog1
+  let big := Read.ofStr (String.ofList (List.replicate 70000 'q'))
+  let writes := [put "s" "env" env, put "s" "x" x, put "s" "big" big]
+  let .ok _ ← h.commit "ada" { base := emptyId, message := "kept", writes } none [] false
+    | throw (IO.userError "kept")
+  let t0 ← IO.monoMsNow
+  let found ← withGraph path fun g => do
+    let v ← g.head
+    let some e ← g.heldAt v "s" (Cid.cid (Read.ofStr "env")) | throw (IO.userError "env")
+    let some a ← g.heldAt v "s" (Cid.cid (Read.ofStr "x")) | throw (IO.userError "x")
+    let zero ← g.log.putNode []
+    let outs ← Unfold.steps g.asNodes zero 16 1 e a
+    outs.mapM fun s => g.get s.link
+  let t1 ← IO.monoMsNow
+  let want := (Fos.Core.Finite.evalStepData 1 [] [] env x).map fun w => Canon.canon w.1
+  let got := found.map Canon.canon
+  chk (!want.isEmpty && got.all want.contains && want.all got.contains) "steps over stored nodes"
+  IO.println s!"steps over stored nodes: {got.length} found in {t1 - t0} ms"
+
 def main : IO Unit := IO.FS.withTempDir fun dir => do
+  overStored dir
   fastForms
   let h ← graph (dir / "g" / "graph")
   let a := Read.obj [("b", Read.ofNat 1), ("a", Read.ofItems [Read.ofStr "x", Read.null, Fos.Core.Finite.fZero])]
@@ -60,7 +87,6 @@ def main : IO Unit := IO.FS.withTempDir fun dir => do
   chk ((← h2.head) == v3 && (← h2.at? v3 "x" "k") == some (Canon.canon a)) "reopen"
   chk ((← h2.find? l1.id).isSome) "staged survives"
   -- long text
-  let t0 ← IO.monoMsNow
   let big := Read.ofStr (String.ofList (List.replicate 70000 'q'))
   let t1 ← IO.monoMsNow
   h2.keep "big" [put "s" "big" big]

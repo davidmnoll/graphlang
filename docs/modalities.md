@@ -171,8 +171,13 @@ Kept current; remove an item when it is no longer true.
   rules (`Store/Value`, `Store/Rule`, `Store/Fixpoint`, `GraphlangEngine/View`) run on
   records read from the nodes a caller may see, made again for each query. The earlier
   store's versions, trees and stored values are gone.
-- **Every node is held as a whole tree.** Long text is slow: nothing is shared or unfolded
-  on demand, and a node given by a function has no form yet.
+- **Every node the instance evaluates is held as a whole tree.** Long text is slow. There
+  is an experiment beside it (`Mesh/Unfold`): the five rules run over references, asking
+  only for rows, with a tree, a table of shared nodes, the stored graph, or a definition
+  behind a reference. It is proved to find only steps and is checked against the kernel's
+  evaluator; it carries no hit events, so no coherence, budgets or linearity, and the
+  instance does not use it. A definition is identified by its name and state, not by its
+  rows; what should identify it is undecided.
 - **A transaction is one instance's.** Its writes, journal and leases' intentions are not
   replicated, a box that leaves the place inside one is refused, and so is an effect
   reached from inside any box. Effects reached by plain evaluation are journaled.

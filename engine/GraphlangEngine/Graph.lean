@@ -3,6 +3,7 @@ import Graphlang.Mesh.Read
 import Graphlang.Mesh.Canon
 import Graphlang.Mesh.Cid
 import Graphlang.Mesh.Persist
+import Graphlang.Mesh.Unfold
 import Graphlang.Store.Value
 import Leancrypto.Codec.Hex
 import Std.Sync.Mutex
@@ -236,6 +237,13 @@ def edges (g : Graph) (s : Option Stored) : GM (List (Stored × Stored)) := do
   let some ⟨.at offset, _⟩ := s | return []
   (← g.log.node offset).edges.mapM fun (k, v) => do return (← g.log.stored k, ← g.log.stored v)
 
+/-- The graph as what an evaluator over references asks (`Mesh/Unfold`): a reference is a
+stored node, its rows are read when asked for, and a node made is written, and forgotten
+unless something permanent comes to hold it. An experiment. -/
+def asNodes (g : Graph) : Unfold.Nodes GM Stored where
+  rows s := do return (← g.edges (some s)).map fun (k, v) => (v, k)
+  ofRows rows := g.log.putNode (rows.map fun (l, r) => (r, l))
+
 def field (g : Graph) (s : Option Stored) (key : Merkle.Hash) : GM (Option Stored) :=
   return ((← g.edges s).find? (·.1.hash == key)).map (·.2)
 
@@ -442,5 +450,10 @@ def graph (path : System.FilePath) (writable : Bool := true) : IO Handler := do
     walk := fun v keys => run (if keys.isEmpty then some (none, []) else none) fun g => g.walk v keys
     commit := fun author tx on extra dry => run (.error (.invalid "opened only to read")) fun g =>
       g.commit author tx on extra dry }
+
+/-- Use the graph in the file at `path` directly, without the capability. For experiments. -/
+def withGraph {α : Type} (path : System.FilePath) (act : Graph → GM α) : IO α := do
+  let log ← Log.open path (writable := true)
+  (act ⟨log⟩).run' {}
 
 end Graphlang.Persist
