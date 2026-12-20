@@ -177,7 +177,8 @@ Kept current; remove an item when it is no longer true.
   behind a reference. It is proved to find only steps and is checked against the kernel's
   evaluator; it carries no hit events, so no coherence, budgets or linearity, and the
   instance does not use it. A definition is identified by its name and state, not by its
-  rows; what should identify it is undecided.
+  rows. That two references are one node is claimed with evidence and checked
+  (`checkSame_sound`), not decided; a hit does not take such evidence yet.
 - **A transaction is one instance's.** Its writes, journal and leases' intentions are not
   replicated, a box that leaves the place inside one is refused, and so is an effect
   reached from inside any box. Effects reached by plain evaluation are journaled.

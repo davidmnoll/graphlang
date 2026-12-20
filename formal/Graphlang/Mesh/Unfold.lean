@@ -28,9 +28,10 @@ the kernel's own examples below, not proved.
 Left out: the kernel's hit events, and so coherence, budgets and linearity; `steps` gives
 the nodes reached and not how.
 
-What a definition is identified by is open. Here it is identified by its name and state,
-so two definitions of the same rows are different references, and a hit, which compares
-references, does not see that they are the same node.
+A definition is identified by its name and state, so two definitions of the same rows are
+different references. That they are the same node is not decided; it is claimed with
+evidence that is checked (`checkSame`). A hit still compares references and does not yet
+take such evidence.
 -/
 
 namespace Graphlang.Mesh.Unfold
@@ -216,6 +217,57 @@ theorem steps_sound (depth : Nat) : ∀ (d : Nat) (env x out : A),
 
 end Sound
 
+/-! ## Equal by a proof
+
+References are compared as references, so two that stand for the same node can differ: two
+definitions of the same rows, or a definition and a table entry. Nothing here decides
+whether they are the same. Instead the claim is made with its evidence: a list of pairs
+said to be equal, in which the rows of each pair match up to the pairs listed. Checking
+that is finite even when the nodes are not, and a list that passes is a bisimulation, the
+kernel's equality (`checkSame_sound`). -/
+
+section Same
+
+variable {A : Type} [DecidableEq A]
+
+def related (pairs : List (A × A)) (a b : A) : Bool := a == b || pairs.contains (a, b)
+
+/-- Every row on one side has a row on the other that it is related to. -/
+def covered (pairs : List (A × A)) (ra rb : List (A × A)) : Bool :=
+  ra.all fun p => rb.any fun q => related pairs p.1 q.1 && related pairs p.2 q.2
+
+/-- Whether the pairs are evidence for themselves. -/
+def checkSame (S : Source A) (pairs : List (A × A)) : Bool :=
+  pairs.all fun ab =>
+    covered pairs (S.rows ab.1) (S.rows ab.2) &&
+      (S.rows ab.2).all fun q => (S.rows ab.1).any fun p =>
+        related pairs p.1 q.1 && related pairs p.2 q.2
+
+/-- Pairs that pass are equal as the kernel means it. -/
+theorem checkSame_sound {S : Source A} {pairs : List (A × A)} (h : checkSame S pairs = true)
+    {a b : A} (hab : (a, b) ∈ pairs) : Fos.Core.Bisim S.coalgebra a b := by
+  refine ⟨fun a b => related pairs a b = true, ?_, by simp [related, hab]⟩
+  intro (a : A) (b : A) hr
+  have hr' : a = b ∨ (a, b) ∈ pairs := by
+    simpa only [related, Bool.or_eq_true, beq_iff_eq, List.contains_iff_mem] using hr
+  rcases hr' with rfl | hm
+  · have self : ∀ x : A, related pairs x x = true := fun x => by
+      show (x == x || pairs.contains (x, x)) = true
+      rw [beq_self_eq_true, Bool.true_or]
+    exact ⟨fun l r hl => ⟨l, r, hl, self l, self r⟩, fun l r hl => ⟨l, r, hl, self l, self r⟩⟩
+  · have hp := List.all_eq_true.1 h (a, b) hm
+    simp only [covered, Bool.and_eq_true, List.all_eq_true, List.any_eq_true] at hp
+    obtain ⟨h1, h2⟩ := hp
+    constructor
+    · intro l r hl
+      obtain ⟨q, hq, e1, e2⟩ := h1 (l, r) hl
+      exact ⟨q.1, q.2, hq, e1, e2⟩
+    · intro l r hl
+      obtain ⟨p, hp, e1, e2⟩ := h2 (l, r) hl
+      exact ⟨p.1, p.2, hp, e1, e2⟩
+
+end Same
+
 /-! ## A table of shared nodes, and definitions
 
 A reference is a number. An even one is an address in the table. An odd one is a
@@ -363,6 +415,25 @@ def countDefs : Definitions := fun name state =>
   let walk := (List.range 1000).foldl
     (fun ref _ => ((Table.rows countDefs {} ref).head?.map (·.1)).getD ref) (defined 0 0)
   walk = defined 0 1000
+
+/-! ### Two definitions of one node
+
+`omega` again, written with its row unrolled once: state 3 has the row `(one, 4)` and
+state 4 the row `(one, 3)`. The references differ and the node is the same; the evidence
+is three pairs. A claim that `omega` is the empty node has no evidence. -/
+
+def twoDefs : Definitions := fun name state =>
+  if name == 0 then Table.ofGraph 0 omegaTable state
+  else if name == 1 then Table.ofGraph 1 [(1, [(0, 0)]), (3, [(1, 4)]), (4, [(1, 3)])] state
+  else []
+
+def twoSource : Source Nat := ⟨Table.rows twoDefs {}⟩
+
+#guard omega != defined 1 3
+#guard checkSame twoSource
+  [(omega, defined 1 3), (omega, defined 1 4), (defined 0 1, defined 1 1), (defined 0 0, defined 1 0)]
+#guard !checkSame twoSource [(omega, held 0)]
+#guard !checkSame twoSource [(omega, defined 1 3)]
 
 end Checks
 
