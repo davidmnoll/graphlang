@@ -12,3 +12,4 @@ import GraphlangEngine.Translate
 import GraphlangEngine.Upgrade
 import GraphlangEngine.View
 import GraphlangEngine.Wire
+import GraphlangEngine.Graph

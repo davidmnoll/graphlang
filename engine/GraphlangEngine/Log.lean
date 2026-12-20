@@ -248,6 +248,9 @@ private def Log.append (log : Log) (h : Hash) (record : Nat → ByteArray) : IO 
   log.fresh.modify (·.insert h offset)
   return offset
 
+/-- Where the record with a hash is, if it is stored. -/
+def Log.find? (log : Log) (h : Hash) : IO (Option Nat) := log.locate h
+
 def Log.putAtom (log : Log) (a : Atom) : IO Stored := do
   let h ← log.atomHash a
   if a.text.utf8ByteSize ≤ maxInline then return ⟨.atom a, h⟩

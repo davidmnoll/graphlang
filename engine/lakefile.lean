@@ -30,3 +30,7 @@ lean_exe fileTests where
 lean_exe storeTests where
   root := `StoreTests
   srcDir := "tests"
+
+lean_exe graphTests where
+  root := `GraphTests
+  srcDir := "tests"

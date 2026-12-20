@@ -1,0 +1,71 @@
+import GraphlangEngine.Graph
+import Graphlang.Mesh.Cid
+open Graphlang Graphlang.Persist Graphlang.Mesh
+def chk (b : Bool) (s : String) : IO Unit := unless b do throw (IO.userError s!"FAILED {s}")
+/-- What runs in place of two proved definitions is checked against them here. -/
+def fastForms : IO Unit := do
+  let mut seed := 12345
+  for size in [0, 1, 2, 5, 40, 300] do
+    let mut nats : List Nat := []
+    for _ in [0:size] do
+      seed := (seed * 1103515245 + 12345) % 2147483648
+      nats := (seed / 65536 % 17) :: nats
+    -- Rows of nodes, with repeats.
+    let rows := nats.map fun n => (Read.ofNat (n % 5), Read.ofStr (toString (n % 7)))
+    let spec := rows.foldr (Rows.insert Canon.rowOrder) []
+    chk (Rows.canon Canon.rowOrder rows == spec) s!"canon of {size} rows"
+    -- Edges, with repeats and with two places for one hash.
+    let edges := nats.map fun n =>
+      ((⟨.at (n % 3), n % 5⟩ : PuddingDB.Log.Stored), (⟨.at (n % 2), n % 4⟩ : PuddingDB.Log.Stored))
+    let rec dedup : List (PuddingDB.Log.Stored × PuddingDB.Log.Stored) → List (PuddingDB.Log.Stored × PuddingDB.Log.Stored)
+      | [] => []
+      | x :: xs => x :: (dedup xs).filter (· != x)
+    chk (Stored.dedupExactEdges edges == dedup edges) s!"dedup of {size} edges"
+
+def main : IO Unit := IO.FS.withTempDir fun dir => do
+  fastForms
+  let h ← graph (dir / "g" / "graph")
+  let a := Read.obj [("b", Read.ofNat 1), ("a", Read.ofItems [Read.ofStr "x", Read.null, Fos.Core.Finite.fZero])]
+  let .ok v1 ← h.commit "ada" { base := emptyId, message := "one", writes := [put "s" "a" a, add "s" (Read.ofStr "m")] } none [] false | throw (IO.userError "c1")
+  chk ((← h.head) == v1) "head"
+  chk ((← h.at? v1 "s" "a") == some (Canon.canon a)) "held"
+  chk ((← h.members v1 "s") == [Read.ofStr "m"]) "members"
+  chk ((← h.named v1 "s").map (·.1) == ["a"]) "named"
+  chk ((← h.scopes v1) == ["s"]) "scopes"
+  let some i ← h.info v1 | throw (IO.userError "info")
+  chk (i.author == "ada" && i.message == "one" && i.previous == emptyId) "info"
+  -- conflict
+  let .ok v2 ← h.commit "ada" { base := v1.id, message := "two", writes := [put "s" "a" (Read.ofNat 2)] } none [] false | throw (IO.userError "c2")
+  match ← h.commit "bob" { base := v1.id, message := "three", writes := [put "s" "a" (Read.ofNat 3)] } none [] false with
+  | .error (.conflict hd sc) => chk (hd == v2.id && sc == #["s"]) "conflict detail"
+  | _ => throw (IO.userError "expected conflict")
+  let .ok v3 ← h.commit "bob" { base := v1.id, message := "other", writes := [put "s" "c" (Read.ofNat 3)] } none [put "x" "k" a] false | throw (IO.userError "c3")
+  chk ((← h.at? v3 "s" "a") == some (Read.ofNat 2) && (← h.at? v3 "x" "k") == some (Canon.canon a)) "merged"
+  -- stage on a line
+  let .ok l1 ← h.commit "ada" { base := v3.id, message := "line", writes := [drop "s" "a", remove "s" (Read.ofStr "m")] } (some v3.id) [] false | throw (IO.userError "l1")
+  chk ((← h.head) == v3 && (← h.at? l1 "s" "a") == none && (← h.members l1 "s") == []) "line"
+  let net ← h.net v3 l1
+  chk (net.length == 2 && net.all (·.node.isNone)) "net"
+  chk ((← h.find? l1.id).map (·.offset) == some l1.offset && (← h.find? (hexId 5)).isNone) "find"
+  chk ((← h.mark v3 "s") != (← h.mark l1 "s") && (← h.mark v3 "nope") == 0) "mark"
+  -- An identity worked out from the rows is the one the store gives them.
+  let viaStore ← h.commit "ada" { base := v3.id, message := "id", writes := [put "ids" "a" a] } (some v3.id) [] true
+  chk (viaStore matches .ok _) "dry"
+  let r ← graph (dir / "g" / "graph") (writable := false)
+  chk ((← r.head) == v3 && (← r.at? v3 "s" "c") == some (Read.ofNat 3) && (← r.scopes v3) == ["s", "x"]) "read only"
+  chk ((← (← graph (dir / "none") (writable := false)).head) == .empty) "nothing kept"
+  -- reopen
+  let h2 ← graph (dir / "g" / "graph")
+  chk ((← h2.head) == v3 && (← h2.at? v3 "x" "k") == some (Canon.canon a)) "reopen"
+  chk ((← h2.find? l1.id).isSome) "staged survives"
+  -- long text
+  let t0 ← IO.monoMsNow
+  let big := Read.ofStr (String.ofList (List.replicate 70000 'q'))
+  let t1 ← IO.monoMsNow
+  h2.keep "big" [put "s" "big" big]
+  let t2 ← IO.monoMsNow
+  let hd ← h2.head
+  let back ← h2.at? hd "s" "big"
+  let t3 ← IO.monoMsNow
+  chk (back.bind Read.str? |>.map (·.length) |> (· == some 70000)) "big back"
+  IO.println s!"graph tests passed (70,000 characters: kept in {t2-t1} ms, read in {t3-t2} ms, {(← (dir / "g" / "graph").metadata).byteSize} bytes)"

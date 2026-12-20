@@ -1,0 +1,433 @@
+import GraphlangEngine.Log
+import Graphlang.Mesh.Read
+import Graphlang.Mesh.Canon
+import Graphlang.Mesh.Cid
+import Graphlang.Mesh.Persist
+import Graphlang.Store.Value
+import Leancrypto.Codec.Hex
+import Std.Sync.Mutex
+
+/-!
+# Persistence, as a capability, and the graph that answers it
+
+What is kept is nodes at places: a scope, and a key that is itself a node. `Handler` is the
+capability to keep them. Everything an instance keeps, for itself or for others, it keeps
+through one of these and nothing else.
+
+`graph` answers it with a log of nodes. A node is stored as its rows, each a pair of
+references to the nodes it joins, and is found by the hash of those rows, which is its
+identity (`Mesh/Cid`): there are no literals and no other kind of record. A node is stored
+once however often it is used. What is kept is one node too: a scope under its name, and
+in a scope each value under its key. A version is a node of that state, who made it, why,
+and the version before, and a version's id is its identity. A set is the rows of its
+members, each under a key made of it (`memberKey`).
+
+A commit is made against the version it was written for and lands on another: the current
+version, or the end of a line of commits that the current version has not moved to (an
+open transaction). Each place it writes is merged on its own. If the place has not changed
+since the version the commit was written for, the write stands. If it already holds what
+the commit writes, there is nothing to do. Otherwise the commit is refused as a conflict.
+-/
+
+namespace Graphlang.Persist
+open PuddingDB PuddingDB.Log Fos.Core.Finite Graphlang.Mesh
+
+abbrev Place := Graphlang.Mesh.Persist.Place
+abbrev Write := Graphlang.Mesh.Persist.Write
+
+instance : Inhabited FNode := ⟨fZero⟩
+
+/-- Keep a node under a name. -/
+def put (scope name : String) (n : FNode) : Write := ⟨⟨scope, Read.ofStr name⟩, some n⟩
+/-- Keep nothing under a name. -/
+def drop (scope name : String) : Write := ⟨⟨scope, Read.ofStr name⟩, none⟩
+/-- The key a member of a set stands under: made of the member, so that no two members
+share one and none is taken for a name. -/
+def memberKey (member : FNode) : FNode := Data.tagged 9 member
+/-- Add a member to a scope's set. -/
+def add (scope : String) (member : FNode) : Write := ⟨⟨scope, memberKey member⟩, some member⟩
+def remove (scope : String) (member : FNode) : Write := ⟨⟨scope, memberKey member⟩, none⟩
+
+def emptyId := String.ofList (List.replicate 64 '0')
+
+def hexId (h : Merkle.Hash) : String := Leancrypto.Codec.Hex.encodeString (Merkle.putHash .empty h)
+
+def hashOfId (id : String) : Option Merkle.Hash :=
+  if id.length != 64 then none
+  else id.foldl (init := some 0) fun acc c =>
+    acc.bind fun n =>
+      if c.isDigit then some (n * 16 + (c.toNat - '0'.toNat))
+      else if 'a' ≤ c && c ≤ 'f' then some (n * 16 + (c.toNat - 'a'.toNat + 10))
+      else none
+
+/-- One version of what is kept. The empty version, before any commit, is at 0. -/
+structure Version where
+  offset : Nat
+  id : String
+  deriving BEq, Inhabited
+
+def Version.empty : Version := ⟨0, emptyId⟩
+
+/-- A commit: writes made against the version `base`. With `strict`, it lands only if
+nothing has been committed since. -/
+structure Transaction where
+  base : String
+  message : String
+  writes : List Write
+  strict : Bool := false
+
+inductive Rejection where
+  | unknownBase
+  | invalid (message : String)
+  | conflict (head : String) (scopes : Array String)
+
+structure Info where
+  author : String
+  message : String
+  previous : String
+
+/-- A node as it is met on a walk: written out if it is text or a whole number in range,
+and otherwise named by its identity, without reading what is under it. -/
+inductive Met where
+  | literal (kind : Merkle.Kind) (text : String)
+  | node (id : Merkle.Hash)
+
+/-- The capability. -/
+structure Handler where
+  head : IO Version
+  find? : String → IO (Option Version)
+  info : Version → IO (Option Info)
+  scopes : Version → IO (List String)
+  /-- Every row of a scope: key, then value. -/
+  rows : Version → String → IO (List (FNode × FNode))
+  held : Version → Place → IO (Option FNode)
+  /-- What identifies a scope's contents in a version: its identity, or 0 if it holds nothing. -/
+  mark : Version → String → IO Merkle.Hash
+  /-- Everything that differs between two versions, as writes against the first. -/
+  net : Version → Version → IO (List Write)
+  /-- Walk keys down from a version's own node, which holds its `state`, the version
+  `previous` to it, and who made it and why. The rows there, each value and key as it is
+  met; none if a key leads nowhere. Only what is walked is read. -/
+  walk : Version → List FNode → IO (Option (Option Met × List (Met × Met)))
+  /-- Make a commit. It lands on the current version, which moves to it, or with `on` at
+  the end of that line, which the current version does not move to. `extra` is written
+  with it whatever the merge, and takes no part in it. With `dry` nothing is written. -/
+  commit : (author : String) → Transaction → (on : Option String) → (extra : List Write) →
+    (dry : Bool) → IO (Except Rejection Version)
+
+/-! ### Reading a version through the capability -/
+
+def Handler.at? (h : Handler) (v : Version) (scope name : String) : IO (Option FNode) :=
+  h.held v ⟨scope, Read.ofStr name⟩
+
+/-- The rows of a scope that are under names, in name order. -/
+def Handler.named (h : Handler) (v : Version) (scope : String) (pre : String := "") :
+    IO (List (String × FNode)) := do
+  let found := (← h.rows v scope).filterMap fun (k, n) =>
+    (Read.str? k).bind fun name => if name.startsWith pre then some (name, n) else none
+  return (found.toArray.qsort fun a b => a.1 < b.1).toList
+
+/-- The members of a scope's set. -/
+def Handler.members (h : Handler) (v : Version) (scope : String) : IO (List FNode) :=
+  return (← h.rows v scope).filterMap fun (k, n) => (Read.untag 9 k).map fun _ => n
+
+/-- What is under each name of a scope now. -/
+def Handler.under (h : Handler) (scope : String) : IO (List (String × FNode)) := do
+  h.named (← h.head) scope
+
+/-- Write to the current version, whatever it is. -/
+def Handler.keep (h : Handler) (message : String) (writes : List Write) : IO Unit := do
+  if writes.isEmpty then return
+  let head ← h.head
+  match ← h.commit "graphlang" { base := head.id, message, writes := [] } none writes false with
+  | .ok _ => return
+  | .error _ => throw (IO.userError "could not keep instance state")
+
+/-! ### The store's records as nodes
+
+A record of the query languages (`Store/Value`) is data, and so a node: text, a whole
+number, a list, or a constructor's name over its named arguments. -/
+
+partial def ofValue : Value → FNode
+  | .str s => Read.ofStr s
+  | .int i => Read.ofInt i
+  | .seq items => Read.ofItems (items.toList.map ofValue)
+  | .ctor "Bool.true" #[] => Read.ofBool true
+  | .ctor "Bool.false" #[] => Read.ofBool false
+  | .ctor name args => Read.obj [(name, Read.obj (args.toList.map fun (k, v) => (k, ofValue v)))]
+
+partial def toValue? (n : FNode) : Option Value :=
+  if let some s := Read.str? n then some (.str s)
+  else if let some i := Read.int? n then some (.int i)
+  else if let some b := Read.bool? n then some (.ctor (if b then "Bool.true" else "Bool.false") #[])
+  else if let some items := Read.items? n then (items.mapM toValue?).map fun xs => .seq xs.toArray
+  else match Read.fields? n with
+    | some [(name, inner)] => do
+      let args ← (← Read.fields? inner).mapM fun (k, v) => (toValue? v).map (k, ·)
+      some (Value.make name args.toArray)
+    | _ => none
+
+/-! ### The graph -/
+
+mutual
+  private def hashNode : FNode → UInt64
+    | .mk rows => hashRows rows
+  private def hashRows : FRowList → UInt64
+    | .nil => 7
+    | .cons l r rest => mixHash (mixHash (hashNode l) (hashNode r)) (hashRows rest)
+end
+
+instance : Hashable FNode := ⟨hashNode⟩
+
+/-- What is remembered between one use of a graph and the next. -/
+structure Caches where
+  /-- Where each node written is. Kept only once what was written is permanent. -/
+  written : Std.HashMap FNode Stored := {}
+  /-- The node at each place read. -/
+  seen : Std.HashMap Nat FNode := {}
+  /-- The identity of each name looked for. -/
+  names : Std.HashMap String Merkle.Hash := {}
+  /-- Whether what was written in this use has been made permanent. -/
+  permanent : Bool := false
+
+structure Graph where
+  log : Log
+
+/-- One use of a graph: the caches are held here and nowhere else while it runs, so that
+they are changed in place. -/
+abbrev GM := StateT Caches IO
+
+namespace Graph
+
+/-- Store a node: its rows, each a pair of references. A node already stored is found. -/
+partial def put (g : Graph) (n : FNode) : GM Stored := do
+  if let some s := (← getThe Caches).written[n]? then return s
+  let edges ← (fRows n).mapM fun (l, r) => do return (← g.put r, ← g.put l)
+  let s ← g.log.putNode edges
+  modify fun c => { c with written := (if c.written.size > 200000 then {} else c.written).insert n s }
+  return s
+
+/-- Rows in the order of the one form, given that each row's nodes are in theirs. -/
+private def ordered (rows : List (FNode × FNode)) : List (FNode × FNode) :=
+  rows.mergeSort fun a b => decide (¬ Canon.rowOrder.lt b a)
+
+partial def get (g : Graph) (link : Link) : GM FNode := do
+  let .at offset := link | throw (IO.userError "damaged graph: a literal where a node should be")
+  if let some n := (← getThe Caches).seen[offset]? then return n
+  let rows ← (← g.log.node offset).edges.mapM fun (name, child) => do
+    return (← g.get child, ← g.get name)
+  let n := ofFRows (ordered rows)
+  modify fun c => { c with seen := (if c.seen.size > 200000 then {} else c.seen).insert offset n }
+  return n
+
+/-- A stored node's rows as they are stored: key, then value. -/
+def edges (g : Graph) (s : Option Stored) : GM (List (Stored × Stored)) := do
+  let some ⟨.at offset, _⟩ := s | return []
+  (← g.log.node offset).edges.mapM fun (k, v) => do return (← g.log.stored k, ← g.log.stored v)
+
+def field (g : Graph) (s : Option Stored) (key : Merkle.Hash) : GM (Option Stored) :=
+  return ((← g.edges s).find? (·.1.hash == key)).map (·.2)
+
+def name (g : Graph) (text : String) : GM Stored := g.put (Read.ofStr text)
+
+/-- A name's identity, without storing it. -/
+def nameId (g : Graph) (text : String) : GM Merkle.Hash := do
+  if let some h := (← getThe Caches).names[text]? then return h
+  let h := Cid.cid (Read.ofStr text)
+  modify fun c => { c with names := c.names.insert text h }
+  return h
+
+def commitOf (g : Graph) (v : Version) : GM (Option Stored) :=
+  if v.offset == 0 then return none else some <$> g.log.stored (.at v.offset)
+
+def stateOf (g : Graph) (v : Version) : GM (Option Stored) := do
+  g.field (← g.commitOf v) (← g.nameId "state")
+
+def scopeOf (g : Graph) (v : Version) (scope : String) : GM (Option Stored) := do
+  g.field (← g.stateOf v) (← g.nameId scope)
+
+def heldAt (g : Graph) (v : Version) (scope : String) (key : Merkle.Hash) : GM (Option Stored) := do
+  g.field (← g.scopeOf v scope) key
+
+def text (g : Graph) (s : Option Stored) : GM (Option String) := do
+  let some s := s | return none
+  return Read.str? (← g.get s.link)
+
+def head (g : Graph) : GM Version := do
+  let tip ← g.log.tip
+  return if tip.commit == 0 then .empty else ⟨tip.commit, hexId tip.hash⟩
+
+def find? (g : Graph) (id : String) : GM (Option Version) := do
+  if id == emptyId then return some .empty
+  let some h := hashOfId id | return none
+  let some offset ← g.log.find? h | return none
+  -- Only a version has a state.
+  if (← g.stateOf ⟨offset, id⟩).isNone then return none
+  return some ⟨offset, id⟩
+
+/-- The version after `writes` are made on `on`, stored but not yet current. None if they
+change nothing. -/
+def build (g : Graph) (on : Version) (author message : String) (writes : List Write) :
+    GM (Option Stored) := do
+  let state ← g.stateOf on
+  let mut scopes ← g.edges state
+  for scope in (writes.map (·.place.scope)).eraseDups do
+    let key ← g.name scope
+    let old := (scopes.find? (·.1.hash == key.hash)).map (·.2)
+    let mut rows ← g.edges old
+    for w in writes do
+      if w.place.scope == scope then
+        let k ← g.put w.place.key
+        rows := rows.filter (·.1.hash != k.hash)
+        if let some n := w.node then rows := (k, ← g.put n) :: rows
+    scopes := scopes.filter (·.1.hash != key.hash)
+    unless rows.isEmpty do
+      let older := match old with | some ⟨.at o, _⟩ => some o | _ => none
+      scopes := (key, ← g.log.putNode rows older) :: scopes
+  if scopes.isEmpty && state.isNone then return none
+  let next ← g.log.putNode scopes
+  if state.map (·.hash) == some next.hash then return none
+  let fields := [(← g.name "state", next), (← g.name "author", ← g.name author),
+    (← g.name "message", ← g.name message)]
+  let previous ← match ← g.commitOf on with
+    | some c => pure [(← g.name "previous", c)]
+    | none => pure []
+  return some (← g.log.putNode (fields ++ previous))
+
+/-- Make what was stored permanent, and move the current version to `next` if one is given. -/
+def publish (g : Graph) (next : Option Stored) : GM Unit := do
+  match next with
+  | some c => g.log.publish c
+  | none =>
+    let tip ← g.log.tip
+    g.log.publish ⟨.at tip.commit, tip.hash⟩
+  modify fun c => { c with permanent := true }
+
+def commit (g : Graph) (author : String) (tx : Transaction) (on : Option String) (extra : List Write)
+    (dry : Bool) : GM (Except Rejection Version) := do
+  let tip ← match on with
+    | none => g.head
+    | some id =>
+      let some tip ← g.find? id | return .error .unknownBase
+      pure tip
+  let some base ← g.find? tx.base | return .error .unknownBase
+  if tx.strict && base.id != tip.id then return .error (.conflict tip.id #[])
+  let mut apply : List Write := []
+  let mut clashes : List String := []
+  for w in tx.writes do
+    let key ← g.put w.place.key
+    let before := (← g.heldAt base w.place.scope key.hash).map (·.hash)
+    let now := (← g.heldAt tip w.place.scope key.hash).map (·.hash)
+    let wanted ← w.node.mapM fun n => do return (← g.put n).hash
+    if now == before then
+      unless wanted == now do apply := apply ++ [w]
+    else unless now == wanted do
+      unless clashes.contains w.place.scope do clashes := clashes ++ [w.place.scope]
+  unless clashes.isEmpty do return .error (.conflict tip.id clashes.toArray)
+  if dry then return .ok tip
+  let mut more : List Write := []
+  for w in extra do
+    let key ← g.put w.place.key
+    let now := (← g.heldAt tip w.place.scope key.hash).map (·.hash)
+    let wanted ← w.node.mapM fun n => do return (← g.put n).hash
+    unless now == wanted do more := more ++ [w]
+  if apply.isEmpty && more.isEmpty then return .ok tip
+  let some next ← g.build tip author tx.message (apply ++ more) | return .ok tip
+  g.publish (if on.isNone then some next else none)
+  let .at offset := next.link | throw (IO.userError "a version must be a node")
+  return .ok ⟨offset, hexId next.hash⟩
+
+def net (g : Graph) (old next : Version) : GM (List Write) := do
+  let before ← g.edges (← g.stateOf old)
+  let after ← g.edges (← g.stateOf next)
+  let mut out : List Write := []
+  for (key, _) in before ++ after.filter (fun a => !before.any (·.1.hash == a.1.hash)) do
+    let was ← g.edges ((before.find? (·.1.hash == key.hash)).map (·.2))
+    let is ← g.edges ((after.find? (·.1.hash == key.hash)).map (·.2))
+    if was.map (fun r => (r.1.hash, r.2.hash)) == is.map (fun r => (r.1.hash, r.2.hash)) then continue
+    let some scope := Read.str? (← g.get key.link) | continue
+    for (k, v) in is do
+      unless was.any (fun r => r.1.hash == k.hash && r.2.hash == v.hash) do
+        out := out ++ [⟨⟨scope, ← g.get k.link⟩, some (← g.get v.link)⟩]
+    for (k, _) in was do
+      unless is.any (·.1.hash == k.hash) do
+        out := out ++ [⟨⟨scope, ← g.get k.link⟩, none⟩]
+  return out
+
+/-- The identities of the keys text and whole numbers stand under. -/
+def literalKeys : List Merkle.Hash := [Cid.cid (Data.kind 2), Cid.cid (Data.kind 3)]
+
+def meet (g : Graph) (s : Stored) : GM Met := do
+  if let [(k, _)] ← g.edges (some s) then
+    if literalKeys.contains k.hash then
+      if let some ⟨kind, text⟩ := Cid.literal? (← g.get s.link) then return .literal kind text
+  return .node s.hash
+
+def walk (g : Graph) (v : Version) (keys : List FNode) : GM (Option (Option Met × List (Met × Met))) := do
+  let mut at' ← g.commitOf v
+  for key in keys do
+    let some next ← g.field at' (Cid.cid key) | return none
+    at' := some next
+  let some here := at' | return some (none, [])
+  -- Text and numbers are written out; they are not walked into.
+  if let .literal kind text ← g.meet here then return some (some (.literal kind text), [])
+  let rows ← (← g.edges at').mapM fun (k, n) => do return (← g.meet n, ← g.meet k)
+  return some (some (.node here.hash), rows)
+
+end Graph
+
+/-- What is remembered of each file. Nothing stored ever changes, so it stays true however
+often the file is opened. -/
+initialize cachesByPath : IO.Ref (Std.HashMap String (IO.Ref Caches)) ← IO.mkRef {}
+
+/-- The capability, answered by a graph kept in the file at `path`. One process writes it
+at a time. Opened only to read, it cannot commit or find a version by its id. -/
+def graph (path : System.FilePath) (writable : Bool := true) : IO Handler := do
+  if writable then
+    if let some dir := path.parent then IO.FS.createDirAll dir
+  let kept ← match (← cachesByPath.get)[path.toString]? with
+    | some kept => pure kept
+    | none =>
+      let kept ← IO.mkRef {}
+      cachesByPath.modify (·.insert path.toString kept)
+      pure kept
+  let turn ← Std.Mutex.new ()
+  -- One thing is done at a time, on the file as it then is. What is written and not made
+  -- permanent is forgotten with the log it was written to.
+  let run := fun {α : Type} (nothing : α) (act : Graph → GM α) => turn.atomically (m := IO) do
+    if !writable && !(← path.pathExists) then return nothing
+    let log ← Log.open path (writable := writable)
+    let before ← kept.swap {}
+    try
+      let (out, after) ← (act ⟨log⟩).run { before with permanent := false }
+      kept.set (if after.permanent then after else { after with written := before.written })
+      return out
+    catch e =>
+      kept.set before
+      throw e
+  return {
+    head := run .empty fun g => g.head
+    find? := fun id => run (if id == emptyId then some .empty else none) fun g => g.find? id
+    info := fun v => run none fun g => do
+      let some c ← g.commitOf v | return none
+      let previous ← g.field (some c) (← g.nameId "previous")
+      return some {
+        author := (← g.text (← g.field (some c) (← g.nameId "author"))).getD ""
+        message := (← g.text (← g.field (some c) (← g.nameId "message"))).getD ""
+        previous := (previous.map (hexId ·.hash)).getD emptyId }
+    scopes := fun v => run [] fun g => do
+      let found ← (← g.edges (← g.stateOf v)).filterMapM fun (k, _) => do return Read.str? (← g.get k.link)
+      return (found.toArray.qsort (· < ·)).toList
+    rows := fun v scope => run [] fun g => do
+      (← g.edges (← g.scopeOf v scope)).mapM fun (k, n) => do return (← g.get k.link, ← g.get n.link)
+    held := fun v place => run none fun g => do
+      match ← g.heldAt v place.scope (Cid.cid place.key) with
+      | some s => some <$> g.get s.link
+      | none => return none
+    mark := fun v scope => run 0 fun g => do return ((← g.scopeOf v scope).map (·.hash)).getD 0
+    net := fun old next => run [] fun g => g.net old next
+    walk := fun v keys => run (if keys.isEmpty then some (none, []) else none) fun g => g.walk v keys
+    commit := fun author tx on extra dry => run (.error (.invalid "opened only to read")) fun g =>
+      g.commit author tx on extra dry }
+
+end Graphlang.Persist
