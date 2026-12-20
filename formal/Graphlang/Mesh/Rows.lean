@@ -27,16 +27,7 @@ def insert (x : α) : List α → List α
   | [] => [x]
   | y :: ys => if x = y then y :: ys else if o.lt x y then x :: y :: ys else y :: insert x ys
 
-/-- The same list, by a merge sort and one pass. This is what runs (`implemented_by`);
-that it is `canon` is tested (`engine/tests/GraphTests`), not proved. -/
-def canonFast (l : List α) : List α :=
-  (l.mergeSort fun a b => decide (¬ o.lt b a)).foldr (init := []) fun x acc =>
-    match acc with
-    | y :: _ => if x = y then acc else x :: acc
-    | [] => [x]
-
 /-- The stored form of a list of rows. -/
-@[implemented_by canonFast]
 def canon (l : List α) : List α := l.foldr (insert o) []
 
 theorem mem_insert {x z : α} : ∀ {l : List α}, z ∈ insert o x l ↔ z = x ∨ z ∈ l
@@ -120,6 +111,85 @@ theorem sorted_ext : ∀ {a b : List α}, a.Pairwise o.lt → b.Pairwise o.lt �
         · subst e; exact absurd (hy _ hz) (o.irrefl _)
         · exact hz'
     rw [sorted_ext (List.Pairwise.of_cons ha) (List.Pairwise.of_cons hb) tails]
+
+/-- Drop a row equal to the one after it. -/
+def squash : List α → List α :=
+  List.foldr (init := []) fun x acc =>
+    match acc with
+    | y :: _ => if x = y then acc else x :: acc
+    | [] => [x]
+
+/-- The stored form by a merge sort and one pass. It is `canon` (`canon_eq_canonFast`), and
+it is what runs. -/
+def canonFast (l : List α) : List α :=
+  squash (l.mergeSort fun a b => decide (¬ o.lt b a))
+
+omit [DecidableRel o.lt] in
+theorem squash_spec : ∀ {l : List α}, l.Pairwise (fun a b => ¬ o.lt b a) →
+    (squash l).Pairwise o.lt ∧ ∀ z, z ∈ squash l ↔ z ∈ l
+  | [], _ => by simp [squash]
+  | x :: xs, h => by
+    have hx := (List.pairwise_cons.1 h).1
+    obtain ⟨ihs, ihm⟩ := squash_spec (List.Pairwise.of_cons h)
+    have step : squash (x :: xs) =
+        match squash xs with
+        | y :: _ => if x = y then squash xs else x :: squash xs
+        | [] => [x] := rfl
+    rw [step]
+    cases hacc : squash xs with
+    | nil =>
+      have hnil : ∀ z, z ∉ xs := fun z hz => by
+        have := (ihm z).2 hz
+        rw [hacc] at this
+        cases this
+      refine ⟨by simp, fun z => ?_⟩
+      simp only [List.mem_cons, List.not_mem_nil, or_false]
+      exact ⟨fun e => .inl e, fun e => e.resolve_right (hnil z)⟩
+    | cons y ys =>
+      rw [hacc] at ihs ihm
+      have hy : y ∈ xs := (ihm y).1 List.mem_cons_self
+      by_cases hxy : x = y
+      · simp only [hxy, ite_true]
+        refine ⟨ihs, fun z => ?_⟩
+        rw [ihm z, List.mem_cons]
+        exact ⟨.inr, fun e => e.elim (fun e => e ▸ hy) id⟩
+      · simp only [hxy, ite_false]
+        have hlt : o.lt x y := by
+          rcases o.total x y with e | e | e
+          · exact absurd e hxy
+          · exact e
+          · exact absurd e (hx y hy)
+        refine ⟨List.pairwise_cons.2 ⟨fun z hz => ?_, ihs⟩, fun z => ?_⟩
+        · rcases List.mem_cons.1 hz with e | hz
+          · exact e ▸ hlt
+          · exact o.trans hlt ((List.pairwise_cons.1 ihs).1 z hz)
+        · rw [List.mem_cons, List.mem_cons (a := z) (b := x) (l := xs), ← ihm z]
+
+/-- The fast form is the stored form. -/
+theorem canonFast_eq (l : List α) : canonFast o l = canon o l := by
+  have sorted : (l.mergeSort fun a b => decide (¬ o.lt b a)).Pairwise (fun a b => ¬ o.lt b a) := by
+    have := List.pairwise_mergeSort (le := fun a b => decide (¬ o.lt b a))
+      (fun a b c hab hbc => by
+        simp only [decide_eq_true_eq] at hab hbc ⊢
+        intro hca
+        rcases o.total b a with e | e | e
+        · exact hbc (e ▸ hca)
+        · exact hab e
+        · exact hbc (o.trans hca e))
+      (fun a b => by
+        simp only [Bool.or_eq_true, decide_eq_true_eq]
+        by_cases h : o.lt b a
+        · exact .inr fun h' => o.irrefl _ (o.trans h h')
+        · exact .inl h) l
+    exact this.imp fun h => by simpa using h
+  obtain ⟨hs, hm⟩ := squash_spec o sorted
+  refine sorted_ext o hs (sorted_canon o l) fun z => ?_
+  rw [mem_canon]
+  exact (hm z).trans (List.mem_mergeSort)
+
+@[csimp] theorem canon_eq_canonFast : @canon = @canonFast := by
+  funext α _ o _ l
+  exact (canonFast_eq o l).symm
 
 /-- Lists of rows with the same members are stored identically, whatever their order and
 however often a row is repeated. -/

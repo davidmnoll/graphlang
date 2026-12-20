@@ -158,14 +158,15 @@ Kept current; remove an item when it is no longer true.
   identity (`Mesh/Cid`); there are no literals in what is stored. How a commit merges is
   proved over the model (`merge_held`, `merge_frame`), and the store runs that same
   decision for each place; but that the store's reads and writes are the model's is not
-  proved. Two definitions it relies on run as faster code than the code proved
-  (`Rows.canon`, `Stored.dedupExactEdges`); the two are compared by test.
+  proved. The faster code it runs for two definitions is proved equal to them
+  (`canon_eq_canonFast`, `dedupExactEdges_eq_fast`).
 - **A scope is one node, written whole.** Each write to a scope stores that scope's rows
   again, as a difference from the last. Space was not the aim; a string of 70,000
   characters takes 3.4 MB.
 - **The account authority's passwords are beside the graph.** Accounts, sessions, grants
   and groups are nodes in a graph of their own; password verifiers and signing keys are a
-  JSON file, readable only by the owner.
+  JSON file, readable only by the owner. The graph keeps every version, and an old
+  verifier or key must not be kept, so they need a place that forgets; there is none yet.
 - **The query languages read records, not nodes.** Types, SQL, Datalog and translation
   rules (`Store/Value`, `Store/Rule`, `Store/Fixpoint`, `GraphlangEngine/View`) run on
   records read from the nodes a caller may see, made again for each query. The earlier

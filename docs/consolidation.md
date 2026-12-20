@@ -139,8 +139,9 @@ dependent calculus here either.
 - robo1 leases with expiry, and the rule that local safety stops hold without the executor.
 - pudding permission proofs scoped to one reading (`Current σ`), capability-typed plugin
   modules, signatures, and the planned label model.
-- pudding's mesh (leases, groups, replication) and fos's three delivery paths, which exist
-  only as Python and TypeScript.
+- fos's three delivery paths, which exist only as Python and TypeScript. Leases and groups
+  are stated (`Mesh/Lease`, `Mesh/Group`); the instance's replication between replicas is
+  not.
 - Backpressure beyond pull-on-demand, and bounded buffers.
 - The gaps fos lists for its own kernel: `Core.ext` removes duplicate rows while `FNode`
   keeps them, no linear layer in the kernel, session fidelity, the infinite/productive bridge.

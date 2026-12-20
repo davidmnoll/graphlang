@@ -44,20 +44,57 @@ open PuddingDB.Log
 
 deriving instance Hashable for Stored
 
-/-- The same list, found in one pass. This is what runs (`implemented_by`); that it is
-`dedupExactEdges` is tested (`engine/tests/GraphTests`), not proved. -/
-def dedupExactEdgesFast (xs : List (Stored × Stored)) : List (Stored × Stored) :=
-  (xs.foldl (init := ((∅ : Std.HashSet (Stored × Stored)), #[])) fun (seen, out) x =>
-    if seen.contains x then (seen, out) else (seen.insert x, out.push x)).2.toList
-
 /-- Remove exact duplicate `(Stored × Stored)` edges while preserving order.
 Comparing both `link` and `hash` guarantees that true duplicate rows are collapsed into a single
 stored edge while distinct colliding atoms (tested by `StoreTests.collisions`) are never silently
 dropped. -/
-@[implemented_by dedupExactEdgesFast]
 def dedupExactEdges : List (Stored × Stored) → List (Stored × Stored)
   | [] => []
   | x :: xs => x :: (dedupExactEdges xs).filter (· != x)
+
+/-- The same list, found in one pass. It is `dedupExactEdges`
+(`dedupExactEdges_eq_fast`), and it is what runs. -/
+def dedupExactEdgesFast (xs : List (Stored × Stored)) : List (Stored × Stored) :=
+  (xs.foldl (init := ((∅ : Std.HashSet (Stored × Stored)), #[])) fun (seen, out) x =>
+    if seen.contains x then (seen, out) else (seen.insert x, out.push x)).2.toList
+
+private theorem dedupFast_go (xs : List (Stored × Stored)) :
+    ∀ (seen : Std.HashSet (Stored × Stored)) (out : Array (Stored × Stored)),
+      (xs.foldl (init := (seen, out)) fun (seen, out) x =>
+        if seen.contains x then (seen, out) else (seen.insert x, out.push x)).2.toList
+      = out.toList ++ (dedupExactEdges xs).filter (fun z => !seen.contains z) := by
+  induction xs with
+  | nil => intro seen out; simp [dedupExactEdges]
+  | cons x xs ih =>
+    intro seen out
+    simp only [List.foldl_cons, dedupExactEdges]
+    by_cases hx : seen.contains x
+    · simp only [hx, ite_true, ih, List.filter_cons, Bool.not_true, Bool.false_eq_true, ite_false,
+        List.filter_filter]
+      congr 1
+      apply List.filter_congr
+      intro z _
+      by_cases hz : z = x
+      · subst hz; simp [hx]
+      · simp [hz]
+    · simp only [hx, ite_false, ih, List.filter_cons, Bool.not_false,
+        List.filter_filter, Array.toList_push, List.append_assoc, List.singleton_append,
+        Bool.false_eq_true, ite_true]
+      congr 2
+      apply List.filter_congr
+      intro z _
+      rw [Std.HashSet.contains_insert]
+      by_cases hz : z = x
+      · subst hz; simp
+      · have : (x == z) = false := by simpa using fun e => hz e.symm
+        simp [hz, this]
+
+@[csimp] theorem dedupExactEdges_eq_fast : @dedupExactEdges = @dedupExactEdgesFast := by
+  funext xs
+  have := dedupFast_go xs ∅ #[]
+  simp only [dedupExactEdgesFast, this]
+  simp only [List.nil_append]
+  exact (List.filter_eq_self.2 fun _ _ => by simp).symm
 
 /-- Sorted-set node form for the engine: sorts by `(edge.hash, child.hash)` and removes exact
 duplicate `(Stored × Stored)` pairs. Under collision-free hashing this matches `setHash` for

@@ -2,7 +2,8 @@ import GraphlangEngine.Graph
 import Graphlang.Mesh.Cid
 open Graphlang Graphlang.Persist Graphlang.Mesh
 def chk (b : Bool) (s : String) : IO Unit := unless b do throw (IO.userError s!"FAILED {s}")
-/-- What runs in place of two proved definitions is checked against them here. -/
+/-- What runs in place of two definitions is proved equal to them (`canon_eq_canonFast`,
+`dedupExactEdges_eq_fast`); this runs the compiled code against them as well. -/
 def fastForms : IO Unit := do
   let mut seed := 12345
   for size in [0, 1, 2, 5, 40, 300] do

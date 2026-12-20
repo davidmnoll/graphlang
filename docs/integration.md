@@ -1,6 +1,6 @@
 # How fos, pudding and robo1 would integrate
 
-This describes the intended end state. The first pieces exist: an instance (`server/`, `graphlang-node`) and a Python driver with a fact table (`drivers/python`). The rest is not built.
+This describes the intended end state, not what runs. What runs is an instance (`server/`) and drivers for Python, TypeScript and Rust (`drivers/`); [`modalities.md`](./modalities.md) section 8 lists where it falls short.
 
 ## What graphlang would ship
 
@@ -40,21 +40,17 @@ guest.drop()
 There are no separate connection, stream or request objects. Transports are plugged in by
 the application, which already owns its sockets.
 
-### The store is part of graphlang
+### An instance keeps what it is given
 
-A graphlang instance comes with a store, [`engine/`](../engine/README.md), serving
-`store/`, `commit/`, `sub/` and `node/`. It is the default, not a requirement: an instance
-can attach a different backend at those positions (a document through a format, an
-existing database behind an adapter, later PostgreSQL) or none. Application code reads a
-handle under `store/` either way, and grants are checked either way.
-
-Backends do not promise the same things. The default gives commits, merge, history and
-subscriptions, with proofs. A document gives read and checked write-through only. Each
-backend's manifest says which it supports.
+An instance comes with a graph of nodes ([`engine/`](../engine/README.md)) and serves
+`store/`, `commit/`, `sub/` and `node/` from it. To persist is a capability, so something
+else could answer it at those positions (a document through a format, an existing database
+behind an adapter); only the graph does today. Application code reads a handle under
+`store/` either way, and grants are checked either way.
 
 An instance is a Lean program. Applications in other languages run it as a local service
-and reach it through a driver. Browsers hold handles on an instance elsewhere until there
-is a WebAssembly build.
+and reach it through a driver. The evaluator alone is also built for WebAssembly (`wasm/`);
+a browser still holds handles on an instance elsewhere.
 
 ## robo1
 
