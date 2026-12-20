@@ -159,9 +159,11 @@ Kept current; remove an item when it is no longer true.
   decision for each place; but that the store's reads and writes are the model's is not
   proved. The faster code it runs for its proved definitions is proved equal to them
   (`canon_eq_canonFast`, `dedupExactEdges_eq_fast`, `cidStr_eq_fast`, `cidInt_eq_fast`).
-- **A scope is one node, written whole.** Each write to a scope updates that flat scope
-  node (with delta compression up to `maxDepth`); packed literals cut a 70,000-character
-  string from 3.4 MB to ~84 KB on disk, while large scopes still need trie sharding.
+- **Scopes are trie-sharded; queries still scan scopes.** Large scopes (> 16 entries)
+  automatically shard into a radix-16 hash trie of ordinary nodes (`Graph.trieSet`,
+  `Graph.trieGet`, `Graph.trieDiff`), giving $O(\log_{16} N)$ point reads, 1-key commits,
+  walks, and commit diffs. Packed literals cut a 70,000-character string from 3.4 MB to
+  ~84 KB on disk while preserving exact `Mesh/Cid` identity.
 - **The account authority's passwords are beside the graph.** Accounts, sessions, grants
   and groups are nodes in a graph of their own; password verifiers and signing keys are a
   JSON file, readable only by the owner. The graph keeps every version, and an old
@@ -170,16 +172,15 @@ Kept current; remove an item when it is no longer true.
   rules (`Store/Value`, `Store/Rule`, `Store/Fixpoint`, `GraphlangEngine/View`) run on
   records read from the nodes a caller may see, made again for each query. The earlier
   store's versions, trees and stored values are gone.
-- **Every node the instance evaluates is held as a whole tree.** Long text is slow. There
-  is an experiment beside it (`Mesh/Unfold`): the five rules run over references, asking
-  only for rows, with a tree, a table of shared nodes, the stored graph, or a definition
-  behind a reference. It is proved to find only steps and is checked against the kernel's
-  evaluator; it carries no hit events, so no coherence, budgets or linearity, and the
-  instance does not use it. A definition is identified by its name and state, not by its
-  rows. Equality is the kernel's: an equation is a claim with a row and its transpose, and
-  it holds in a scope by a proof that gives a path of steps for each row
-  (`Kernel/Core`, `Certificate`). The experiment replays such proofs over references
-  (`replay_sound`).
+- **Evaluation runs lazily over hash-consed references (`Mesh/Unfold.evalModal`), while
+  facts still load as `FNode`s at startup.** `Eval.evaluateLazy` (used by `Judge`,
+  `graphlang-node`, and `graphlang.wasm`) runs the proved `Mesh/Unfold.evalModal`
+  (`modalSteps_sound`, `upperOk_prefix`) with demand-driven variable filtering
+  (`reachableBound`) and $O(1)$ opaque scalar handles so untouched variables and large
+  strings (e.g. 70 KB) are never unfolded during evaluation, while preserving full
+  `opaque`/`structural`/`workspace`, coherence, and exact linear/affine enforcement.
+  `Mesh/Unfold` also supports stepping directly over disk `Stored` handles (`Graph.asNodes`)
+  and checking kernel equality certificates (`replay_sound`).
 - **A transaction is one instance's.** Its writes, journal and leases' intentions are not
   replicated, a box that leaves the place inside one is refused, and so is an effect
   reached from inside any box. Effects reached by plain evaluation are journaled.

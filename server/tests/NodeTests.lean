@@ -108,6 +108,34 @@ def facts : IO Unit := do
     check ((← kept.at? now "s" "a") == some (Graphlang.Mesh.Canon.canon ab)) "what was kept is held, in its one form"
     check ((← kept.at? now "s" "b") == none) "what was dropped is gone"
     check ((← kept.under "s").map (·.1) == ["a"] && (← kept.under "u").map (·.1) == ["a"]) "a scope lists what it holds"
+    -- Lazy modal evaluation (`Mesh/Unfold.evalModal` via `Eval.evaluateLazy`):
+    -- A 70,000-char string bound alongside 200 untouched variables evaluates lazily in milliseconds
+    -- without unpacking its 70,000 characters, while still enforcing exact linearity!
+    let bigStr := Graphlang.Mesh.Read.ofStr (String.ofList (List.replicate 70000 'z'))
+    let filler := (List.range 200).map fun i => (["ada", s!"unused_{i}"], Graphlang.Mesh.Read.ofNat i)
+    let lazyBound := (["ada", "big"], bigStr) :: (["ada", "tok"], one) :: filler
+    let .ok lazyTerm := Graphlang.Eval.nodeOf (Lean.Json.mkObj [
+        ("big", Lean.Json.mkObj [("ref", toJson (["ada", "big"] : List String))]),
+        ("tok", Lean.Json.mkObj [("ref", toJson (["ada", "tok"] : List String))])])
+      | throw (IO.userError "lazyTerm")
+    let t0 ← IO.monoMsNow
+    let lazyRes := Graphlang.Eval.evaluateModal .structural lazyBound [["ada", "tok"]] [] lazyTerm 8
+    let t1 ← IO.monoMsNow
+    match lazyRes with
+    | .terminated [v] =>
+      let bigVal := Graphlang.Mesh.Read.get v "big"
+      let tokVal := Graphlang.Mesh.Read.get v "tok"
+      check (bigVal == some bigStr && tokVal == some one) "lazy eval preserves 70KB string & linear token"
+      check (t1 - t0 < 200) s!"lazy eval over 70KB string + 200 vars should be < 200 ms, took {t1 - t0} ms"
+      IO.println s!"lazy modal eval (70,000-char string + 200 vars): {t1 - t0} ms"
+    | _ => throw (IO.userError "expected terminated from lazy modal eval")
+    -- Dropping the required linear token is still rejected lazily!
+    let .ok dropTerm := Graphlang.Eval.nodeOf (Lean.Json.mkObj [
+        ("big", Lean.Json.mkObj [("ref", toJson (["ada", "big"] : List String))])])
+      | throw (IO.userError "dropTerm")
+    match Graphlang.Eval.evaluateModal .structural lazyBound [["ada", "tok"]] [] dropTerm 8 with
+    | .rejectedByConstraints => pure ()
+    | _ => throw (IO.userError "expected rejectedByConstraints when linear token dropped")
     -- A record of the query languages is data, and so a node.
     let record := Value.make "Todo.mk" #[("done", .ctor "Bool.true" #[]), ("title", .seq #[.str "a", .int 2])]
     check (Graphlang.Persist.toValue? (Graphlang.Mesh.Canon.canon (Graphlang.Persist.ofValue record)) == some record)

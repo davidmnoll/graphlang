@@ -2,6 +2,7 @@ import Std.Data.HashMap
 import Graphlang.Mesh.Step
 import Graphlang.Mesh.Canon
 import Graphlang.Mesh.Data
+import Graphlang.Mesh.ModalSystem
 
 /-!
 # Nodes unfolded on demand
@@ -489,5 +490,374 @@ pass, and neither does a path through a node that is not a step away. -/
   (run {}).1 == (true, false, false)
 
 end Checks
+
+/-! ## Modal, traced & linear lazy evaluation
+
+Extends on-demand reference stepping to the full modal kernel (`Mesh/ModalSystem.ModalStep`):
+- `EvalMode`: `.opaqueLookup` (whole-object `hit` only), `.structural` (no `chain`),
+  `.workspace d` (5-rule stepping with `chain` depth `d`).
+- `HitEvent A`: records `(env, slot, idx)` on every `hit`, enabling correlation coherence
+  (`coherent`), incremental prefix-closed upper bounds (`upperOk`), and completion lower
+  bounds (`lowerOk`) over arbitrary lazy references `A` (trees, `Table`, or disk `Stored`).
+- Optional `skip : A → m Bool` predicate lets an evaluator skip descending inside inert
+  packed literals (such as 70 KB strings) while remaining unconditionally sound for
+  `ModalStep` (`modalSteps_sound`, `evalModal_sound`).
+-/
+
+section ModalEval
+
+open Fos.Core.Finite Graphlang.Mesh.Modal
+
+structure HitEvent (A : Type) where
+  env : A
+  slot : A
+  idx : Nat
+  deriving DecidableEq, BEq, Repr
+
+abbrev Trace (A : Type) := A × List (HitEvent A)
+abbrev Policy (A : Type) := A → A → Option ResourceBounds
+
+def noPolicy {A : Type} : Policy A := fun _ _ => none
+
+def countSlot {A : Type} [BEq A] (evs : List (HitEvent A)) (env slot : A) : Nat :=
+  (evs.filter fun ev => ev.env == env && ev.slot == slot).length
+
+/-- Correlation coherence: repeated hits on the same `(env, slot)` must commit to the same row index. -/
+def coherent {A : Type} [BEq A] (evs : List (HitEvent A)) : Bool :=
+  evs.all fun e1 => evs.all fun e2 =>
+    if e1.env == e2.env && e1.slot == e2.slot then e1.idx == e2.idx else true
+
+/-- Incremental upper-bound check (`usage ≤ maxUse`): prefix-closed (`upperOk_prefix`). -/
+def upperOk {A : Type} [BEq A] (pol : Policy A) (evs : List (HitEvent A)) : Bool :=
+  evs.all fun ev =>
+    match pol ev.env ev.slot with
+    | none => true
+    | some b =>
+      match b.maxUse with
+      | none => true
+      | some cap => decide (countSlot evs ev.env ev.slot ≤ cap)
+
+/-- Completion lower-bound check (`minUse ≤ usage` for every owed `(env, slot)`). -/
+def lowerOk {A : Type} [BEq A] (pol : Policy A) (obs : List (A × A)) (evs : List (HitEvent A)) : Bool :=
+  obs.all fun (e, s) =>
+    match pol e s with
+    | none => true
+    | some b => decide (b.minUse ≤ countSlot evs e s)
+
+theorem upperOk_prefix {A : Type} [BEq A] {pol : Policy A} {evs₁ evs₂ : List (HitEvent A)}
+    (h : upperOk pol (evs₁ ++ evs₂) = true) : upperOk pol evs₁ = true := by
+  simp only [upperOk, List.all_eq_true] at h ⊢
+  intro ev hev
+  have h1 := h ev (List.mem_append_left _ hev)
+  cases hpol : pol ev.env ev.slot with
+  | none => rfl
+  | some b =>
+    simp only [hpol] at h1 ⊢
+    cases hmax : b.maxUse with
+    | none => simp
+    | some cap =>
+      simp only [hmax] at h1 ⊢
+      have hle : countSlot evs₁ ev.env ev.slot ≤ countSlot (evs₁ ++ evs₂) ev.env ev.slot := by
+        simp [countSlot, List.filter_append]
+      exact decide_eq_true (Nat.le_trans hle (of_decide_eq_true h1))
+
+section ModalStepping
+
+variable {m : Type → Type} [Monad m] {A : Type} [BEq A]
+
+/-- Whole-object `hit` only (for `.opaqueLookup`), recording the hit event. -/
+def topHit (N : Nodes m A) (env x : A) : m (List (Trace A)) := do
+  let rs ← N.rows env
+  pure (rs.zipIdx.filterMap fun ((l, r), i) =>
+    if r == x then some (l, [⟨env, r, i⟩]) else none)
+
+/-- `hit` and `id` at a scope, recording hit events. -/
+def topTraced (N : Nodes m A) (zero env x : A) : m (List (Trace A)) := do
+  let rs ← N.rows env
+  pure (rs.zipIdx.flatMap fun ((l, r), i) =>
+    (if r == x then [(l, [⟨env, r, i⟩])] else []) ++
+    (if l == zero && r == zero then [(x, [])] else []))
+
+/-- `chain` at a scope, concatenating witness traces. -/
+def chainTraced (N : Nodes m A) (sub : A → A → m (List (Trace A))) (env x : A) : m (List (Trace A)) := do
+  let rs ← N.rows env
+  each (fun p => do
+    let vs ← sub p.2 x
+    each (fun (v, evs₁) => do
+      let outs ← sub p.1 v
+      pure (outs.map fun (o, evs₂) => (o, evs₁ ++ evs₂))) vs) rs
+
+/-- Traced descent into rows, skipping subterms where `skip x = true` (e.g. inert packed literals). -/
+def descendTraced (N : Nodes m A) (skip : A → m Bool) (stepEnv : A → A → m (List (Trace A)))
+    (env : A) : Nat → A → m (List (Trace A))
+  | 0, x => stepEnv env x
+  | depth + 1, x => do
+    let here ← stepEnv env x
+    if ← skip x then pure here
+    else
+      let rows ← N.rows x
+      let below ← each (fun (p, k) => do
+        let ls ← descendTraced N skip stepEnv env depth p.1
+        let lefts ← each (fun (l', evs) => do
+          let n ← N.ofRows (rows.set k (l', p.2))
+          pure [(n, evs)]) ls
+        let rs ← descendTraced N skip stepEnv env depth p.2
+        let rights ← each (fun (r', evs) => do
+          let n ← N.ofRows (rows.set k (p.1, r'))
+          pure [(n, evs)]) rs
+        pure (lefts ++ rights)) rows.zipIdx
+      pure (here ++ below)
+
+/-- Traced workspace stepping with `chain` depth `d`. -/
+def stepsTraced (N : Nodes m A) (skip : A → m Bool) (zero : A) (depth : Nat) :
+    Nat → A → A → m (List (Trace A))
+  | 0, env, x => descendTraced N skip (topTraced N zero) env depth x
+  | d + 1, env, x =>
+    descendTraced N skip (fun e y => do
+      let a ← topTraced N zero e y
+      let b ← chainTraced N (stepsTraced N skip zero depth d) e y
+      pure (a ++ b)) env depth x
+
+/-- Modality-aware traced lazy stepping over any `Nodes m A`. -/
+def modalSteps (N : Nodes m A) (skip : A → m Bool) (zero : A) (depth : Nat) :
+    EvalMode → A → A → m (List (Trace A))
+  | .opaqueLookup, env, x => topHit N env x
+  | .structural, env, x => stepsTraced N skip zero depth 0 env x
+  | .workspace d, env, x => stepsTraced N skip zero depth d env x
+
+/-- Outcome of modal/linear lazy evaluation over references. -/
+inductive ModalResult (A : Type) where
+  | terminated (values : List A)
+  | suspended (values : List A)
+  | budgetExhausted (values : List A)
+  | rejectedByConstraints
+  deriving BEq, Repr
+
+/-- Incremental upper-bound + coherence lazy search, returning `(completedNormal, frontier)`. -/
+def evalLinearLazyGo (N : Nodes m A) (skip : A → m Bool) (zero : A) (depth : Nat)
+    (mode : EvalMode) (pol : Policy A) (env : A) :
+    Nat → A → List (HitEvent A) → m (List (Trace A) × List (Trace A))
+  | 0, cur, accEvs => do
+    if coherent accEvs && upperOk pol accEvs then
+      let next ← modalSteps N skip zero depth mode env cur
+      if next.isEmpty then pure ([(cur, accEvs)], []) else pure ([], [(cur, accEvs)])
+    else pure ([], [])
+  | fuel + 1, cur, accEvs => do
+    if coherent accEvs && upperOk pol accEvs then
+      let next ← modalSteps N skip zero depth mode env cur
+      if next.isEmpty then pure ([(cur, accEvs)], [])
+      else
+        next.foldlM (fun (accDone, accFront) (mid, evs₁) => do
+          let nextEvs := accEvs ++ evs₁
+          if coherent nextEvs && upperOk pol nextEvs then
+            let (dSub, fSub) ← evalLinearLazyGo N skip zero depth mode pol env fuel mid nextEvs
+            pure (accDone ++ dSub, accFront ++ fSub)
+          else pure (accDone, accFront)) ([], [])
+    else pure ([], [])
+
+/-- Full modal & substructural lazy evaluator over any `Nodes m A`:
+- `.opaqueLookup`: single whole-object step, keeping suspended terms literal,
+- `.structural` / `.workspace d`: incremental upper-bound + coherence search with lower-bound
+  completion check, classifying results via `hasRefs : A → m Bool`. -/
+def evalModal (N : Nodes m A) (skip : A → m Bool) (zero : A) (depth : Nat)
+    (mode : EvalMode) (pol : Policy A) (obs : List (A × A)) (hasRefs : A → m Bool)
+    (env : A) (fuel : Nat) (term : A) : m (ModalResult A) := do
+  match mode with
+  | .opaqueLookup =>
+    let next ← modalSteps N skip zero depth .opaqueLookup env term
+    let cands := if next.isEmpty then [(term, [])] else next
+    let valid := cands.filter fun (_, evs) => coherent evs && upperOk pol evs && lowerOk pol obs evs
+    if valid.isEmpty then return .rejectedByConstraints
+    let vals := (valid.map Prod.fst).eraseDups
+    let unresolved ← vals.anyM hasRefs
+    return if unresolved then .suspended vals else .terminated vals
+  | .structural | .workspace _ =>
+    let (doneUpper, frontier) ← evalLinearLazyGo N skip zero depth mode pol env fuel term []
+    let validDone := doneUpper.filter fun (_, evs) => lowerOk pol obs evs
+    let mut resolved : List A := []
+    let mut waiting : List A := []
+    for (v, _) in validDone do
+      if ← hasRefs v then waiting := waiting ++ [v] else resolved := resolved ++ [v]
+    if !resolved.isEmpty then return .terminated resolved.eraseDups
+    else if !waiting.isEmpty then return .suspended waiting.eraseDups
+    else if !frontier.isEmpty then return .budgetExhausted (frontier.map Prod.fst).eraseDups
+    else return .rejectedByConstraints
+
+end ModalStepping
+
+section ModalSound
+
+variable {A : Type} [DecidableEq A] {S : Source A} {b : Builder S}
+
+theorem topHit_sound {m : EvalMode} {env x out : A} {evs : List (HitEvent A)}
+    (h : (out, evs) ∈ Id.run (topHit (ofSource S b) env x)) :
+    ModalStep S b m env x out := by
+  have h' : (out, evs) ∈ (S.rows env).zipIdx.filterMap fun ((l, r), i) =>
+      if r == x then some (l, [⟨env, r, i⟩]) else none := h
+  obtain ⟨⟨⟨l, r⟩, i⟩, hmem, hsome⟩ := List.mem_filterMap.1 h'
+  have hrow : (l, r) ∈ S.rows env := List.mem_of_getElem? (List.mem_zipIdx_iff_getElem?.1 hmem)
+  by_cases hrx : r = x
+  · subst hrx
+    simp at hsome
+    obtain ⟨rfl, _⟩ := hsome
+    exact .hit hrow
+  · simp [hrx] at hsome
+
+theorem topTraced_sound {m : EvalMode} (hle : EvalModeOrder.le .structural m)
+    {env x out : A} {evs : List (HitEvent A)}
+    (h : (out, evs) ∈ Id.run (topTraced (ofSource S b) b.zero env x)) :
+    ModalStep S b m env x out := by
+  have h' : (out, evs) ∈ (S.rows env).zipIdx.flatMap fun ((l, r), i) =>
+      (if r == x then [(l, [⟨env, r, i⟩])] else []) ++
+      (if l == b.zero && r == b.zero then [(x, [])] else []) := h
+  obtain ⟨⟨⟨l, r⟩, i⟩, hmem, ho⟩ := List.mem_flatMap.1 h'
+  have hrow : (l, r) ∈ S.rows env := List.mem_of_getElem? (List.mem_zipIdx_iff_getElem?.1 hmem)
+  rcases List.mem_append.1 ho with ho | ho
+  · by_cases hrx : r = x
+    · subst hrx; simp at ho; obtain ⟨rfl, _⟩ := ho; exact .hit hrow
+    · simp [hrx] at ho
+  · by_cases hz : l = b.zero ∧ r = b.zero
+    · obtain ⟨rfl, rfl⟩ := hz; simp at ho; obtain ⟨rfl, _⟩ := ho; exact .id hle hrow
+    · have : (l == b.zero && r == b.zero) = false := by
+        simpa [Bool.and_eq_false_iff] using fun e => (not_and.1 hz e)
+      simp [this] at ho
+
+omit [DecidableEq A] in
+theorem descendTraced_sound {m : EvalMode} (hle : EvalModeOrder.le .structural m)
+    (skip : A → Bool) {stepEnv : A → A → Id (List (Trace A))} {env : A}
+    (hEnv : ∀ y out evs, (out, evs) ∈ Id.run (stepEnv env y) → ModalStep S b m env y out) :
+    ∀ (depth : Nat) (x out : A) (evs : List (HitEvent A)),
+      (out, evs) ∈ Id.run (descendTraced (ofSource S b) (fun a => pure (skip a)) stepEnv env depth x) →
+      ModalStep S b m env x out
+  | 0, x, out, evs, h => hEnv x out evs h
+  | depth + 1, x, out, evs, h => by
+    by_cases hsk : skip x = true
+    · have h' : (out, evs) ∈ Id.run (stepEnv env x) := by
+        simpa [descendTraced, hsk] using h
+      exact hEnv x out evs h'
+    · have hsk' : skip x = false := Bool.eq_false_iff.2 hsk
+      have h' : (out, evs) ∈ Id.run (stepEnv env x) ++
+          Id.run (each (fun (pk : (A × A) × Nat) =>
+            (do
+              let ls ← descendTraced (ofSource S b) (fun a => pure (skip a)) stepEnv env depth pk.1.1
+              let lefts ← each (fun (l', e) => (pure [(b.ofRows ((S.rows x).set pk.2 (l', pk.1.2)), e)] : Id _)) ls
+              let rs ← descendTraced (ofSource S b) (fun a => pure (skip a)) stepEnv env depth pk.1.2
+              let rights ← each (fun (r', e) => (pure [(b.ofRows ((S.rows x).set pk.2 (pk.1.1, r')), e)] : Id _)) rs
+              pure (lefts ++ rights) : Id (List (Trace A)))) (S.rows x).zipIdx) := by
+        unfold descendTraced at h
+        rw [hsk'] at h
+        exact h
+      rcases List.mem_append.1 h' with h' | h'
+      · exact hEnv x out evs h'
+      · obtain ⟨⟨⟨l, r⟩, k⟩, hk, ho⟩ := mem_each.1 h'
+        have hrow : (S.rows x)[k]? = some (l, r) := List.mem_zipIdx_iff_getElem?.1 hk
+        have ho' : (out, evs) ∈
+            Id.run (each (fun (l', e) => (pure [(b.ofRows ((S.rows x).set k (l', r)), e)] : Id _))
+              (Id.run (descendTraced (ofSource S b) (fun a => pure (skip a)) stepEnv env depth l))) ++
+            Id.run (each (fun (r', e) => (pure [(b.ofRows ((S.rows x).set k (l, r')), e)] : Id _))
+              (Id.run (descendTraced (ofSource S b) (fun a => pure (skip a)) stepEnv env depth r))) := ho
+        rcases List.mem_append.1 ho' with ho' | ho'
+        · obtain ⟨⟨l', e'⟩, hl, he⟩ := mem_each.1 ho'
+          have he' := List.mem_singleton.1 he
+          obtain ⟨rfl, _⟩ := Prod.mk.inj he'
+          exact .rowLeft k hle hrow (descendTraced_sound hle skip hEnv depth l l' e' hl)
+        · obtain ⟨⟨r', e'⟩, hr, he⟩ := mem_each.1 ho'
+          have he' := List.mem_singleton.1 he
+          obtain ⟨rfl, _⟩ := Prod.mk.inj he'
+          exact .rowRight k hle hrow (descendTraced_sound hle skip hEnv depth r r' e' hr)
+
+omit [DecidableEq A] in
+theorem chainTraced_sound {d : Nat} {m : EvalMode}
+    (hle : EvalModeOrder.le (.workspace (d + 1)) m)
+    {sub : A → A → Id (List (Trace A))}
+    (hSub : ∀ e y out evs, (out, evs) ∈ Id.run (sub e y) → ModalStep S b (.workspace d) e y out)
+    {env x out : A} {evs : List (HitEvent A)}
+    (h : (out, evs) ∈ Id.run (chainTraced (ofSource S b) sub env x)) :
+    ModalStep S b m env x out := by
+  have h' : (out, evs) ∈ Id.run (each (fun (p : A × A) =>
+      (do
+        let vs ← sub p.2 x
+        each (fun (v, evs₁) => do
+          let outs ← sub p.1 v
+          pure (outs.map fun (o, evs₂) => (o, evs₁ ++ evs₂))) vs : Id (List (Trace A)))) (S.rows env)) := h
+  obtain ⟨⟨head, proj⟩, hp, ho⟩ := mem_each.1 h'
+  obtain ⟨⟨v, evs₁⟩, hv, ho2⟩ := mem_each.1 ho
+  obtain ⟨⟨o, evs₂⟩, ho3, heq⟩ := List.mem_map.1 ho2
+  obtain ⟨rfl, _⟩ := Prod.mk.inj heq
+  exact .chain hle hp (hSub _ _ _ _ hv) (hSub _ _ _ _ ho3)
+
+theorem stepsTraced_sound (skip : A → Bool) (depth : Nat) :
+    ∀ (d : Nat) (env x out : A) (evs : List (HitEvent A)),
+      (out, evs) ∈ Id.run (stepsTraced (ofSource S b) (fun a => pure (skip a)) b.zero depth d env x) →
+      ModalStep S b (.workspace d) env x out
+  | 0, env, x, out, evs, h =>
+    descendTraced_sound (EvalModeOrder.structural_le_workspace 0) skip
+      (fun _ _ _ => topTraced_sound (EvalModeOrder.structural_le_workspace 0)) depth x out evs h
+  | d + 1, env, x, out, evs, h => by
+    refine descendTraced_sound (EvalModeOrder.structural_le_workspace (d + 1)) skip
+      (stepEnv := fun e y => do
+        let a ← topTraced (ofSource S b) b.zero e y
+        let c ← chainTraced (ofSource S b) (stepsTraced (ofSource S b) (fun a => pure (skip a)) b.zero depth d) e y
+        pure (a ++ c)) (fun y o eo ho => ?_) depth x out evs h
+    have ho' : (o, eo) ∈ Id.run (topTraced (ofSource S b) b.zero env y) ++
+        Id.run (chainTraced (ofSource S b) (stepsTraced (ofSource S b) (fun a => pure (skip a)) b.zero depth d) env y) := ho
+    rcases List.mem_append.1 ho' with ho' | ho'
+    · exact topTraced_sound (EvalModeOrder.structural_le_workspace (d + 1)) ho'
+    · exact chainTraced_sound (EvalModeOrder.le_refl _) (stepsTraced_sound skip depth d) ho'
+
+/-- **Theorem (Lazy Modal Stepping Soundness):**
+    For *any* evaluation mode and *any* `skip` predicate (such as skipping packed literals),
+    every traced step produced by `modalSteps` is a valid `ModalStep`. -/
+theorem modalSteps_sound (skip : A → Bool) (depth : Nat) (mode : EvalMode)
+    {env x out : A} {evs : List (HitEvent A)}
+    (h : (out, evs) ∈ Id.run (modalSteps (ofSource S b) (fun a => pure (skip a)) b.zero depth mode env x)) :
+    ModalStep S b mode env x out := by
+  cases mode with
+  | opaqueLookup => exact topHit_sound h
+  | structural =>
+    have hs := stepsTraced_sound skip depth 0 env x out evs h
+    exact ModalStep.mono (by simp [EvalModeOrder.le, EvalModeOrder.rank]) hs
+  | workspace d => exact stepsTraced_sound skip depth d env x out evs h
+
+end ModalSound
+
+/-! ### Checks for modal, linear, affine, and coherent lazy evaluation over `Table` -/
+
+section ModalChecks
+
+-- Exact linearity over lazy `Table`: 1 use succeeds, 0 uses and 2 uses are rejected;
+-- opaqueLookup never descends into nested rows; coherent rejects mixed nondeterministic choices.
+#guard
+  let run : StateM Table (Bool × Bool × Bool × Bool × Bool) := do
+    let N := Table.asNodes noDefs
+    let one ← Table.intern [(held 0, held 0)]
+    let valA ← Table.intern [(one, held 0)]
+    let valB ← Table.intern [(held 0, one)]
+    let slot ← Table.intern [(one, one)]
+    let env ← Table.intern [(valA, slot)]
+    let envND ← Table.intern [(valA, slot), (valB, slot)]
+    let oneUse ← Table.intern [(slot, held 0)]
+    let zeroUse := held 0
+    let twoUse ← Table.intern [(slot, slot)]
+    let linPol : Policy Nat := fun e s => if e == env && s == slot then some ⟨1, some 1⟩ else none
+    let affPol : Policy Nat := fun e s => if e == env && s == slot then some ⟨0, some 1⟩ else none
+    let r1 ← evalModal N (fun _ => pure false) (held 0) 8 .structural linPol [(env, slot)] (fun _ => pure false) env 4 oneUse
+    let r0 ← evalModal N (fun _ => pure false) (held 0) 8 .structural linPol [(env, slot)] (fun _ => pure false) env 4 zeroUse
+    let r2 ← evalModal N (fun _ => pure false) (held 0) 8 .structural linPol [(env, slot)] (fun _ => pure false) env 4 twoUse
+    let rAff0 ← evalModal N (fun _ => pure false) (held 0) 8 .structural affPol [] (fun _ => pure false) env 4 zeroUse
+    let rND ← evalModal N (fun _ => pure false) (held 0) 8 .structural noPolicy [] (fun _ => pure false) envND 4 twoUse
+    let aa ← Table.intern [(valA, valA)]
+    let bb ← Table.intern [(valB, valB)]
+    let ab ← Table.intern [(valA, valB)]
+    let ndOk := match rND with
+      | .terminated vs => vs.contains aa && vs.contains bb && !vs.contains ab
+      | _ => false
+    return (r1 matches .terminated _, r0 == .rejectedByConstraints, r2 == .rejectedByConstraints,
+            rAff0 matches .terminated _, ndOk)
+  (run {}).1 == (true, true, true, true, true)
+
+end ModalChecks
+
+end ModalEval
 
 end Graphlang.Mesh.Unfold

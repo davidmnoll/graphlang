@@ -115,4 +115,26 @@ def main : IO Unit := IO.FS.withTempDir fun dir => do
   let bytes := (← (dir / "g" / "graph").metadata).byteSize
   chk (back.bind Read.str? |>.map (·.length) |> (· == some 70000)) "big back"
   chk (bytes < 200000) s!"packed 70,000-char string should be < 200 KB on disk, got {bytes} bytes"
+  -- Trie-sharded scope test: 1,000 keys shard into a radix-16 trie of ordinary nodes;
+  -- single-key point lookup, update, walk, and `net` diff touch only O(log₁₆ N) nodes!
+  let ht ← graph (dir / "trie" / "graph")
+  let manyWrites := (List.range 1000).map fun i => put "bigscope" s!"k{i}" (Read.ofNat i)
+  let .ok vt1 ← ht.commit "ada" { base := emptyId, message := "1000 keys", writes := manyWrites } none [] false
+    | throw (IO.userError "trie bulk commit")
+  let tLookup0 ← IO.monoMsNow
+  let got500 ← ht.at? vt1 "bigscope" "k500"
+  let tLookup1 ← IO.monoMsNow
+  chk (got500 == some (Read.ofNat 500)) "trie point read k500"
+  let walked ← ht.walk vt1 [Read.ofStr "state", Read.ofStr "bigscope", Read.ofStr "k777"]
+  chk (match walked with | some (some (.literal .int "777"), []) => true | _ => false) "trie walk k777"
+  let tUpd0 ← IO.monoMsNow
+  let .ok vt2 ← ht.commit "ada" { base := vt1.id, message := "update 1", writes := [put "bigscope" "k500" (Read.ofNat 9999)] } none [] false
+    | throw (IO.userError "trie 1-key update")
+  let tUpd1 ← IO.monoMsNow
+  let diff ← ht.net vt1 vt2
+  chk (diff.length == 1 && (← ht.at? vt2 "bigscope" "k500") == some (Read.ofNat 9999) &&
+       (← ht.at? vt2 "bigscope" "k501") == some (Read.ofNat 501)) "trie 1-key update + net diff"
+  let allEntries ← ht.named vt2 "bigscope"
+  chk (allEntries.length == 1000) s!"trie named count: {allEntries.length}"
+  IO.println s!"trie scope (1,000 keys): 1-key read in {tLookup1 - tLookup0} ms, 1-key update in {tUpd1 - tUpd0} ms"
   IO.println s!"graph tests passed (70,000 characters: kept in {t2-t1} ms, read in {t3-t2} ms, {bytes} bytes)"

@@ -3,6 +3,7 @@ import Graphlang.Mesh.Data
 import Graphlang.Mesh.Box
 import Graphlang.Mesh.Read
 import Graphlang.Mesh.Cid
+import Graphlang.Mesh.Unfold
 
 /-!
 # Evaluation
@@ -202,19 +203,27 @@ partial def written (how : Notation) (n : FNode) : Option Lean.Json :=
 and otherwise its rows. So what is shown is never a guess. The same node means the same
 rows, in whatever order they are held. -/
 partial def show_ (n : FNode) : Lean.Json :=
-  match written .term n with
-  | some j =>
-    match nodeOf j with
-    | .ok m => if m = Canon.canon n then j else rows
-    | .error _ => rows
-  | none => rows
+  -- `Read.decStr` is exact and `Cid.canon_ofStr` proves strings are already canonical,
+  -- avoiding re-encoding/re-sorting long text (e.g. 70 KB strings).
+  if let some (3, p) := scalar? n then
+    if let some s := Read.decStr p then .str s else rows
+  else
+    match written .term n with
+    | some j =>
+      match nodeOf j with
+      | .ok m => if m = Canon.canon n then j else rows
+      | .error _ => rows
+    | none => rows
 where rows := Lean.Json.mkObj [("rows", Lean.Json.arr ((fRows n).map fun (l, r) => Lean.Json.arr #[show_ l, show_ r]).toArray)]
 
 /-- Data as JSON. A node that is not data is shown as a term is. -/
 def dataJson (n : FNode) : Lean.Json :=
-  match written .data n with
-  | some j => if data j = Canon.canon n then j else show_ n
-  | none => show_ n
+  if let some (3, p) := scalar? n then
+    if let some s := Read.decStr p then .str s else show_ n
+  else
+    match written .data n with
+    | some j => if data j = Canon.canon n then j else show_ n
+    | none => show_ n
 
 /-- The kinds with nothing in them to evaluate: numbers, text, references. -/
 def inert (kind : Nat) : Bool := [0, 1, 2, 3, 4, 6, 8].contains kind
@@ -233,10 +242,6 @@ partial def refsIn (n : FNode) : List (List String) :=
 steps can be taken, so this has to stay small. -/
 def maxFuel := 8
 
-/-- Evaluate a term among bound variables, by fos's evaluator. -/
-def evaluate (bound : List (List String × FNode)) (term : FNode) (fuel : Nat) : List FNode :=
-  evalTerminalValues 0 (min fuel maxFuel) noBudget (Data.environment bound) term
-
 /-- Outcome of modal and linear evaluation. -/
 inductive ModalOutcome where
   | terminated (values : List FNode)
@@ -244,61 +249,151 @@ inductive ModalOutcome where
   | budgetExhausted (values : List FNode)
   | rejectedByConstraints
 
-/-- The slot key recorded in `FHitEvent.slot` when the kernel hits `Data.name path`. -/
-def slotOfPath (path : List String) : FNode :=
-  let n := Data.name path
-  match decodeVarSlot n with
-  | some (_, s) => s
-  | none => n
+/-! ### Lazy reference-based modal & linear evaluation (`Mesh/Unfold.evalModal`)
 
-/-- The slot of a name node. -/
-def slotOfName (name : FNode) : FNode :=
-  match decodeVarSlot name with
-  | some (_, s) => s
-  | none => name
+Evaluates terms over hash-consed references (`Unfold.Table`) while keeping inert scalars
+(`null`, `bool`, `int`, `str`, empty `arr`, `frac`) as `O(1)` opaque handles (`defined 1 idx`)
+and capability references (`kind 6`) as `O(1)` canonical handles (`defined 2 idx`).
+- Untouched variables in `bound` are never interned (`reachableBound`).
+- Large scalars (e.g. 70,000-character strings) are never unpacked into rows during stepping.
+- All modal modes (`opaqueLookup`, `structural`, `workspace d`), correlation coherence, and
+  linear/affine resource bounds are enforced by the proved `Mesh/Unfold.evalModal`. -/
 
-/-- Build a kernel `LinearPolicy` and lower-bound obligation list from linear (`= 1`) and
-affine (`≤ 1`) names. -/
-def buildLinearPolicy (env : FNode) (linear affine : List FNode) :
-    LinearPolicy × List (FNode × FNode) :=
-  let linSlots := linear.map slotOfName
-  let affSlots := affine.map slotOfName
-  let pol : LinearPolicy := fun e s =>
-    if e == env && linSlots.contains s then some ⟨1, some 1⟩
-    else if e == env && affSlots.contains s then some ⟨0, some 1⟩
-    else none
-  (pol, linSlots.map fun s => (env, s))
+private structure LazyState where
+  table : Unfold.Table := {}
+  inerts : Array FNode := #[]
+  refs : Array (List String) := #[]
+  refIdx : Std.HashMap (List String) Nat := {}
+
+private def LazyState.internTable (rs : List (Nat × Nat)) : StateM LazyState Nat := do
+  let st ← get
+  let (ref, table') := (Unfold.Table.intern rs).run st.table
+  set { st with table := table' }
+  return ref
+
+private def LazyState.putRef (path : List String) : StateM LazyState Nat := do
+  let st ← get
+  match st.refIdx[path]? with
+  | some idx => return Unfold.defined 2 idx
+  | none =>
+    let idx := st.refs.size
+    set { st with refs := st.refs.push path, refIdx := st.refIdx.insert path idx }
+    return Unfold.defined 2 idx
+
+private partial def LazyState.put (n : FNode) : StateM LazyState Nat := do
+  match scalar? n with
+  | some (6, payload) =>
+    if let some path := pathOf? payload then
+      return ← LazyState.putRef path
+  | some (k, _) =>
+    if inert k then
+      let st ← get
+      let idx := st.inerts.size
+      set { st with inerts := st.inerts.push n }
+      return Unfold.defined 1 idx
+  | none => pure ()
+  let rows ← (fRows n).mapM fun (l, r) => do return (← LazyState.put l, ← LazyState.put r)
+  LazyState.internTable rows
+
+private def LazyState.asNodes : Unfold.Nodes (StateM LazyState) Nat where
+  rows ref := do
+    if ref % 2 == 0 then return (← get).table.nodes.getD (ref / 2) []
+    else return []
+  ofRows rs := LazyState.internTable rs
+
+private def LazyState.skip (ref : Nat) : StateM LazyState Bool :=
+  pure (ref % 2 == 1)
+
+private partial def LazyState.hasRefs (ref : Nat) : StateM LazyState Bool := do
+  if ref % 2 == 1 then
+    return (decodePair (ref / 2)).1 == 2
+  else
+    let rs := (← get).table.nodes.getD (ref / 2) []
+    rs.anyM fun (l, r) => do
+      if ← LazyState.hasRefs l then return true
+      else LazyState.hasRefs r
+
+instance : Inhabited FNode := ⟨fZero⟩
+
+/-- Sort materialized rows in canonical key-then-value order (`Canon.cmp`), restoring
+list index order (`pos 0 < pos 1 < ...`) without comparing large values under distinct keys. -/
+private def orderRows (rows : List (FNode × FNode)) : List (FNode × FNode) :=
+  rows.mergeSort fun a b =>
+    match Canon.cmp a.2 b.2 with
+    | .lt => true
+    | .gt => false
+    | .eq => Canon.cmp a.1 b.1 != .gt
+
+private partial def LazyState.materialize (st : LazyState) (ref : Nat) : FNode :=
+  if ref % 2 == 1 then
+    let (tag, idx) := decodePair (ref / 2)
+    if tag == 1 then st.inerts.getD idx fZero
+    else if tag == 2 then Data.name (st.refs.getD idx [])
+    else fZero
+  else
+    let rs := st.table.nodes.getD (ref / 2) []
+    ofFRows (orderRows (rs.map fun (l, r) => (LazyState.materialize st l, LazyState.materialize st r)))
+
+/-- Demand-driven variable filtering: keep only bindings reachable from `refsIn term`
+plus any paths constrained by `linear`/`affine`, so untouched bindings are never interned. -/
+private def reachableBound (bound : List (List String × FNode)) (seedPaths : List (List String)) :
+    List (List String × FNode) := Id.run do
+  let mut wanted : Std.HashSet (List String) := seedPaths.foldl (·.insert ·) {}
+  let mut frontier := seedPaths
+  let mut remaining := bound.length + 1
+  while !frontier.isEmpty && remaining > 0 do
+    remaining := remaining - 1
+    let mut next : List (List String) := []
+    for (p, v) in bound do
+      if wanted.contains p then
+        for r in refsIn v do
+          unless wanted.contains r do
+            wanted := wanted.insert r
+            next := r :: next
+    frontier := next
+  return bound.filter fun (p, _) => wanted.contains p
+
+/-- Lazy modal & substructural evaluation backed by `Mesh/Unfold.evalModal`. -/
+def evaluateLazy (mode : EvalMode) (bound : List (List String × FNode))
+    (linear affine : List FNode) (term : FNode) (fuel : Nat) : ModalOutcome :=
+  let extraPaths := (linear ++ affine).filterMap fun n =>
+    match scalar? n with
+    | some (6, p) => pathOf? p
+    | _ => none
+  let needed := reachableBound bound (refsIn term ++ extraPaths)
+  let run : StateM LazyState (Unfold.ModalResult Nat) := do
+    let envRows ← needed.mapM fun (p, v) => do
+      return (← LazyState.put v, ← LazyState.putRef p)
+    let envRef ← LazyState.internTable envRows
+    let termRef ← LazyState.put term
+    let linRefs ← linear.mapM LazyState.put
+    let affRefs ← affine.mapM LazyState.put
+    let pol : Unfold.Policy Nat := fun e s =>
+      if e == envRef && linRefs.contains s then some ⟨1, some 1⟩
+      else if e == envRef && affRefs.contains s then some ⟨0, some 1⟩
+      else none
+    let obs := linRefs.map fun s => (envRef, s)
+    Unfold.evalModal LazyState.asNodes LazyState.skip (Unfold.held 0) 64 mode pol obs
+      LazyState.hasRefs envRef (min fuel maxFuel) termRef
+  let (res, st) := run.run {}
+  let mat := fun (rs : List Nat) => dedupFNodes (rs.map (LazyState.materialize st))
+  match res with
+  | .terminated vs => .terminated (mat vs)
+  | .suspended vs => .suspended (mat vs)
+  | .budgetExhausted vs => .budgetExhausted (mat vs)
+  | .rejectedByConstraints => .rejectedByConstraints
+
+/-- Evaluate a term among bound variables lazily (`Mesh/Unfold.evalModal`). -/
+def evaluate (bound : List (List String × FNode)) (term : FNode) (fuel : Nat) : List FNode :=
+  match evaluateLazy .structural bound [] [] term fuel with
+  | .terminated vs | .suspended vs => vs
+  | .budgetExhausted _ | .rejectedByConstraints => []
 
 /-- Evaluate a term under an explicit `EvalMode` (`opaqueLookup`, `structural`, `workspace d`)
-and exact-linearity / affine resource constraints. -/
+and exact-linearity / affine resource constraints, using lazy reference evaluation. -/
 def evaluateNamed (mode : EvalMode) (bound : List (List String × FNode))
     (linear affine : List FNode) (term : FNode) (fuel : Nat) : ModalOutcome :=
-  let env := Data.environment bound
-  let (pol, obs) := buildLinearPolicy env linear affine
-  match mode with
-  | .opaqueLookup =>
-    let steps := evalStepMode .opaqueLookup [] [] env term
-    let candidates := if steps.isEmpty then [(term, [])] else steps
-    let valid := candidates.filter fun w => checkUpperBounds pol w.2 && checkLowerBounds pol obs w.2
-    if valid.isEmpty then
-      .rejectedByConstraints
-    else
-      let vals := dedupFNodes (valid.map Prod.fst)
-      if vals.all (fun v => (refsIn v).isEmpty) then .terminated vals else .suspended vals
-  | .structural | .workspace _ =>
-    let d := match mode with | .workspace d => d | _ => 0
-    let (doneUpper, frontier) := evalLinearIncGo d pol env (min fuel maxFuel) term []
-    let validDone := doneUpper.filter fun w => checkLowerBounds pol obs w.2
-    let resolved := validDone.filter fun w => (refsIn w.1).isEmpty
-    let waiting := validDone.filter fun w => !(refsIn w.1).isEmpty
-    if !resolved.isEmpty then
-      .terminated (dedupFNodes (resolved.map Prod.fst))
-    else if !waiting.isEmpty then
-      .suspended (dedupFNodes (waiting.map Prod.fst))
-    else if !frontier.isEmpty then
-      .budgetExhausted (dedupFNodes (frontier.map Prod.fst))
-    else
-      .rejectedByConstraints
+  evaluateLazy mode bound linear affine term fuel
 
 /-- The same, with the linear and affine names given as paths. -/
 def evaluateModal (mode : EvalMode) (bound : List (List String × FNode))
@@ -310,8 +405,6 @@ def evaluateModal (mode : EvalMode) (bound : List (List String × FNode))
 A box is a node (`Mesh/Box`), found by reading nodes and evaluated to a node. Whether it
 may sit where it does, and whether it stays or is sent, is `Box.modeAllowed` and
 `Box.whereTo`: the mode theories' own boundary policies. -/
-
-instance : Inhabited FNode := ⟨fZero⟩
 
 /-- Whether a node has a box in it. -/
 partial def hasBox (n : FNode) : Bool :=

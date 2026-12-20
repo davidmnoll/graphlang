@@ -309,8 +309,131 @@ def stateOf (g : Graph) (v : Version) : GM (Option Stored) := do
 def scopeOf (g : Graph) (v : Version) (scope : String) : GM (Option Stored) := do
   g.field (← g.stateOf v) (← g.nameId scope)
 
+/-! ### Radix-16 hash-trie scopes (pure ordinary nodes, `O(log₁₆ N)` point reads & commits)
+
+Small scopes (`≤ trieLeafMax` entries) stay flat leaves; larger scopes shard automatically
+into a radix-16 trie tagged with `trieTagNode = Data.kind 10` (disjoint from all user keys,
+strings, integers, and `memberKey`), whose children are keyed by `Data.pos nibble` (`0..15`). -/
+
+private def trieLeafMax : Nat := 16
+private def trieMaxDepth : Nat := 60
+private def trieTagNode : FNode := Data.kind 10
+private def trieTagHash : Merkle.Hash := Cid.cid trieTagNode
+private def nibbleKey (b : Nat) : FNode := Data.pos b
+private def nibbleHash (b : Nat) : Merkle.Hash := Cid.idOfPos b
+private def nibbleAt (h : Merkle.Hash) (depth : Nat) : Nat := (h >>> (depth * 4)) % 16
+
+private def trieBranch? (g : Graph) (s : Option Stored) : GM (Option Stored) := do
+  let some ⟨.at offset, _⟩ := s | return none
+  match ← g.log.entry offset with
+  | .node node =>
+    match node.edges with
+    | [(k, v)] =>
+      if (← g.log.hash k) == trieTagHash then
+        return some (← g.log.stored v)
+      else return none
+    | _ => return none
+  | .atom _ => return none
+
+partial def trieGet (g : Graph) (node : Option Stored) (key : Merkle.Hash) (depth : Nat := 0) :
+    GM (Option Stored) := do
+  if node.isNone then return none
+  if let some children ← g.trieBranch? node then
+    let child ← g.field (some children) (nibbleHash (nibbleAt key depth))
+    g.trieGet child key (depth + 1)
+  else
+    g.field node key
+
+partial def trieEntries (g : Graph) (node : Option Stored) : GM (List (Stored × Stored)) := do
+  if node.isNone then return []
+  if let some children ← g.trieBranch? node then
+    let mut acc : List (Stored × Stored) := []
+    for (_, child) in ← g.edges (some children) do
+      acc := acc ++ (← g.trieEntries (some child))
+    return acc
+  else
+    g.edges node
+
+private def mkTrieBranch (g : Graph) (childEdges : List (Stored × Stored)) : GM (Option Stored) := do
+  if childEdges.isEmpty then return none
+  if let [(_, onlyChild)] := childEdges then
+    if (← g.trieBranch? (some onlyChild)).isNone then
+      return some onlyChild
+  let childrenNode ← g.log.putNode childEdges
+  let tag ← g.put trieTagNode
+  return some (← g.log.putNode [(tag, childrenNode)])
+
+private partial def trieFromRows (g : Graph) (rows : List (Stored × Stored)) (depth : Nat) :
+    GM (Option Stored) := do
+  if rows.isEmpty then return none
+  if rows.length ≤ trieLeafMax || depth ≥ trieMaxDepth then
+    return some (← g.log.putNode rows)
+  let mut buckets : Array (List (Stored × Stored)) := Array.replicate 16 []
+  for r in rows do
+    let b := nibbleAt r.1.hash depth
+    buckets := buckets.set! b (r :: buckets[b]!)
+  let mut childEdges : List (Stored × Stored) := []
+  for b in [0:16] do
+    let rs := buckets[b]!
+    unless rs.isEmpty do
+      if let some child ← g.trieFromRows rs (depth + 1) then
+        let bk ← g.put (nibbleKey b)
+        childEdges := (bk, child) :: childEdges
+  g.mkTrieBranch childEdges
+
+partial def trieSet (g : Graph) (node : Option Stored) (k : Stored) (v : Option Stored)
+    (depth : Nat := 0) : GM (Option Stored) := do
+  if let some children ← g.trieBranch? node then
+    let b := nibbleAt k.hash depth
+    let bh := nibbleHash b
+    let mut childEdges ← g.edges (some children)
+    let oldChild := (childEdges.find? (·.1.hash == bh)).map (·.2)
+    let newChild ← g.trieSet oldChild k v (depth + 1)
+    childEdges := childEdges.filter (·.1.hash != bh)
+    if let some c := newChild then
+      let bk ← g.put (nibbleKey b)
+      childEdges := (bk, c) :: childEdges
+    g.mkTrieBranch childEdges
+  else
+    let mut rows ← g.edges node
+    rows := rows.filter (·.1.hash != k.hash)
+    if let some val := v then rows := (k, val) :: rows
+    if rows.isEmpty then return none
+    if rows.length ≤ trieLeafMax || depth ≥ trieMaxDepth then
+      let older := match node with | some ⟨.at o, _⟩ => some o | _ => none
+      return some (← g.log.putNode rows older)
+    else
+      g.trieFromRows rows depth
+
+private partial def trieDiff (g : Graph) (scope : String) (oldNode newNode : Option Stored) :
+    GM (List Write) := do
+  if oldNode.map (·.hash) == newNode.map (·.hash) then return []
+  match ← g.trieBranch? oldNode, ← g.trieBranch? newNode with
+  | some oldCh, some newCh =>
+    let oldEdges ← g.edges (some oldCh)
+    let newEdges ← g.edges (some newCh)
+    let allKeys := oldEdges.map (·.1.hash) ++
+      (newEdges.filter fun a => !oldEdges.any (·.1.hash == a.1.hash)).map (·.1.hash)
+    let mut out : List Write := []
+    for kh in allKeys do
+      let oc := (oldEdges.find? (·.1.hash == kh)).map (·.2)
+      let nc := (newEdges.find? (·.1.hash == kh)).map (·.2)
+      out := out ++ (← g.trieDiff scope oc nc)
+    return out
+  | _, _ =>
+    let was ← g.trieEntries oldNode
+    let is ← g.trieEntries newNode
+    let mut out : List Write := []
+    for (k, v) in is do
+      unless was.any (fun r => r.1.hash == k.hash && r.2.hash == v.hash) do
+        out := out ++ [⟨⟨scope, ← g.get k.link⟩, some (← g.get v.link)⟩]
+    for (k, _) in was do
+      unless is.any (fun r => r.1.hash == k.hash) do
+        out := out ++ [⟨⟨scope, ← g.get k.link⟩, none⟩]
+    return out
+
 def heldAt (g : Graph) (v : Version) (scope : String) (key : Merkle.Hash) : GM (Option Stored) := do
-  g.field (← g.scopeOf v scope) key
+  g.trieGet (← g.scopeOf v scope) key
 
 def text (g : Graph) (s : Option Stored) : GM (Option String) := do
   let some s := s | return none
@@ -337,17 +460,15 @@ def build (g : Graph) (on : Version) (author message : String) (writes : List Wr
   let mut scopes ← g.edges state
   for scope in (writes.map (·.place.scope)).eraseDups do
     let key ← g.name scope
-    let old := (scopes.find? (·.1.hash == key.hash)).map (·.2)
-    let mut rows ← g.edges old
+    let mut cur := (scopes.find? (·.1.hash == key.hash)).map (·.2)
     for w in writes do
       if w.place.scope == scope then
         let k ← g.put w.place.key
-        rows := rows.filter (·.1.hash != k.hash)
-        if let some n := w.node then rows := (k, ← g.put n) :: rows
+        let v ← w.node.mapM g.put
+        cur ← g.trieSet cur k v
     scopes := scopes.filter (·.1.hash != key.hash)
-    unless rows.isEmpty do
-      let older := match old with | some ⟨.at o, _⟩ => some o | _ => none
-      scopes := (key, ← g.log.putNode rows older) :: scopes
+    if let some updated := cur then
+      scopes := (key, updated) :: scopes
   if scopes.isEmpty && state.isNone then return none
   let next ← g.log.putNode scopes
   if state.map (·.hash) == some next.hash then return none
@@ -408,16 +529,11 @@ def net (g : Graph) (old next : Version) : GM (List Write) := do
   let after ← g.edges (← g.stateOf next)
   let mut out : List Write := []
   for (key, _) in before ++ after.filter (fun a => !before.any (·.1.hash == a.1.hash)) do
-    let was ← g.edges ((before.find? (·.1.hash == key.hash)).map (·.2))
-    let is ← g.edges ((after.find? (·.1.hash == key.hash)).map (·.2))
-    if was.map (fun r => (r.1.hash, r.2.hash)) == is.map (fun r => (r.1.hash, r.2.hash)) then continue
+    let oldScope := (before.find? (·.1.hash == key.hash)).map (·.2)
+    let newScope := (after.find? (·.1.hash == key.hash)).map (·.2)
+    if oldScope.map (·.hash) == newScope.map (·.hash) then continue
     let some scope := Read.str? (← g.get key.link) | continue
-    for (k, v) in is do
-      unless was.any (fun r => r.1.hash == k.hash && r.2.hash == v.hash) do
-        out := out ++ [⟨⟨scope, ← g.get k.link⟩, some (← g.get v.link)⟩]
-    for (k, _) in was do
-      unless is.any (·.1.hash == k.hash) do
-        out := out ++ [⟨⟨scope, ← g.get k.link⟩, none⟩]
+    out := out ++ (← g.trieDiff scope oldScope newScope)
   return out
 
 /-- The identities of the keys text and whole numbers stand under. -/
@@ -434,12 +550,15 @@ def meet (g : Graph) (s : Stored) : GM Met := do
 def walk (g : Graph) (v : Version) (keys : List FNode) : GM (Option (Option Met × List (Met × Met))) := do
   let mut at' ← g.commitOf v
   for key in keys do
-    let some next ← g.field at' (Cid.cid key) | return none
+    let kh := Cid.cid key
+    let some next ← (if (← g.trieBranch? at').isSome then g.trieGet at' kh else g.field at' kh)
+      | return none
     at' := some next
   let some here := at' | return some (none, [])
   -- Text and numbers are written out; they are not walked into.
   if let .literal kind text ← g.meet here then return some (some (.literal kind text), [])
-  let rows ← (← g.edges at').mapM fun (k, n) => do return (← g.meet n, ← g.meet k)
+  let rawRows ← if (← g.trieBranch? at').isSome then g.trieEntries at' else g.edges at'
+  let rows ← rawRows.mapM fun (k, n) => do return (← g.meet n, ← g.meet k)
   return some (some (.node here.hash), rows)
 
 end Graph
@@ -487,7 +606,7 @@ def graph (path : System.FilePath) (writable : Bool := true) : IO Handler := do
       let found ← (← g.edges (← g.stateOf v)).filterMapM fun (k, _) => do return Read.str? (← g.get k.link)
       return (found.toArray.qsort (· < ·)).toList
     rows := fun v scope => run [] fun g => do
-      (← g.edges (← g.scopeOf v scope)).mapM fun (k, n) => do return (← g.get k.link, ← g.get n.link)
+      (← g.trieEntries (← g.scopeOf v scope)).mapM fun (k, n) => do return (← g.get k.link, ← g.get n.link)
     held := fun v place => run none fun g => do
       match ← g.heldAt v place.scope (Cid.cid place.key) with
       | some s => some <$> g.get s.link
