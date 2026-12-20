@@ -178,7 +178,8 @@ Kept current; remove an item when it is no longer true.
   evaluator; it carries no hit events, so no coherence, budgets or linearity, and the
   instance does not use it. A definition is identified by its name and state, not by its
   rows. That two references are one node is claimed with evidence and checked
-  (`checkSame_sound`), not decided; a hit does not take such evidence yet.
+  (`checkSame_sound`), not decided. The evidence is a node, and a query matches a key by
+  it (`steps_given`).
 - **A transaction is one instance's.** Its writes, journal and leases' intentions are not
   replicated, a box that leaves the place inside one is refused, and so is an effect
   reached from inside any box. Effects reached by plain evaluation are journaled.

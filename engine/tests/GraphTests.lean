@@ -41,7 +41,7 @@ def overStored (dir : System.FilePath) : IO Unit := do
     let some e ← g.heldAt v "s" (Cid.cid (Read.ofStr "env")) | throw (IO.userError "env")
     let some a ← g.heldAt v "s" (Cid.cid (Read.ofStr "x")) | throw (IO.userError "x")
     let zero ← g.log.putNode []
-    let outs ← Unfold.steps g.asNodes zero 16 1 e a
+    let outs ← Unfold.steps g.asNodes (· == ·) zero 16 1 e a
     outs.mapM fun s => g.get s.link
   let t1 ← IO.monoMsNow
   let want := (Fos.Core.Finite.evalStepData 1 [] [] env x).map fun w => Canon.canon w.1
