@@ -172,8 +172,6 @@ Kept current; remove an item when it is no longer true.
   store's versions, trees and stored values are gone.
 - **Every node is held as a whole tree.** Long text is slow: nothing is shared or unfolded
   on demand, and a node given by a function has no form yet.
-- **What a box says is keyed by position.** A box's mode, place and names are a list
-  (`Box.encSpec`), not a record with named fields.
 - **A transaction is one instance's.** Its writes, journal and leases' intentions are not
   replicated, a box that leaves the place inside one is refused, and so is an effect
   reached from inside any box. Effects reached by plain evaluation are journaled.

@@ -24,23 +24,24 @@ namespace Graphlang.Mesh.Box
 
 open Fos.Core.Finite Graphlang.Mesh.Data Graphlang.Mesh.Modal
 
-/-! ## Lists and options read back -/
+/-! ## A record, by name -/
 
-def encOpt {α : Type} (f : α → FNode) : Option α → FNode
-  | none => encList []
-  | some a => encList [f a]
+/-- A record: a row for each field, its value under its name. -/
+def named (fields : List (String × FNode)) : FNode := ofFRows (fields.map fun f => (f.2, keyOf f.1))
 
-def decOpt {α : Type} (f : FNode → Option α) (n : FNode) : Option (Option α) :=
-  match decList n with
-  | some [] => some none
-  | some [x] => (f x).map some
-  | _ => none
+def field (name : String) (n : FNode) : Option FNode :=
+  ((fRows n).find? fun row => row.2 = keyOf name).map (·.1)
 
-theorem decOpt_encOpt {α : Type} {f : α → FNode} {g : FNode → Option α} (o : Option α)
-    (h : ∀ a, o = some a → g (f a) = some a) : decOpt g (encOpt f o) = some o := by
-  cases o with
-  | none => simp [encOpt, decOpt, decList_encList]
-  | some a => simp [encOpt, decOpt, decList_encList, h a rfl]
+theorem field_named (fields : List (String × FNode)) (name : String) :
+    field name (named fields) = (fields.find? fun f => f.1 = name).map (·.2) := by
+  simp only [field, named, fRows_ofFRows]
+  induction fields with
+  | nil => rfl
+  | cons f rest ih =>
+    by_cases h : f.1 = name
+    · simp [List.find?, h]
+    · have : keyOf f.1 ≠ keyOf name := fun e => h (keyOf_inj e)
+      simpa [List.find?, h, this] using ih
 
 /-! ## What a box says -/
 
@@ -96,32 +97,34 @@ structure Spec where
   affine : List FNode := []
   fuel : Option Nat := none
 
+/-- What a box says, as a record: each thing it says under its name, and what it does not
+say left out. -/
 def encSpec (s : Spec) : FNode :=
-  encList [encOpt encMode s.mode, encOpt encPlace s.place, encList s.linear, encList s.affine,
-    encOpt fIndex s.fuel]
+  named ((match s.mode with | some m => [("mode", encMode m)] | none => []) ++
+    (match s.place with | some p => [("place", encPlace p)] | none => []) ++
+    [("linear", encList s.linear), ("affine", encList s.affine)] ++
+    (match s.fuel with | some f => [("fuel", fIndex f)] | none => []))
 
 def decSpec (n : FNode) : Option Spec :=
-  match decList n with
-  | some [m, p, l, a, f] =>
-    match decOpt (fun x => some (decodeMode x)) m, decOpt decPlace p, decList l, decList a,
-        decOpt decodeFIndex f with
-    | some mode, some place, some linear, some affine, some fuel =>
-      some ⟨mode, place, linear, affine, fuel⟩
-    | _, _, _, _, _ => none
-  | _ => none
+  let place : Option (Option Place) := match field "place" n with
+    | none => some none
+    | some p => (decPlace p).map some
+  let fuel : Option (Option Nat) := match field "fuel" n with
+    | none => some none
+    | some f => (decodeFIndex f).map some
+  match place, (field "linear" n).bind decList, (field "affine" n).bind decList, fuel with
+  | some place, some linear, some affine, some fuel =>
+    some ⟨(field "mode" n).map decodeMode, place, linear, affine, fuel⟩
+  | _, _, _, _ => none
 
 theorem decSpec_encSpec (s : Spec) (h : s.mode ≠ some (.workspace 0)) :
     decSpec (encSpec s) = some s := by
-  have hm : decOpt (fun x => some (decodeMode x)) (encOpt encMode s.mode) = some s.mode :=
-    decOpt_encOpt s.mode fun a ha => by
-      rw [decodeMode_encMode]
-      intro h0
-      exact h (by rw [ha, h0])
-  have hp : decOpt decPlace (encOpt encPlace s.place) = some s.place :=
-    decOpt_encOpt s.place fun a _ => decPlace_encPlace a
-  have hf : decOpt decodeFIndex (encOpt fIndex s.fuel) = some s.fuel :=
-    decOpt_encOpt s.fuel fun a _ => decodeFIndex_fIndex a
-  simp [encSpec, decSpec, decList_encList, hm, hp, hf]
+  obtain ⟨mode, place, linear, affine, fuel⟩ := s
+  have hm : ∀ m, mode = some m → decodeMode (encMode m) = m := fun m hm =>
+    decodeMode_encMode fun h0 => h (by rw [hm, h0])
+  cases mode <;> cases place <;> cases fuel <;>
+    simp [encSpec, decSpec, field_named, List.find?, decList_encList, decPlace_encPlace,
+      decodeFIndex_fIndex, hm]
 
 /-! ## The box -/
 
