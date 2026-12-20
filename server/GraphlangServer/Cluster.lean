@@ -2,6 +2,7 @@ import GraphlangServer.Persist
 import GraphlangEngine.Socket
 import Graphlang.Mesh.Group
 import Graphlang.Mesh.Protocol
+import Std.Async.DNS
 
 /-!
 # Multi-instance quorum replication & cross-instance subscription sync
@@ -115,46 +116,107 @@ def keptEntries (kept : Persist.Handler) : IO (Std.HashSet String × Array Repli
     entries := entries.push e
   return (seen, entries)
 
+/-- A reachable peer endpoint: IPv4, IPv6, or DNS hostname plus TCP port. -/
+structure PeerAddr where
+  host : String := "127.0.0.1"
+  port : UInt16 := 0
+  deriving BEq, DecidableEq, Inhabited, Hashable
+
+def PeerAddr.toString (p : PeerAddr) : String :=
+  if p.host.contains ':' then s!"[{p.host}]:{p.port}" else s!"{p.host}:{p.port}"
+
+instance : ToString PeerAddr := ⟨PeerAddr.toString⟩
+
+def PeerAddr.parse? (raw : String) : Option PeerAddr := do
+  let s := raw.trimAscii.toString
+  if s.isEmpty then none
+  else if s.startsWith "[" then
+    match (s.drop 1).toString.splitOn "]:" with
+    | [host, portStr] =>
+      let n ← portStr.toNat?
+      if !host.isEmpty && n > 0 && n < 65536 then some ⟨host, n.toUInt16⟩ else none
+    | _ => none
+  else
+    match s.splitOn ":" with
+    | [p] =>
+      let n ← p.toNat?
+      if n > 0 && n < 65536 then some ⟨"127.0.0.1", n.toUInt16⟩ else none
+    | [host, p] =>
+      let n ← p.toNat?
+      let h := if host.isEmpty then "127.0.0.1" else host
+      if n > 0 && n < 65536 then some ⟨h, n.toUInt16⟩ else none
+    | _ => none
+
+def PeerAddr.resolve (p : PeerAddr) : Async Std.Net.SocketAddress := do
+  if let some v4 := Std.Net.IPv4Addr.ofString p.host then
+    return .v4 ⟨v4, p.port⟩
+  if let some v6 := Std.Net.IPv6Addr.ofString p.host then
+    return .v6 ⟨v6, p.port⟩
+  let addrs : Array Std.Net.IPAddr ← DNS.getAddrInfo p.host (ToString.toString p.port)
+  match addrs.toList with
+  | Std.Net.IPAddr.v4 v4 :: _ => return .v4 ⟨v4, p.port⟩
+  | Std.Net.IPAddr.v6 v6 :: _ => return .v6 ⟨v6, p.port⟩
+  | [] => throw (IO.userError s!"could not resolve peer host '{p.host}'")
+
 /-- Runtime cluster configuration read from environment variables. -/
 structure Config where
-  peers : List UInt16 := []
+  peers : List PeerAddr := []
   quorum : Nat := 1
   secret : String := ""
   prepareTtlMs : Nat := 5000
   place : String := ""
+  bindHost : String := "127.0.0.1"
+  advertiseHost : String := ""
   deriving Inhabited
-
-private def parsePort (raw : String) : Option UInt16 := do
-  let s := raw.trimAscii.toString
-  if s.isEmpty then none
-  else
-    let portStr := match s.splitOn ":" with
-      | [p] => p
-      | [_, p] => p
-      | _ => ""
-    let n ← portStr.toNat?
-    if n > 0 && n < 65536 then some n.toUInt16 else none
 
 def Config.fromEnv : IO Config := do
   let rawPeers := (← IO.getEnv "GRAPHLANG_PEERS").getD ""
-  let peers := (rawPeers.splitOn ",").filterMap parsePort
+  let peers := (rawPeers.splitOn ",").filterMap PeerAddr.parse?
   let total := peers.length + 1
   let defaultQuorum := if peers.isEmpty then 1 else total / 2 + 1
   let quorum := ((← IO.getEnv "GRAPHLANG_QUORUM").bind String.toNat?).getD defaultQuorum
   let secret := (← IO.getEnv "GRAPHLANG_CLUSTER_SECRET").getD ""
   let prepareTtlMs := ((← IO.getEnv "GRAPHLANG_PREPARE_TTL_MS").bind String.toNat?).getD 5000
   let place := ((← IO.getEnv "GRAPHLANG_PLACE").getD "").trimAscii.toString
-  return { peers, quorum := max 1 quorum, secret, prepareTtlMs := max 100 prepareTtlMs, place }
+  let bindHost := ((← IO.getEnv "GRAPHLANG_BIND").getD "127.0.0.1").trimAscii.toString
+  let advertiseHost := ((← IO.getEnv "GRAPHLANG_ADVERTISE").getD "").trimAscii.toString
+  return {
+    peers, quorum := max 1 quorum, secret, prepareTtlMs := max 100 prepareTtlMs, place,
+    bindHost := if bindHost.isEmpty then "127.0.0.1" else bindHost,
+    advertiseHost }
 
-/-- Send one `cap/replicate` RPC envelope to a peer over TCP, returning `some answerValue` or
-`none` if the peer is unreachable, refused, or timed out. -/
-def sendPeerRpc (port : UInt16) (secret op : String) (payload : Json)
+/-- Determine the `PeerAddr` this instance advertises to cluster peers. -/
+def Config.selfAddr (cfg : Config) (port : UInt16) : PeerAddr :=
+  if !cfg.advertiseHost.isEmpty then
+    match PeerAddr.parse? cfg.advertiseHost with
+    | some addr => addr
+    | none => ⟨cfg.advertiseHost, port⟩
+  else if cfg.bindHost == "0.0.0.0" || cfg.bindHost == "::" then
+    ⟨"127.0.0.1", port⟩
+  else
+    ⟨cfg.bindHost, port⟩
+
+/-- Parse `PeerAddr` from a peer RPC payload (accepts `"addr"`, `"host"`+`"port"`, or legacy `"port"`). -/
+def peerAddrOfPayload (payload : Json) : Option PeerAddr :=
+  if let .ok s := payload.getObjValAs? String "addr" then
+    PeerAddr.parse? s
+  else
+    let port := ((payload.getObjValAs? Nat "port").toOption.getD 0).toUInt16
+    if port == 0 then none
+    else
+      let host := ((payload.getObjValAs? String "host").toOption.getD "127.0.0.1").trimAscii.toString
+      some ⟨if host.isEmpty then "127.0.0.1" else host, port⟩
+
+/-- Send one `cap/replicate` RPC envelope to a peer over TCP (IPv4, IPv6, or DNS hostname),
+returning `some answerValue` or `none` if the peer is unreachable, refused, or timed out. -/
+def sendPeerRpc (peer : PeerAddr) (secret op : String) (payload : Json)
     (timeoutMs : Nat := 1500) : IO (Option Json) := do
   let task ← IO.asTask (prio := .dedicated) do
     try
       Async.block do
+        let sockAddr ← peer.resolve
         let c ← TCP.Socket.Client.mk
-        c.connect (.v4 ⟨.ofParts 127 0 0 1, port⟩)
+        c.connect sockAddr
         let body := Json.mkObj [("op", toJson op), ("secret", toJson secret), ("payload", payload)]
         let env := Json.mkObj [
           ("v", (0 : Nat)),
@@ -182,41 +244,41 @@ def sendPeerRpc (port : UInt16) (secret op : String) (payload : Json)
       return none
     IO.sleep 10
 
-/-- Run `prepare` across all peers in parallel; returns `(preparedPorts, hadConflict)`. -/
-def preparePeers (cfg : Config) (entry : ReplicationEntry) : IO (List UInt16 × Bool) := do
+/-- Run `prepare` across all peers in parallel; returns `(preparedPeers, hadConflict)`. -/
+def preparePeers (cfg : Config) (entry : ReplicationEntry) : IO (List PeerAddr × Bool) := do
   if cfg.peers.isEmpty || cfg.quorum ≤ 1 then return ([], false)
   let payload := toJson entry
-  let tasks ← cfg.peers.mapM fun port =>
+  let tasks ← cfg.peers.mapM fun peer =>
     IO.asTask (prio := .dedicated) do
-      let res ← sendPeerRpc port cfg.secret "prepare" payload 1500
-      return (port, res)
-  let mut prepared : List UInt16 := []
+      let res ← sendPeerRpc peer cfg.secret "prepare" payload 1500
+      return (peer, res)
+  let mut prepared : List PeerAddr := []
   let mut conflict := false
   for t in tasks do
     match t.get with
-    | .ok (port, some val) =>
+    | .ok (peer, some val) =>
       if (val.getObjValAs? Bool "ok").toOption == some true then
-        prepared := port :: prepared
+        prepared := peer :: prepared
       else if (val.getObjValAs? String "reason").toOption == some "conflict" then
         conflict := true
     | _ => pure ()
   return (prepared, conflict)
 
 /-- Send `abort` to peers that prepared a rejected transaction (best-effort, parallel). -/
-def abortPeers (cfg : Config) (ports : List UInt16) (sourceId : String) : IO Unit := do
-  if ports.isEmpty then return
+def abortPeers (cfg : Config) (peers : List PeerAddr) (sourceId : String) : IO Unit := do
+  if peers.isEmpty then return
   let payload := Json.mkObj [("sourceId", toJson sourceId)]
-  for port in ports do
+  for peer in peers do
     discard <| IO.asTask (prio := .dedicated) do
-      discard <| sendPeerRpc port cfg.secret "abort" payload 1000
+      discard <| sendPeerRpc peer cfg.secret "abort" payload 1000
 
 /-- Send `apply` to all peers in parallel, waiting for completion when `cfg.quorum > 1`. -/
 def applyPeers (cfg : Config) (entry : ReplicationEntry) : IO Nat := do
   if cfg.peers.isEmpty then return 1
   let payload := toJson entry
-  let tasks ← cfg.peers.mapM fun port =>
+  let tasks ← cfg.peers.mapM fun peer =>
     IO.asTask (prio := .dedicated) do
-      let res ← sendPeerRpc port cfg.secret "apply" payload 2000
+      let res ← sendPeerRpc peer cfg.secret "apply" payload 2000
       return match res with
         | some val => (val.getObjValAs? Bool "ok").toOption == some true
         | none => false
@@ -229,10 +291,10 @@ def applyPeers (cfg : Config) (entry : ReplicationEntry) : IO Nat := do
 
 /-- Fetch missed `ReplicationEntry`s, plus replicated `revoked` and `issued` delegation state,
 from a peer. -/
-def fetchCatchup (cfg : Config) (port : UInt16) (known : Array String) :
+def fetchCatchup (cfg : Config) (peer : PeerAddr) (known : Array String) :
     IO (Option (Array ReplicationEntry × List String × List (String × String))) := do
   let payload := Json.mkObj [("known", toJson known)]
-  match ← sendPeerRpc port cfg.secret "catchup" payload 2000 with
+  match ← sendPeerRpc peer cfg.secret "catchup" payload 2000 with
   | some val =>
     let entries := (val.getObjValAs? (Array ReplicationEntry) "entries").toOption.getD #[]
     let revoked := (val.getObjValAs? (List String) "revoked").toOption.getD []
@@ -244,32 +306,34 @@ def fetchCatchup (cfg : Config) (port : UInt16) (known : Array String) :
 def broadcastMeta (cfg : Config) (kind id owner : String) : IO Unit := do
   if cfg.peers.isEmpty then return
   let payload := Json.mkObj [("kind", toJson kind), ("id", toJson id), ("owner", toJson owner)]
-  let tasks ← cfg.peers.mapM fun port =>
+  let tasks ← cfg.peers.mapM fun peer =>
     IO.asTask (prio := .dedicated) do
-      discard <| sendPeerRpc port cfg.secret "meta" payload 1500
+      discard <| sendPeerRpc peer cfg.secret "meta" payload 1500
   for t in tasks do
     discard <| pure t.get
 
 /-- Broadcast an ephemeral live capability announcement or withdrawal to all peers. -/
-def broadcastPresence (cfg : Config) (action : String) (selfPort : UInt16)
+def broadcastPresence (cfg : Config) (action : String) (selfAddr : PeerAddr)
     (path : List String) (owner login : String) (manifest value : Json) : IO Unit := do
-  if cfg.peers.isEmpty || selfPort == 0 then return
+  if cfg.peers.isEmpty || selfAddr.port == 0 then return
   let payload := Json.mkObj [
     ("action", toJson action),
-    ("port", toJson selfPort.toNat),
+    ("addr", toJson selfAddr.toString),
+    ("host", toJson selfAddr.host),
+    ("port", toJson selfAddr.port.toNat),
     ("path", toJson path),
     ("owner", toJson owner),
     ("login", toJson login),
     ("manifest", manifest),
     ("value", value)]
-  let tasks ← cfg.peers.mapM fun port =>
+  let tasks ← cfg.peers.mapM fun peer =>
     IO.asTask (prio := .dedicated) do
-      discard <| sendPeerRpc port cfg.secret "presence" payload 1000
+      discard <| sendPeerRpc peer cfg.secret "presence" payload 1000
   for t in tasks do
     discard <| pure t.get
 
 /-- Forward a `cap/<path>` invocation to the peer hosting the live connection-bound handler. -/
-def forwardInvoke (cfg : Config) (targetPort : UInt16) (goal : String)
+def forwardInvoke (cfg : Config) (targetPeer : PeerAddr) (goal : String)
     (path : List String) (args : Json) (callerId callerLogin : String) :
     IO (Except String Json) := do
   let payload := Json.mkObj [
@@ -278,7 +342,7 @@ def forwardInvoke (cfg : Config) (targetPort : UInt16) (goal : String)
     ("args", args),
     ("callerId", toJson callerId),
     ("callerLogin", toJson callerLogin)]
-  match ← sendPeerRpc targetPort cfg.secret "forward" payload 10000 with
+  match ← sendPeerRpc targetPeer cfg.secret "forward" payload 10000 with
   | none => return .error "handler_gone"
   | some val =>
     if (val.getObjValAs? Bool "ok").toOption == some true then
@@ -286,32 +350,37 @@ def forwardInvoke (cfg : Config) (targetPort : UInt16) (goal : String)
     else
       return .error ((val.getObjValAs? String "reason").toOption.getD "refused")
 
-/-- Tell every peer this instance's place and port, and learn theirs. -/
-def announcePlace (cfg : Config) (selfPlace : String) (selfPort : UInt16) :
-    IO (List (String × UInt16)) := do
-  if cfg.peers.isEmpty || selfPort == 0 then return []
-  let payload := Json.mkObj [("place", toJson selfPlace), ("port", toJson selfPort.toNat)]
-  let tasks ← cfg.peers.mapM fun port =>
+/-- Tell every peer this instance's place and reachable address, and learn theirs. -/
+def announcePlace (cfg : Config) (selfPlace : String) (selfAddr : PeerAddr) :
+    IO (List (String × PeerAddr)) := do
+  if cfg.peers.isEmpty || selfAddr.port == 0 then return []
+  let payload := Json.mkObj [
+    ("place", toJson selfPlace),
+    ("addr", toJson selfAddr.toString),
+    ("host", toJson selfAddr.host),
+    ("port", toJson selfAddr.port.toNat)]
+  let tasks ← cfg.peers.mapM fun peer =>
     IO.asTask (prio := .dedicated) do
-      let res ← sendPeerRpc port cfg.secret "hello" payload 1000
-      return (port, res)
-  let mut discovered : List (String × UInt16) := []
+      let res ← sendPeerRpc peer cfg.secret "hello" payload 1000
+      return (peer, res)
+  let mut discovered : List (String × PeerAddr) := []
   for t in tasks do
     match t.get with
-    | .ok (port, some val) =>
+    | .ok (peer, some val) =>
       if let .ok pname := val.getObjValAs? String "place" then
         unless pname.isEmpty do
-          discovered := (pname, port) :: discovered
+          let resolved := (peerAddrOfPayload val).getD peer
+          discovered := (pname, resolved) :: discovered
     | _ => pure ()
   return discovered
 
-/-- Have a peer evaluate a box. The box and the caller's portable authority boundary
-(`Mesh/Judge.AuthoritySpec`) go as nodes and the value comes back as one; nothing a
-connection holds crosses, and authority never widens across hops. -/
-def remoteEval (cfg : Config) (targetPort : UInt16)
+/-- Have a peer evaluate a box. Returns BOTH the evaluated value and the replica's store
+commit version (`commit`) so quorum boxes (`place: {"quorum": k}`) require agreement on a
+consistent version as well as the returned value. -/
+def remoteEval (cfg : Config) (targetPeer : PeerAddr)
     (callerId callerLogin : String) (callerAdmin : Bool) (authority : Json)
     (box : Json) (mode : String) :
-    IO (Except String Json) := do
+    IO (Except String (Json × String)) := do
   let payload := Json.mkObj [
     ("callerId", toJson callerId),
     ("callerLogin", toJson callerLogin),
@@ -319,11 +388,13 @@ def remoteEval (cfg : Config) (targetPort : UInt16)
     ("authority", authority),
     ("term", box),
     ("mode", toJson mode)]
-  match ← sendPeerRpc targetPort cfg.secret "eval_at" payload 10000 with
+  match ← sendPeerRpc targetPeer cfg.secret "eval_at" payload 10000 with
   | none => return .error "place_unreachable"
   | some val =>
     if (val.getObjValAs? Bool "ok").toOption == some true then
-      return .ok ((val.getObjVal? "value").toOption.getD .null)
+      let v := (val.getObjVal? "value").toOption.getD .null
+      let commit := (val.getObjValAs? String "commit").toOption.getD Persist.emptyId
+      return .ok (v, commit)
     else
       return .error ((val.getObjValAs? String "reason").toOption.getD "refused")
 

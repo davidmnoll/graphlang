@@ -108,9 +108,11 @@ inductive Entry where
   deriving Inhabited
 
 structure Log where
+  private path : System.FilePath
+  private writable : Bool
   private file : File
   private id : UInt64
-  private index : Option Index
+  private indexRef : IO.Ref (Option Index)
   private tipRef : IO.Ref Tip
   /-- Nodes added since the last commit. They are in memory only. -/
   private pending : IO.Ref ByteArray
@@ -169,6 +171,39 @@ private def Log.bytes (log : Log) (offset size : Nat) : IO ByteArray := do
     at' := at' + (next - start)
   return out
 
+/-- Read only the small header of a packed atom record at `offset` (at most 16 bytes),
+returning `(kind, byteLength, payloadFileOffset)` without loading the atom's bytes. -/
+def Log.atomHeader? (log : Log) (offset : Nat) : IO (Option (Kind × Nat × Nat)) := do
+  let length := (← log.tip).length
+  let added := (← log.pending.get).size
+  let stop := if offset < length then length else length + added
+  unless dataStart ≤ offset && offset < stop do return none
+  let hdr ← log.bytes offset (min 16 (stop - offset))
+  if hdr.size < 3 || hdr[0]! != 1 then return none
+  let parse : Parser (Kind × Nat) := do
+    let _ ← getByte
+    let byteLen ← getNat
+    let some k := Kind.ofByte? (← getByte) | failure
+    return (k, byteLen)
+  match (parse.run hdr).run 0 with
+  | some ((k, byteLen), used) => return some (k, byteLen, offset + used)
+  | none => return none
+
+/-- Stream a byte slice `[start, start + len)` directly from a packed atom at `offset`,
+reading only the header and the requested byte range via positional file access. -/
+def Log.atomSlice? (log : Log) (offset start len : Nat) : IO (Option (Kind × Nat × ByteArray)) := do
+  let some (k, totalLen, payloadAt) ← log.atomHeader? offset | return none
+  let clampedStart := min start totalLen
+  let actualLen := min len (totalLen - clampedStart)
+  let bytes ← if actualLen == 0 then pure ByteArray.empty else log.bytes (payloadAt + clampedStart) actualLen
+  return some (k, totalLen, bytes)
+
+/-- O(1) check whether a file offset holds a packed atom record, without decoding its body. -/
+def Log.isAtomRecord? (log : Log) (offset : Nat) : IO Bool := do
+  if let some entry := (← log.entries.get)[offset]? then
+    return entry matches .atom _
+  return (← log.atomHeader? offset).isSome
+
 /-- Read the record at an offset, and return the offset where it ends. -/
 def Log.record (log : Log) (offset : Nat) : IO (Record × Nat) := do
   let length := (← log.tip).length
@@ -225,7 +260,7 @@ def Log.stored (log : Log) (link : Link) : IO Stored := do return ⟨link, ← l
 
 private def Log.locate (log : Log) (h : Hash) : IO (Option Nat) := do
   if let some offset := (← log.fresh.get)[h]? then return some offset
-  let some index := log.index | throw (IO.userError "the database is open for reading only")
+  let some index ← log.indexRef.get | throw (IO.userError "the database has no index for hash lookup")
   -- Different hashes can share a prefix, so check the whole hash of each suggestion.
   let mut seen : Array UInt64 := #[]
   repeat
@@ -294,11 +329,14 @@ def Log.store (log : Log) : Store IO where
   putAtom := log.putAtom
   putNode edges older := log.putNode edges older
 
-/-- Discard everything added since the last commit. -/
+/-- Discard everything added since the last commit, keeping committed entries cached. -/
 def Log.rollback (log : Log) : IO Unit := do
+  if (← log.pending.get).isEmpty && (← log.fresh.get).isEmpty then return
+  let committedLen := (← log.tip).length
   log.pending.set .empty
   log.fresh.set {}
-  log.entries.set {}
+  log.entries.modify fun m => m.fold (init := {}) fun acc k v =>
+    if k < committedLen then acc.insert k v else acc
 
 private def Index.finish (ix : Index) (id : UInt64) (tip : Tip) : IO Unit := do
   -- The slots must reach the disk before the header that says they are complete. Nothing else depends on
@@ -311,7 +349,8 @@ private def Index.finish (ix : Index) (id : UInt64) (tip : Tip) : IO Unit := do
 
 /-- Make the added nodes permanent, then switch to the new commit. Returning means both are on disk. -/
 def Log.publish (log : Log) (commit : Stored) : IO Unit := do
-  let some index := log.index | throw (IO.userError "the database is open for reading only")
+  unless log.writable do throw (IO.userError "the database is open for reading only")
+  let some index ← log.indexRef.get | throw (IO.userError "the database is open for reading only")
   let .at offset := commit.link | throw (IO.userError "a commit must be a node")
   let tip ← log.tip
   let pending ← log.pending.get
@@ -364,9 +403,10 @@ private def readTip (file : File) (id : UInt64) (attempts : Nat := 20) : IO Tip 
     corrupt "the current version is outside the file"
   return tip
 
-private def openIndex (path : System.FilePath) (id : UInt64) (tip : Tip) : IO (Option Index) := do
+private def openIndex (path : System.FilePath) (id : UInt64) (tip : Tip) (writable : Bool := true) :
+    IO (Option Index) := do
   unless ← path.pathExists do return none
-  let file ← File.open path (writable := true)
+  let file ← File.open path (writable := writable)
   let header ← file.read 0 indexHeader.toUSize
   unless header.size == indexHeader do return none
   let capacity := (getWord header 16).toNat
@@ -401,7 +441,8 @@ private def rebuildIndex (log : Log) (path : System.FilePath) : IO Index := do
   return index
 
 /-- Open a log. Writers must hold the database's exclusive lock. Readers need no lock, because nothing
-before the committed length ever changes. -/
+before the committed length ever changes, and still attach the `.index` read-only when valid so
+`find?` can resolve file cursors in O(1) without scanning. -/
 def Log.open (path : System.FilePath) (writable := false)
     (atomHasher : Atom → Hash := Merkle.atomHash) : IO Log := do
   if writable && !(← path.pathExists) then create path
@@ -411,14 +452,35 @@ def Log.open (path : System.FilePath) (writable := false)
   unless magic == logMagic do corrupt "this is not a log of nodes in the format this version writes"
   let id := getWord header 8
   let tip ← readTip file id
-  let log : Log := ⟨file, id, none, ← IO.mkRef tip, ← IO.mkRef .empty, ← IO.mkRef {}, ← IO.mkRef {},
-    ← IO.mkRef {}, ← IO.mkRef {}, atomHasher, ← IO.mkRef false⟩
-  unless writable do return log
+  let indexRef ← IO.mkRef (none : Option Index)
+  let log : Log := ⟨path, writable, file, id, indexRef, ← IO.mkRef tip, ← IO.mkRef .empty, ← IO.mkRef {},
+    ← IO.mkRef {}, ← IO.mkRef {}, ← IO.mkRef {}, atomHasher, ← IO.mkRef false⟩
   let indexPath := path.addExtension "index"
-  let index ← match ← openIndex indexPath id tip with
-    | some index => pure index
-    | none => rebuildIndex log indexPath
-  return { log with index := some index }
+  if writable then
+    let index ← match ← openIndex indexPath id tip true with
+      | some index => pure index
+      | none => rebuildIndex log indexPath
+    indexRef.set (some index)
+  else
+    indexRef.set (← openIndex indexPath id tip false)
+  return log
+
+/-- Refresh the tip from pages 1 and 2 via two 96-byte positional reads, preserving open file
+handles and cached immutable blocks/entries when the tip has not changed. -/
+def Log.refresh (log : Log) : IO Unit := do
+  let prev ← log.tip
+  let cur ← readTip log.file log.id
+  if cur == prev then return
+  log.tipRef.set cur
+  log.blocks.set {}
+  let indexPath := log.path.addExtension "index"
+  if log.writable then
+    let index ← match ← openIndex indexPath log.id cur true with
+      | some index => pure index
+      | none => rebuildIndex log indexPath
+    log.indexRef.set (some index)
+  else
+    log.indexRef.set (← openIndex indexPath log.id cur false)
 
 /-- Check every record: its hash, the order of its edges, and that nothing is stored twice. -/
 def Log.verify (log : Log) : IO Nat := do

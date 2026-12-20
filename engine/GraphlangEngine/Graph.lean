@@ -104,6 +104,25 @@ inductive Met where
   | literal (kind : Merkle.Kind) (text : String)
   | node (id : Merkle.Hash)
 
+/-- A direct file cursor into the content-addressed graph log: either an inline small atom
+or a byte offset in the log file, paired with its content hash (`Mesh/Cid`). -/
+structure Cursor where
+  link : PuddingDB.Log.Link
+  hash : Merkle.Hash
+  deriving BEq, Inhabited
+
+def Cursor.offset? (c : Cursor) : Option Nat :=
+  match c.link with
+  | .at o => some o
+  | .atom _ => none
+
+/-- One lazily inspected record at a file cursor, without descending into children or
+loading the full body of large packed atoms. -/
+inductive CursorEntry where
+  | atom (kind : Merkle.Kind) (byteLength : Nat) (inline : Option String)
+  | node (edges : List (Cursor × Cursor))
+  deriving Inhabited
+
 /-- The capability. -/
 structure Handler where
   head : IO Version
@@ -126,6 +145,29 @@ structure Handler where
   with it whatever the merge, and takes no part in it. With `dry` nothing is written. -/
   commit : (author : String) → Transaction → (on : Option String) → (extra : List Write) →
     (dry : Bool) → IO (Except Rejection Version)
+  /-- Resolve the exact file cursor of a value at `place` via O(log₁₆ N) trie lookup
+  without materializing its subtree. -/
+  cursorOf : Version → Place → IO (Option Cursor) := fun _ _ => pure none
+  /-- Resolve the exact file cursor of any node by its CID via O(1) positional `.index`
+  lookup (no whole-file scan). -/
+  locate : Merkle.Hash → IO (Option Cursor) := fun _ => pure none
+  /-- Inspect only the single record at `cursor` without descending into children or reading
+  the payload of large packed atoms. -/
+  readAt : Cursor → IO (Option CursorEntry) := fun _ => pure none
+  /-- Stream a UTF-8 byte slice `[start, start + len)` directly from a packed atom cursor. -/
+  readSlice : Cursor → (start len : Nat) → IO (Option (Merkle.Kind × Nat × String)) := fun _ _ _ => pure none
+  /-- Follow one key (flat or radix-16 trie) from a cursor on disk without materializing siblings. -/
+  lookupAt : Cursor → Merkle.Hash → IO (Option Cursor) := fun _ _ => pure none
+  /-- Direct `(keyCursor, valCursor)` entries of a scope in `v`, without materializing values. -/
+  scopeCursors : Version → String → IO (List (Cursor × Cursor)) := fun _ _ => pure []
+  /-- Materialize a single cursor on demand. -/
+  materialize : Cursor → IO FNode := fun _ => pure fZero
+  /-- Evaluate a term directly over disk cursors (`Graph.asNodes` + `Unfold.evalModal`),
+  fetching ONLY the requested `(refPath, scopeKey)` bindings from the trie on disk and
+  skipping packed literals without unfolding them. -/
+  evalCursor : Version → (scope : String) → (bindings : List (List String × String)) →
+    EvalMode → (linear affine : List FNode) → (term : FNode) → (fuel : Nat) →
+    IO (Unfold.ModalResult FNode) := fun _ _ _ _ _ _ _ _ => pure Unfold.ModalResult.rejectedByConstraints
 
 /-! ### Reading a version through the capability -/
 
@@ -561,14 +603,107 @@ def walk (g : Graph) (v : Version) (keys : List FNode) : GM (Option (Option Met 
   let rows ← rawRows.mapM fun (k, n) => do return (← g.meet n, ← g.meet k)
   return some (some (.node here.hash), rows)
 
+/-! ### Cursor-based lazy streaming & disk-backed modal evaluation -/
+
+private def toCursor (s : Stored) : Cursor := ⟨s.link, s.hash⟩
+private def ofCursor (c : Cursor) : Stored := ⟨c.link, c.hash⟩
+
+def locateCursor (g : Graph) (h : Merkle.Hash) : GM (Option Cursor) := do
+  match ← g.log.find? h with
+  | some offset => return some ⟨.at offset, h⟩
+  | none => return none
+
+def readAtCursor (g : Graph) (c : Cursor) : GM (Option CursorEntry) := do
+  match c.link with
+  | .atom a => return some (.atom a.kind a.text.utf8ByteSize (some a.text))
+  | .at offset =>
+    if let some (k, byteLen, _) ← g.log.atomHeader? offset then
+      return some (.atom k byteLen none)
+    match ← g.log.entry offset with
+    | .atom a => return some (.atom a.kind a.text.utf8ByteSize (some a.text))
+    | .node node =>
+      let es ← node.edges.mapM fun (k, v) => do
+        return (toCursor (← g.log.stored k), toCursor (← g.log.stored v))
+      return some (.node es)
+
+def readSliceCursor (g : Graph) (c : Cursor) (start len : Nat) :
+    GM (Option (Merkle.Kind × Nat × String)) := do
+  match c.link with
+  | .atom a =>
+    let bs := a.text.toUTF8
+    let s := min start bs.size
+    let n := min len (bs.size - s)
+    let txt := (String.fromUTF8? (bs.extract s (s + n))).getD ""
+    return some (a.kind, bs.size, txt)
+  | .at offset =>
+    match ← g.log.atomSlice? offset start len with
+    | some (k, total, bs) => return some (k, total, (String.fromUTF8? bs).getD "")
+    | none => return none
+
+def lookupAtCursor (g : Graph) (c : Cursor) (keyHash : Merkle.Hash) : GM (Option Cursor) := do
+  let s := some (ofCursor c)
+  let found ← if (← g.trieBranch? s).isSome then g.trieGet s keyHash else g.field s keyHash
+  return found.map toCursor
+
+private def refKindHash : Merkle.Hash := Cid.cid (Data.kind 6)
+
+private def isPackedAtom (g : Graph) (s : Stored) : GM Bool :=
+  match s.link with
+  | .atom _ => pure true
+  | .at offset => g.log.isAtomRecord? offset
+
+private partial def hasRefsCursor (g : Graph) (s : Stored) : GM Bool := do
+  if ← g.isPackedAtom s then return false
+  let es ← g.edges (some s)
+  match es with
+  | [(k, _)] =>
+    if k.hash == refKindHash then return true
+    else es.anyM fun (k', v') => do
+      if ← g.hasRefsCursor v' then return true else g.hasRefsCursor k'
+  | _ =>
+    es.anyM fun (k', v') => do
+      if ← g.hasRefsCursor v' then return true else g.hasRefsCursor k'
+
+/-- Run `Unfold.evalModal` directly over disk cursors (`Graph.asNodes`).
+Only the requested `(refPath, scopeKey)` bindings are fetched from the radix-16 trie on
+disk, packed literals are skipped in O(1) via `isAtomRecord?`, and only final result
+cursors are materialized. -/
+def evalAtCursor (g : Graph) (v : Version) (scope : String)
+    (bindings : List (List String × String)) (mode : EvalMode)
+    (linear affine : List FNode) (term : FNode) (fuel : Nat) :
+    GM (Unfold.ModalResult FNode) := do
+  let mut envEdges : List (Stored × Stored) := []
+  for (refPath, scopeKey) in bindings do
+    if let some valCursor ← g.heldAt v scope (← g.nameId scopeKey) then
+      let nameCursor ← g.put (Data.name refPath)
+      envEdges := (nameCursor, valCursor) :: envEdges
+  let envCursor ← g.log.putNode envEdges
+  let termCursor ← g.put term
+  let zeroCursor ← g.put fZero
+  let linCursors ← linear.mapM g.put
+  let affCursors ← affine.mapM g.put
+  let pol : Unfold.Policy Stored := fun _ slot =>
+    if linCursors.contains slot then some { minUse := 1, maxUse := some 1 }
+    else if affCursors.contains slot then some { minUse := 0, maxUse := some 1 }
+    else none
+  let obs : List (Stored × Stored) := linCursors.map fun s => (envCursor, s)
+  let res ← Unfold.evalModal g.asNodes g.isPackedAtom zeroCursor 20 mode pol obs
+    g.hasRefsCursor envCursor fuel termCursor
+  match res with
+  | .terminated vs => return .terminated (← vs.mapM fun s => g.get s.link)
+  | .suspended vs => return .suspended (← vs.mapM fun s => g.get s.link)
+  | .budgetExhausted vs => return .budgetExhausted (← vs.mapM fun s => g.get s.link)
+  | .rejectedByConstraints => return .rejectedByConstraints
+
 end Graph
 
 /-- What is remembered of each file. Nothing stored ever changes, so it stays true however
 often the file is opened. -/
 initialize cachesByPath : IO.Ref (Std.HashMap String (IO.Ref Caches)) ← IO.mkRef {}
 
-/-- The capability, answered by a graph kept in the file at `path`. One process writes it
-at a time. Opened only to read, it cannot commit or find a version by its id. -/
+/-- The capability, answered by a graph kept in the file at `path`. Keeps its open file
+handle, `.index`, and block/entry caches warm across calls (refreshing the tip via two
+96-byte positional reads), with no whole-file scans. -/
 def graph (path : System.FilePath) (writable : Bool := true) : IO Handler := do
   if writable then
     if let some dir := path.parent then IO.FS.createDirAll dir
@@ -578,18 +713,57 @@ def graph (path : System.FilePath) (writable : Bool := true) : IO Handler := do
       let kept ← IO.mkRef {}
       cachesByPath.modify (·.insert path.toString kept)
       pure kept
+  let logRef ← IO.mkRef (none : Option Log)
   let turn ← Std.Mutex.new ()
+  let getLog (needsTipRefresh : Bool := true) : IO Log := do
+    match ← logRef.get with
+    | some log =>
+      if needsTipRefresh then
+        try
+          log.refresh
+          return log
+        catch _ =>
+          let log ← Log.open path (writable := writable) (atomHasher := Graph.graphAtomHash)
+          logRef.set (some log)
+          return log
+      else
+        return log
+    | none =>
+      let log ← Log.open path (writable := writable) (atomHasher := Graph.graphAtomHash)
+      logRef.set (some log)
+      return log
   -- One thing is done at a time, on the file as it then is. What is written and not made
-  -- permanent is forgotten with the log it was written to.
+  -- permanent is rolled back cleanly while keeping committed block/entry caches warm.
   let run := fun {α : Type} (nothing : α) (act : Graph → GM α) => turn.atomically (m := IO) do
     if !writable && !(← path.pathExists) then return nothing
-    let log ← Log.open path (writable := writable) (atomHasher := Graph.graphAtomHash)
+    let log ← getLog true
     let before ← kept.swap {}
     try
       let (out, after) ← (act ⟨log⟩).run { before with permanent := false }
+      if !after.permanent then log.rollback
       kept.set (if after.permanent then after else { after with written := before.written })
       return out
     catch e =>
+      log.rollback
+      kept.set before
+      throw e
+  -- Reading an already-committed immutable cursor offset never needs a tip refresh unless
+  -- the offset lies past the cached tip length.
+  let runAt := fun {α : Type} (c : Cursor) (nothing : α) (act : Graph → GM α) => turn.atomically (m := IO) do
+    if !writable && !(← path.pathExists) then return nothing
+    let needRefresh : Bool ← match ← logRef.get, c.offset? with
+      | some log, some off => pure (decide (off ≥ (← log.tip).length))
+      | some _, none => pure false
+      | none, _ => pure true
+    let log ← getLog needRefresh
+    let before ← kept.swap {}
+    try
+      let (out, after) ← (act ⟨log⟩).run { before with permanent := false }
+      if !after.permanent then log.rollback
+      kept.set (if after.permanent then after else { after with written := before.written })
+      return out
+    catch e =>
+      log.rollback
       kept.set before
       throw e
   return {
@@ -615,7 +789,18 @@ def graph (path : System.FilePath) (writable : Bool := true) : IO Handler := do
     net := fun old next => run [] fun g => g.net old next
     walk := fun v keys => run (if keys.isEmpty then some (none, []) else none) fun g => g.walk v keys
     commit := fun author tx on extra dry => run (.error (.invalid "opened only to read")) fun g =>
-      g.commit author tx on extra dry }
+      g.commit author tx on extra dry
+    cursorOf := fun v place => run none fun g => do
+      return (← g.heldAt v place.scope (Cid.cid place.key)).map fun s => ⟨s.link, s.hash⟩
+    locate := fun h => run none fun g => g.locateCursor h
+    readAt := fun c => runAt c none fun g => g.readAtCursor c
+    readSlice := fun c start len => runAt c none fun g => g.readSliceCursor c start len
+    lookupAt := fun c kh => runAt c none fun g => g.lookupAtCursor c kh
+    scopeCursors := fun v scope => run [] fun g => do
+      return (← g.trieEntries (← g.scopeOf v scope)).map fun (k, n) => (⟨k.link, k.hash⟩, ⟨n.link, n.hash⟩)
+    materialize := fun c => runAt c fZero fun g => g.get c.link
+    evalCursor := fun v scope bindings mode lin aff term fuel =>
+      run .rejectedByConstraints fun g => g.evalAtCursor v scope bindings mode lin aff term fuel }
 
 /-- Use the graph in the file at `path` directly, without the capability. For experiments. -/
 def withGraph {α : Type} (path : System.FilePath) (act : Graph → GM α) : IO α := do

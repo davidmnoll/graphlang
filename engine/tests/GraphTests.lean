@@ -1,4 +1,5 @@
 import GraphlangEngine.Graph
+import GraphlangEngine.NodeQuery
 import Graphlang.Mesh.Cid
 open Graphlang Graphlang.Persist Graphlang.Mesh
 def chk (b : Bool) (s : String) : IO Unit := unless b do throw (IO.userError s!"FAILED {s}")
@@ -136,5 +137,60 @@ def main : IO Unit := IO.FS.withTempDir fun dir => do
        (← ht.at? vt2 "bigscope" "k501") == some (Read.ofNat 501)) "trie 1-key update + net diff"
   let allEntries ← ht.named vt2 "bigscope"
   chk (allEntries.length == 1000) s!"trie named count: {allEntries.length}"
+  -- Cursor capability tests: O(1) .index locate (including read-only reader), direct byte-slice
+  -- streaming of a 70,000-char packed literal, and disk-cursor Unfold.evalModal!
+  let some bigCur ← h2.cursorOf hd ⟨"s", Read.ofStr "big"⟩ | throw (IO.userError "cursorOf big")
+  let some bigOff := bigCur.offset? | throw (IO.userError "big must have a file offset cursor")
+  chk (bigOff ≥ PuddingDB.Log.dataStart) "big cursor offset is in log data region"
+  let h2ro ← graph (dir / "g" / "graph") (writable := false)
+  let some locCur ← h2ro.locate bigCur.hash | throw (IO.userError "read-only locate via .index failed")
+  chk (locCur.offset? == some bigOff) "read-only locate returns exact same file cursor"
+  let some (.atom .str 70000 none) ← h2ro.readAt locCur | throw (IO.userError "readAt big should return header only")
+  let tSlice0 ← IO.monoMsNow
+  let some (.str, 70000, sliceTxt) ← h2ro.readSlice locCur 35000 64 | throw (IO.userError "readSlice failed")
+  let tSlice1 ← IO.monoMsNow
+  chk (sliceTxt == String.ofList (List.replicate 64 'q')) "readSlice exact 64-byte slice"
+  let tEv0 ← IO.monoMsNow
+  let evRes ← ht.evalCursor vt2 "bigscope" [(["tok"], "k500")] .structural
+    [Data.name ["tok"]] [] (Read.obj [("val", Data.name ["tok"]), ("tag", Read.ofStr "ok")]) 4
+  let tEv1 ← IO.monoMsNow
+  chk (match evRes with
+    | .terminated [out] => Read.get out "val" == some (Read.ofNat 9999) && Read.get out "tag" == some (Read.ofStr "ok")
+    | _ => false) "evalCursor over 1,000-key trie scope"
+  IO.println s!"cursor streaming: slice 64B of 70KB in {tSlice1 - tSlice0} ms, disk-cursor linear eval on 1,000-key trie in {tEv1 - tEv0} ms"
+  -- Native NodeQuery tests (type, SQL, Datalog) directly over disk cursors without Value conversion
+  let hq ← graph (dir / "nq" / "graph")
+  let blobPayload := String.ofList (List.replicate 4000 'z')
+  let blobWrites := (List.range 100).map fun i =>
+    add "qscope" (Read.obj [("Blob.mk", Read.obj [("id", Read.ofNat i), ("body", Read.ofStr blobPayload)])])
+  let itemWrites := [
+    add "qscope" (Read.obj [("Item.mk", Read.obj [("name", Read.ofStr "alpha"), ("score", Read.ofNat 30)])]),
+    add "qscope" (Read.obj [("Item.mk", Read.obj [("name", Read.ofStr "beta"), ("score", Read.ofNat 10)])]),
+    add "qscope" (Read.obj [("Item.mk", Read.obj [("name", Read.ofStr "gamma"), ("score", Read.ofNat 20)])])
+  ]
+  let .ok vq ← hq.commit "ada" { base := emptyId, message := "nq", writes := blobWrites ++ itemWrites } none [] false
+    | throw (IO.userError "nq commit")
+  let itemSchema : PuddingDB.Schema := {
+    shapes := #[.sum #[("Item.mk", #[("name", 1), ("score", 2)])], .str, .nat]
+    refined := false }
+  let tNq0 ← IO.monoMsNow
+  let nv ← Graphlang.NodeQuery.loadView hq vq (· == "qscope")
+  let matched ← Graphlang.NodeQuery.selectJson nv itemSchema
+  let .ok sqlPlan := PuddingDB.Query.plan "SELECT .name, .score FROM Item WHERE .score >= 20 ORDER BY .score DESC" .null [("Item", itemSchema)]
+    | throw (IO.userError "nq sql plan")
+  let .ok sqlOut ← Graphlang.NodeQuery.runSql sqlPlan nv .execute
+    | throw (IO.userError "nq sql run")
+  let dlProg : PuddingDB.Datalog.Program := {
+    sources := #[{ relation := "item", type := "Item", fields := #[".name", ".score"] }]
+    rules := #[{ head := { relation := "out", terms := #[.str "$n", .str "$s"] }
+                 body := #[{ relation := "item", terms := #[.str "$n", .str "$s"] }] }]
+    output := "out" }
+  let .ok dlOut ← Graphlang.NodeQuery.runDatalog dlProg [("Item", itemSchema)] nv .execute
+    | throw (IO.userError "nq datalog run")
+  let tNq1 ← IO.monoMsNow
+  chk (matched.size == 3) s!"nq type match count: {matched.size}"
+  chk ((sqlOut.getObjValAs? (Array Lean.Json) "rows").toOption.map (·.size) == some 2) s!"nq sql rows: {sqlOut.compress}"
+  chk ((dlOut.getObjValAs? (Array Lean.Json) "rows").toOption.map (·.size) == some 3) s!"nq datalog rows: {dlOut.compress}"
+  IO.println s!"native node queries (type + SQL + Datalog over 100 4KB blobs + 3 items): {tNq1 - tNq0} ms"
   IO.println s!"trie scope (1,000 keys): 1-key read in {tLookup1 - tLookup0} ms, 1-key update in {tUpd1 - tUpd0} ms"
   IO.println s!"graph tests passed (70,000 characters: kept in {t2-t1} ms, read in {t3-t2} ms, {bytes} bytes)"

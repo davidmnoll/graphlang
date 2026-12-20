@@ -31,7 +31,7 @@ def wait_until(pred, timeout=5.0, interval=0.05, msg="condition timed out"):
     raise AssertionError(msg)
 
 
-def start_node(binary, root, port, peer_ports, quorum=2, place=""):
+def start_node(binary, root, port, peer_ports, quorum=2, place="", bind="127.0.0.1", advertise=""):
     env = dict(
         os.environ,
         GRAPHLANG_PASSWORD=PW,
@@ -41,6 +41,8 @@ def start_node(binary, root, port, peer_ports, quorum=2, place=""):
         GRAPHLANG_CLUSTER_SECRET=CLUSTER_SECRET,
         GRAPHLANG_PREPARE_TTL_MS="500",
         GRAPHLANG_PLACE=place,
+        GRAPHLANG_BIND=bind,
+        GRAPHLANG_ADVERTISE=advertise,
     )
     proc = subprocess.Popen([binary], cwd=root, env=env, stdout=subprocess.DEVNULL)
     deadline = time.monotonic() + 5.0
@@ -430,9 +432,10 @@ def main(binary):
             shutil.copytree(os.path.join(roots[0], ".pudding"), os.path.join(r, ".pudding"), dirs_exist_ok=True)
         chain_procs = []
         try:
-            chain_procs.append(start_node(binary, chain_roots[0], chain_ports[0], [chain_ports[1]], quorum=1, place="edge1"))
-            chain_procs.append(start_node(binary, chain_roots[1], chain_ports[1], [chain_ports[0], chain_ports[2]], quorum=1, place="relay"))
-            chain_procs.append(start_node(binary, chain_roots[2], chain_ports[2], [chain_ports[1]], quorum=1, place="leaf"))
+            # Exercise real host:port + DNS (`localhost:<port>`) + explicit BIND/ADVERTISE
+            chain_procs.append(start_node(binary, chain_roots[0], chain_ports[0], [f"localhost:{chain_ports[1]}"], quorum=1, place="edge1", bind="127.0.0.1", advertise=f"localhost:{chain_ports[0]}"))
+            chain_procs.append(start_node(binary, chain_roots[1], chain_ports[1], [f"localhost:{chain_ports[0]}", f"localhost:{chain_ports[2]}"], quorum=1, place="relay", bind="127.0.0.1", advertise=f"localhost:{chain_ports[1]}"))
+            chain_procs.append(start_node(binary, chain_roots[2], chain_ports[2], [f"localhost:{chain_ports[1]}"], quorum=1, place="leaf", bind="127.0.0.1", advertise=f"localhost:{chain_ports[2]}"))
             with (
                 graphlang.connect(chain_ports[0], token) as edge1,
                 graphlang.connect(chain_ports[2], token) as leaf,
@@ -519,6 +522,27 @@ def main(binary):
                         raise AssertionError("delegated caveat widened across spatial hop to invoke leaf_secret_op!")
                     except graphlang.Refused as e:
                         assert e.reason in ("unbound", "forbidden"), e.reason
+
+                # 8. Cursor-based disk capability streaming (`cap/persist`: cursor, locate, readAt, slice, eval)
+                big_text = "x" * 2000 + "MIDDLE-CURSOR-SLICE" + "y" * 2000
+                persist = edge1.step("cap").step("persist")
+                persist.read({"keep": [{"scope": "blobs", "key": "doc1", "node": big_text}]})
+                cur = persist.read({"cursor": ["blobs", "doc1"]})[0]["cursor"]
+                assert cur is not None and isinstance(cur["offset"], int) and len(cur["hash"]) == 64, cur
+                loc = persist.read({"locate": cur["hash"]})[0]["cursor"]
+                assert loc == cur, (loc, cur)
+                entry = persist.read({"readAt": cur})[0]
+                assert entry["byteLength"] == len(big_text) and entry["inline"] is None, entry
+                sliced = persist.read({"slice": {"offset": cur["offset"], "hash": cur["hash"], "start": 2000, "len": 19}})[0]
+                assert sliced["text"] == "MIDDLE-CURSOR-SLICE" and sliced["totalBytes"] == len(big_text), sliced
+                ev_cur = persist.read({"eval": {
+                    "scope": "blobs",
+                    "term": {"found": graphlang.ref("doc1")},
+                    "bindings": [[["doc1"], "doc1"]],
+                    "linear": [["doc1"]],
+                    "mode": "structural",
+                }})[0]
+                assert ev_cur["status"] == "terminated" and ev_cur["values"] == [{"found": big_text}], ev_cur
         finally:
             for p in chain_procs:
                 p.terminate()
@@ -527,7 +551,45 @@ def main(binary):
                 except subprocess.TimeoutExpired:
                     p.kill()
 
-        print("cluster replication, spatial modalities, multi-hop routes, authority non-widening, pool concurrency & crash-recovery tests passed")
+        # 9. Version-aware quorum boxes: two replicas with the SAME value at DIFFERENT store commit
+        # versions MUST NOT satisfy `place: {"quorum": 2}`!
+        vports = [55481, 55482]
+        vroots = [os.path.join(base_dir, name) for name in ("ver_a", "ver_b")]
+        for r in vroots:
+            os.makedirs(r, exist_ok=True)
+            shutil.copytree(os.path.join(roots[0], ".pudding"), os.path.join(r, ".pudding"), dirs_exist_ok=True)
+        vprocs = []
+        try:
+            # Start `ver_b` isolated (no peers) and `ver_a` pointing at `ver_b` with quorum=1.
+            # Commit a doc on `ver_b` only -> `ver_b` has a different commit head than `ver_a`.
+            vprocs.append(start_node(binary, vroots[1], vports[1], [], quorum=1, place="ver_b"))
+            with graphlang.connect(vports[1], token) as vb:
+                vb.step("commit").step("public").read({"transaction": {
+                    "base": EMPTY, "message": "only-on-b",
+                    "changes": [{"scope": "public", "add": ["diverged-b"], "remove": []}],
+                }})
+                vb.step("cap").step("ada").step("same_val").bind("identical")
+            vprocs.append(start_node(binary, vroots[0], vports[0], [f"localhost:{vports[1]}"], quorum=1, place="ver_a"))
+            with graphlang.connect(vports[0], token) as va:
+                va.step("cap").step("ada").step("same_val").bind("identical")
+                # Both replicas return "identical", but their store heads differ -> quorum(2) MUST fail!
+                try:
+                    va.eval_modal(
+                        graphlang.box(graphlang.ref("ada", "same_val"), mode="structural", place={"quorum": 2}),
+                        mode="structural",
+                    )
+                    raise AssertionError("quorum(2) succeeded despite mismatched replica commit versions!")
+                except graphlang.Refused as e:
+                    assert e.reason == "no_quorum", (e.reason, e.detail)
+        finally:
+            for p in vprocs:
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+
+        print("cluster replication, spatial modalities, multi-hop routes, authority non-widening, version-aware quorums, cursor streaming, pool concurrency & crash-recovery tests passed")
     finally:
         for p in procs:
             if p is not None:

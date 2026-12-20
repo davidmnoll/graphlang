@@ -39,7 +39,7 @@ def refused(reason, do):
 
 def main(binary):
     root = tempfile.mkdtemp()
-    env = dict(os.environ, GRAPHLANG_PASSWORD=PW, GRAPHLANG_PORT=str(PORT))
+    env = dict(os.environ, GRAPHLANG_PASSWORD=PW, GRAPHLANG_PORT=str(PORT), GRAPHLANG_RETRY_MS="600")
     subprocess.run([binary, "add-admin", "ada"], cwd=root, env=env, check=True, stdout=subprocess.DEVNULL)
     token = subprocess.run([binary, "token", "ada"], cwd=root, env=env, check=True,
                            capture_output=True, text=True).stdout.strip()
@@ -180,7 +180,30 @@ def main(binary):
             out = tx.abort()
             assert len(out["undone"]) == 1 and unsent == [{"sent": 1}], (out, unsent)
 
-            # 6. It aborts with no refund capability at all, and the instance restarts.
+            # 6. Transaction-locked leases: a lease reserved inside an open transaction cannot
+            # be consumed or released from outside that transaction.
+            tx_lock = node.begin()
+            locked_lease = tx_lock.reserve(wallet, 10)
+            refused("lease_locked", lambda: wallet.consume(locked_lease))
+            refused("lease_locked", lambda: wallet.release(locked_lease))
+            tx_lock.release(wallet, locked_lease)
+            tx_lock.close()
+
+            # 7. Periodic background retry timer: an owed obligation whose undo handler stays
+            # online (recovering from transient errors without reconnecting) is discharged
+            # automatically by `GRAPHLANG_RETRY_MS` without manual `discharge: true`.
+            refund_fails[0] = True
+            tx_retry = node.begin()
+            tx_retry.invoke(charge_cap, {"order": "o5", "amount": 7})
+            out_retry = tx_retry.abort()
+            assert len(out_retry["owed"]) == 1, out_retry
+            assert len(owed_dir.list()) == 1, owed_dir.list()
+            refund_fails[0] = False
+            wait_until(lambda: owed_dir.list() == [], timeout=5.0,
+                       msg="background retry timer did not discharge owed obligation")
+            assert sorted(refunded.values()) == [7, 10, 20], refunded
+
+            # 8. It aborts with no refund capability at all, and the instance restarts.
             provider.close()
             provider = serve_provider(with_refund=False)
             tx = node.begin()
@@ -198,7 +221,7 @@ def main(binary):
             # The refund capability arriving is enough: what it is owed for is discharged.
             provider = serve_provider()
             wait_until(lambda: owed_dir.list() == [], msg="the obligation was not discharged when its undo arrived")
-            assert sorted(refunded.values()) == [5, 10, 20], refunded
+            assert sorted(refunded.values()) == [5, 7, 10, 20], refunded
 
             provider.close()
         print("compensation: ok")

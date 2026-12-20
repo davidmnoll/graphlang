@@ -241,3 +241,20 @@ older experimental Lean project (Lean 4.23, Mathlib) and is untouched.
 3. Use the Lean → C → Emscripten WebAssembly build (`wasm/`) as the portable runtime first;
    only introduce a separate Rust implementation later if lower-level runtime control is needed.
 4. Only then start moving the applications.
+
+## Planned TODOs
+
+### Structural embeddings, caching, and proximity queries
+
+- **Goal:** Calculate and cache vector/structural embeddings for graph nodes (stored as ordinary
+  content-addressed rows/scopes keyed by node CID, lazily materialized on demand and
+  automatically invalidated when content changes) and support querying by embedding proximity
+  (k-NN / range / cosine or L2 distance) through the same store/query interface.
+- **Exploration notes (`sortlearn/`):** Investigate **structural embeddings** computed directly
+  from the graph/DAG structure rather than (or alongside) opaque external neural embeddings,
+  building on the experiments in `sortlearn/` (e.g., partial-depth Haar / wavelet transforms,
+  fractal vectors, and dynamic quotient-DAG embeddings such as `FractalVec`, `QuotDAG`,
+  `DynamicQuotientDAG`, `SemanticHaarDAG`, and `PaperB_PartialDepthHaar` /
+  `PaperC_ConflictHaarDAG`). Because Graphlang nodes already live in a content-addressed DAG
+  with radix-16 trie scopes, structural Haar/quotient embeddings can compose bottom-up by CID
+  and cache incrementally per node offset.

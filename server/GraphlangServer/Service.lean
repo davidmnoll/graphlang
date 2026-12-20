@@ -1,5 +1,6 @@
 import GraphlangEngine.Client
 import GraphlangEngine.Translate
+import GraphlangEngine.NodeQuery
 import GraphlangAccounts.Auth
 import GraphlangServer.Persist
 
@@ -11,6 +12,35 @@ private def err (code : String) (detail : Lean.Json := .null) :=
 /-- Anyone can register, so accounts other than administrators get a budget for recursive queries. -/
 private def datalogLimit (role : Pudding.Auth.Role) : Option Nat :=
   if role == .admin then none else some 5000000
+
+private def queryNative (role : Pudding.Auth.Role) (args : Lean.Json)
+    (nv : Graphlang.NodeQuery.NativeView) : IO (Except String Lean.Json) := do
+  let input : Except String (String × Lean.Json × Query.Mode × Query.Aliases) := do
+    let mode ← match args.getObjVal? "mode" with
+      | .ok value => fromJson? value
+      | .error _ => pure .execute
+    let aliases ← match args.getObjVal? "aliases" with
+      | .ok value => fromJson? value
+      | .error _ => pure []
+    return (← args.getObjValAs? String "language", ← args.getObjVal? "spec", mode, aliases)
+  match input with
+  | .error e => return .error e
+  | .ok (language, spec, mode, aliases) =>
+    match language with
+    | "type" =>
+      match (fromJson? spec : Except String Schema) with
+      | .ok schema => return .ok (Lean.Json.mkObj [("rows", toJson (← Graphlang.NodeQuery.selectJson nv schema))])
+      | .error e => return .error e
+    | "sql" =>
+      let plan := spec.getStr? >>= fun sql => Query.plan sql ((args.getObjVal? "params").toOption.getD .null) aliases
+      match plan with
+      | .ok p => Graphlang.NodeQuery.runSql p nv mode
+      | .error e => return .error e
+    | "datalog" =>
+      match fromJson? spec with
+      | .ok p => Graphlang.NodeQuery.runDatalog p aliases nv mode (datalogLimit role)
+      | .error e => return .error e
+    | _ => return .error "Unknown query language"
 
 private def query (role : Pudding.Auth.Role) (args : Lean.Json) (view : View) : IO (Except String Lean.Json) := do
   let input : Except String (String × Lean.Json × Query.Mode × Query.Aliases) := do
@@ -101,7 +131,8 @@ What is asked of is kept through `store`, the capability to persist. `extra` is 
 commit whatever becomes of its merge (the instance's chain head), and `extraValues` are seen by a
 query beside what is kept (capabilities that are live). -/
 def handle (store : Graphlang.Persist.Handler) (root : System.FilePath) (args : Lean.Json)
-    (extra : List Graphlang.Persist.Write := []) (extraValues : Array Value := #[]) : IO Lean.Json := do
+    (extra : List Graphlang.Persist.Write := []) (extraValues : Array Value := #[])
+    (extraNodes : Array Fos.Core.Finite.FNode := #[]) : IO Lean.Json := do
   let .ok op := args.getObjValAs? String "op" | return err "invalid_request"
   if op == "login" then
     let .ok name := args.getObjValAs? String "login" | return err "invalid_request"
@@ -197,9 +228,19 @@ def handle (store : Graphlang.Persist.Handler) (root : System.FilePath) (args : 
     return Lean.Json.mkObj [("commit", toJson view)]
   if op == "query" then
     let rules ← rulesOf store version
-    let baseView := Translate.translated (← viewOf store version visible) (rules.map (·.2))
-    let view := if extraValues.isEmpty then baseView else baseView.extend extraValues
-    match ← query actor.user.role args view with
+    let queryRes ←
+      if rules.isEmpty then
+        -- Native node query path: runs directly against lazy disk `Persist.Cursor` handles
+        -- and live `FNode`s without converting scopes into `PuddingDB.Value` records.
+        let allExtraNodes := extraNodes ++ extraValues.map Graphlang.Persist.ofValue
+        let nv ← Graphlang.NodeQuery.loadView store version visible allExtraNodes
+        queryNative actor.user.role args nv
+      else
+        let baseView := Translate.translated (← viewOf store version visible) (rules.map (·.2))
+        let extraAll := extraValues ++ extraNodes.filterMap Graphlang.Persist.toValue?
+        let view := if extraAll.isEmpty then baseView else baseView.extend extraAll
+        query actor.user.role args view
+    match queryRes with
     | .ok result =>
       let result := result.setObjVal! "commit" (toJson id)
       -- On request, say where each translated object of this type was read from, so it can be written.

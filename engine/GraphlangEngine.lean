@@ -9,3 +9,4 @@ import GraphlangEngine.View
 import GraphlangEngine.Wire
 import GraphlangEngine.Graph
 import GraphlangEngine.Shapes
+import GraphlangEngine.NodeQuery
