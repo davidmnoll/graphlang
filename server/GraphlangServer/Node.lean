@@ -1,6 +1,7 @@
 import GraphlangServer.Service
 import GraphlangServer.Eval
 import GraphlangServer.DepCheck
+import GraphlangServer.Judge
 import GraphlangServer.Wire
 import GraphlangServer.Cluster
 import GraphlangServer.Persist
@@ -991,9 +992,13 @@ structure Actor where
   admin : Bool
   /-- The ids of the delegation steps the message came under, if it was signed. -/
   chain : List String := []
-  /-- What the token's caveats admit, for a goal on a path written with its tag. A message
-  that reads many things at once (a list, a feed, an evaluation) is held to this for each. -/
-  permits : List String → Bool := fun _ => true
+  /-- Unified portable authority boundary (`Limits` ∩ delegation caveats, `Mesh/Judge`),
+  used for local checks, evaluation variable filtering, and spatial box hops. -/
+  auth : Judge.Authority
+
+/-- Whether the actor's authority boundary admits a goal on `p` (`A ≥ (p, .goal)`). -/
+def Actor.permits (actor : Actor) (p : List String) : Bool :=
+  actor.auth.permitsGoal parsePath opName p
 
 /-! ### Open transactions -/
 
@@ -1127,16 +1132,7 @@ def stepBytes (root prev : String) (step : Lean.Json) : ByteArray :=
     ("caveats", (step.getObjVal? "caveats").toOption.getD (Lean.Json.arr #[])),
     ("expires", (step.getObjVal? "expires").toOption.getD .null)])).toUTF8
 
-def matchCaveat : List String → List String → Bool
-  | [], [] => true
-  | ["**"], _ => true
-  | p :: ps, s :: ss => (p == "*" || Role.glob p.toList s.toList) && matchCaveat ps ss
-  | _, _ => false
-
-/-- One entry of a step's caveat: paths it leaves, and the verbs on them if it says. -/
-structure Caveat where
-  path : List String
-  verbs : Option (List String) := none
+abbrev Caveat := Graphlang.Mesh.Judge.Caveat
 
 /-- A step's caveat as it is written in the step. An entry that names no path leaves nothing. -/
 def caveatsOf (written : Lean.Json) : List Caveat :=
@@ -1145,12 +1141,7 @@ def caveatsOf (written : Lean.Json) : List Caveat :=
     some ⟨path, (c.getObjValAs? (List String) "verbs").toOption⟩
 
 /-- A message is admitted if one entry covers it. A step with no entries leaves nothing. -/
-def caveatAdmits (caveats : List Caveat) (r : Right String) : Bool :=
-  caveats.any fun c =>
-    matchCaveat c.path (pathStrings r.1) &&
-      (match c.verbs with
-        | some verbs => verbs.contains (verbName r.2)
-        | none => true)
+abbrev caveatAdmits := Graphlang.Mesh.Judge.caveatAdmits
 
 /-- Check a delegation chain: each step signed by the key the one before delegated to, the
 first by the root. Returns the root's account, each step's id and caveat, and the key the
@@ -1240,7 +1231,7 @@ def Instance.ask (inst : Instance) (callerId callerLogin : String) (goal : Strin
     IO (Except String Lean.Json) := do
   let bound ← match fieldsIn fact.manifest "inputs" with
     | none => pure (some [])
-    | some inputs => pure (DepCheck.checkContract [] inputs (Eval.data callArgs))
+    | some inputs => pure (Judge.checkContract [] inputs (Eval.data callArgs))
   let some bound := bound | return .error "contract"
   let contract := (fieldsIn fact.manifest "outcomes").map fun outcomes => (bound, outcomes)
   let depOutcome := ((Read.get fact.manifest "outcomeType").filter (· != Read.null)).map fun spec =>
@@ -1349,25 +1340,25 @@ def Instance.recoverJournals (inst : Instance) : IO Unit := do
       inst.journalDrop [tx]
 
 mutual
-/-- The value of one box on this instance, as a node. With `pinned` (a box of this place)
-it may ask the connections that answer here, under the checks any invocation has; a
-capability answered on another instance is refused as `place_violation`, since reaching it
-takes a box at that place. Without it (a mobile box) any capability a connection answers
-for is refused as `place_violation`. -/
+/-- The value of one box on this instance, as a node, judged through the unified `Judge`
+engine (`Authority` × modal/linear bounds × `Eval` × dependent types). With `pinned` (a box
+of this place) it may ask connections answering here; a capability answered on another
+instance is refused as `place_violation`. Without it (a mobile box) any connection-bound
+capability is refused as `place_violation`. -/
 partial def Instance.evalBox (inst : Instance)
-    (callerId callerLogin : String) (callerAdmin : Bool) (permits : List String → Bool)
+    (auth : Judge.Authority)
     (goal : String) (pinned : Bool)
     (mode : Fos.Core.Finite.EvalMode) (spec : Box.Spec)
     (body : Fos.Core.Finite.FNode) (fuel : Nat)
     (overrideVars : Option (List (List String × Fos.Core.Finite.FNode)) := none) :
     ExceptT (String × String) IO Fos.Core.Finite.FNode := do
   let here : Box.Place := if pinned then .atPath [] else .mobile
-  let termNode ← inst.resolveBoxes callerId callerLogin callerAdmin permits goal mode here fuel overrideVars body
+  let termNode ← inst.resolveBoxes auth goal mode here fuel overrideVars body
   let lin := spec.linear
   let aff := spec.affine
   let facts ← inst.facts.get
   let groups ← inst.groups
-  let see := fun p => maySee groups facts callerAdmin callerId callerLogin p && permits ("cap" :: p)
+  let see := fun p => maySee groups facts auth.admin auth.id auth.login p && auth.permitsGoal parsePath opName ("cap" :: p)
   let variables := match overrideVars with
     | some vs => vs
     | none =>
@@ -1393,14 +1384,14 @@ partial def Instance.evalBox (inst : Instance)
             throw ("place_violation", s!"mobile/quorum box cannot invoke pinned handler '{"/".intercalate p}'")
           let some handler := f.conn
             | throw ("place_violation", s!"handler '{"/".intercalate p}' is pinned to another place")
-          unless mayInvoke groups facts callerAdmin callerId callerLogin f.path && permits ("cap" :: f.path) do
+          unless mayInvoke groups facts auth.admin auth.id auth.login f.path && auth.permitsGoal parsePath opName ("cap" :: f.path) do
             throw ("forbidden", "/".intercalate f.path)
           if f.says.readOnly then
             throw ("read_only", "/".intercalate f.path)
           unless f.ready do
             throw ("not_ready", "/".intercalate f.path)
           if let some inputs := fieldsIn f.manifest "inputs" then
-            if (DepCheck.checkContract [] inputs Read.null).isNone then
+            if (Judge.checkContract [] inputs Read.null).isNone then
               throw ("contract", "/".intercalate f.path)
           let name := Data.name f.path
           let isLin := f.says.linear || lin.contains name
@@ -1415,7 +1406,7 @@ partial def Instance.evalBox (inst : Instance)
           -- The variables are a transaction's: an effect asked for from inside a box is not journaled.
           if overrideVars.isSome then
             throw ("untracked_effect", "/".intercalate f.path)
-          match ← inst.ask callerId callerLogin goal f handler contIsLin ansFrames with
+          match ← inst.ask auth.id auth.login goal f handler contIsLin ansFrames with
           | .ok value =>
             if let .ok typedV := DepCheck.typedNodeOf value then
               ansFrames := typedV :: ansFrames
@@ -1425,22 +1416,19 @@ partial def Instance.evalBox (inst : Instance)
           | .error reason =>
             throw (reason, "/".intercalate f.path)
   let allLin := (lin ++ extraLin).eraseDups
-  match Eval.evaluateNamed mode bound allLin aff termNode effFuel with
-  | .terminated (v :: _) => return v
-  | .suspended (v :: _) =>
-    -- An opaque box keeps what it could not look up, as it was written.
-    if mode == .opaqueLookup then return Eval.quoteRefs v
-    else throw ("unbound", "")
-  | .budgetExhausted _ => throw ("out_of_fuel", "")
-  | .rejectedByConstraints | .terminated [] | .suspended [] =>
-    throw ("rejected_by_constraints", "")
+  match Judge.evaluate true mode bound allLin aff termNode effFuel none ansFrames with
+  | .ok (some "terminated") (v :: _) _ => return v
+  | .ok (some "suspended") (v :: _) _ => return Eval.quoteRefs v
+  | .ok _ (v :: _) _ => return v
+  | .ok _ [] _ => throw ("rejected_by_constraints", "")
+  | .refused reason _ => throw (reason, "")
 
 /-- Evaluate every box in a node, innermost first. Whether a box may sit where it does is
 `Box.modeAllowed`, and what becomes of it is `Box.whereTo`: it stays and is evaluated here,
 or the box itself is sent along its route with one hop taken off, or to every peer for a
 value `k` agree on, or it is refused. -/
 partial def Instance.resolveBoxes (inst : Instance)
-    (callerId callerLogin : String) (callerAdmin : Bool) (permits : List String → Bool)
+    (auth : Judge.Authority)
     (goal : String) (outerMode : Fos.Core.Finite.EvalMode) (outerPlace : Box.Place)
     (fuel : Nat) (overrideVars : Option (List (List String × Fos.Core.Finite.FNode)))
     (n : Fos.Core.Finite.FNode) : ExceptT (String × String) IO Fos.Core.Finite.FNode :=
@@ -1459,14 +1447,14 @@ partial def Instance.resolveBoxes (inst : Instance)
     match Box.whereTo outerPlace (spec.place.getD outerPlace) with
     | .refused => throw ("place_violation", "mobile box cannot nest a pinned or quorum place")
     | .stay place =>
-      inst.evalBox callerId callerLogin callerAdmin permits goal (place != .mobile) mode spec body innerFuel overrideVars
+      inst.evalBox auth goal (place != .mobile) mode spec body innerFuel overrideVars
     | .go [] =>
-      inst.evalBox callerId callerLogin callerAdmin permits goal true mode spec body innerFuel overrideVars
+      inst.evalBox auth goal true mode spec body innerFuel overrideVars
     | .go (target :: rest) =>
       leaves
       let onward := Box.box { spec with mode := some mode, place := some (.atPath rest), fuel := some innerFuel } body
       if target == Data.encStr (← inst.selfPlace.get) then
-        inst.resolveBoxes callerId callerLogin callerAdmin permits goal outerMode (.atPath []) fuel overrideVars onward
+        inst.resolveBoxes auth goal outerMode (.atPath []) fuel overrideVars onward
       else
         let some name := Eval.strOf? target | throw ("invalid_term", "a place name is text")
         let mut port := (← inst.peerPlaces.get)[name]?
@@ -1474,8 +1462,8 @@ partial def Instance.resolveBoxes (inst : Instance)
           inst.discoverPeers
           port := (← inst.peerPlaces.get)[name]?
         let some peer := port | throw ("unknown_place", s!"unknown cluster place '{name}'")
-        match ← Cluster.remoteEval inst.cluster peer callerId callerLogin callerAdmin
-            (sent (.atPath rest)) (Eval.evalModeName outerMode) with
+        match ← Cluster.remoteEval inst.cluster peer auth.id auth.login auth.admin
+            (Eval.show_ auth.toNode) (sent (.atPath rest)) (Eval.evalModeName outerMode) with
         | .ok v =>
           match Eval.nodeOf v with
           | .ok node => pure node
@@ -1484,11 +1472,12 @@ partial def Instance.resolveBoxes (inst : Instance)
     | .agree k =>
       leaves
       let mine ← ExceptT.lift (ε := String × String)
-        (inst.evalBox callerId callerLogin callerAdmin permits goal false mode spec body innerFuel overrideVars).run
+        (inst.evalBox auth goal false mode spec body innerFuel overrideVars).run
       let asked := sent .mobile
       let tasks ← inst.cluster.peers.mapM fun peer =>
         IO.asTask (prio := .dedicated) do
-          Cluster.remoteEval inst.cluster peer callerId callerLogin callerAdmin asked (Eval.evalModeName outerMode)
+          Cluster.remoteEval inst.cluster peer auth.id auth.login auth.admin
+            (Eval.show_ auth.toNode) asked (Eval.evalModeName outerMode)
       let mut values : List Fos.Core.Finite.FNode := []
       let mut violations : Nat := 0
       match mine with
@@ -1563,42 +1552,20 @@ def Instance.eval (inst : Instance) (conn : Conn) (actor : Actor) (goalPath : Li
   let runAfterBoxes (term : Fos.Core.Finite.FNode) : IO (Array Lean.Json) := do
     let fuel := (args.getObjValAs? Nat "fuel").toOption.getD ((Eval.refsIn term).length + 1)
     let useModal := boxed || modeOpt.isSome || !reqLinear.isEmpty || !reqAffine.isEmpty
-    let checkExpected := fun (values : List Fos.Core.Finite.FNode) (frames : List Fos.Core.Finite.FNode) =>
-      match expectedTypeOpt with
-      | none => true
-      | some spec =>
-        values.all (DepCheck.check spec frames)
     let finish := fun (bound : List (List String × Fos.Core.Finite.FNode))
         (extraLinear : List (List String)) (ansFrames : List Fos.Core.Finite.FNode) => do
-      let allLinear := (reqLinear ++ extraLinear).eraseDups
-      if useModal || !allLinear.isEmpty then
-        let mode := modeOpt.getD .structural
-        match Eval.evaluateModal mode bound allLinear reqAffine term fuel with
-        | .terminated values =>
-          unless checkExpected values ansFrames do
-            return ← inst.refuse goalPath goal "type_error" "continuation result failed dependent type check"
-          inst.done goalPath goal (Lean.Json.mkObj
-            [("status", "terminated"), ("values", Lean.Json.arr (values.map Eval.show_).toArray)])
-        | .suspended values =>
-          let left := (values.flatMap Eval.refsIn).eraseDups
-          if mode == .opaqueLookup then
-            unless checkExpected values ansFrames do
-              return ← inst.refuse goalPath goal "type_error" "continuation result failed dependent type check"
-            inst.done goalPath goal (Lean.Json.mkObj
-              [("status", "suspended"), ("values", Lean.Json.arr (values.map Eval.show_).toArray),
-               ("unbound", toJson left)])
-          else
-            inst.refuse goalPath goal "unbound" (toJson left)
-        | .budgetExhausted _ => inst.refuse goalPath goal "out_of_fuel"
-        | .rejectedByConstraints => inst.refuse goalPath goal "rejected_by_constraints"
-      else
-        let values := Eval.evaluate bound term fuel
-        if values.isEmpty then return ← inst.refuse goalPath goal "out_of_fuel"
-        let left := (values.flatMap Eval.refsIn).eraseDups
-        unless left.isEmpty do return ← inst.refuse goalPath goal "unbound" (toJson left)
-        unless checkExpected values ansFrames do
-          return ← inst.refuse goalPath goal "type_error" "continuation result failed dependent type check"
+      let allLinear := ((reqLinear ++ extraLinear).eraseDups).map Data.name
+      let allAffine := reqAffine.map Data.name
+      let mode := modeOpt.getD .structural
+      match Judge.evaluate useModal mode bound allLinear allAffine term fuel expectedTypeOpt ansFrames with
+      | .ok none values _ =>
         inst.done goalPath goal (Lean.Json.mkObj [("values", Lean.Json.arr (values.map Eval.show_).toArray)])
+      | .ok (some status) values unbound =>
+        let fields := [("status", (status : Lean.Json)), ("values", Lean.Json.arr (values.map Eval.show_).toArray)] ++
+          (if status == "suspended" then [("unbound", toJson unbound)] else [])
+        inst.done goalPath goal (Lean.Json.mkObj fields)
+      | .refused reason detail =>
+        inst.refuse goalPath goal reason detail
     -- In opaque mode, do not descend into subterms to trigger handlers unless the whole term is a ref.
     let rawLeft :=
       if modeOpt == some .opaqueLookup then
@@ -1621,7 +1588,7 @@ def Instance.eval (inst : Instance) (conn : Conn) (actor : Actor) (goalPath : Li
       unless f.ready do return ← inst.refuse goalPath goal "not_ready" (factJson facts see f)
       -- Check input contract before invoking any effect handler.
       if let some inputs := fieldsIn f.manifest "inputs" then
-        if (DepCheck.checkContract [] inputs Read.null).isNone then
+        if (Judge.checkContract [] inputs Read.null).isNone then
           return ← inst.refuse goalPath goal "contract" (toJson f.path)
       -- A linear effect handler may be referenced at most once in the term (no silent duplication).
       let isLin := f.says.linear || reqLinear.contains f.path
@@ -1667,7 +1634,7 @@ def Instance.eval (inst : Instance) (conn : Conn) (actor : Actor) (goalPath : Li
     -- evaluated off the turn and off this connection's reader.
     let varOverride := if within.isSome then some variables else none
     discard <| IO.asTask (prio := .dedicated) do
-      match ← (inst.resolveBoxes actor.id actor.login actor.admin actor.permits goal outerMode (.atPath []) boxFuel varOverride written).run with
+      match ← (inst.resolveBoxes actor.auth goal outerMode (.atPath []) boxFuel varOverride written).run with
       | .error (reason, detail) =>
         let outs ← inst.refuse goalPath goal reason (if detail.isEmpty then .null else toJson detail)
         for out in outs do conn.push out
@@ -2305,7 +2272,7 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
           if readOnly then return ← inst.refuse goalPath goal "read_only"
           unless fact.ready do return ← inst.refuse goalPath goal "not_ready" (factJson facts see fact)
           if let some inputs := fieldsIn fact.manifest "inputs" then
-            if (DepCheck.checkContract [] inputs (Eval.data args)).isNone then
+            if (Judge.checkContract [] inputs (Eval.data args)).isNone then
               return ← inst.refuse goalPath goal "contract" "the arguments do not fit the inputs"
           let within ← match ← inst.txOf actor args with
             | .ok within => pure within
@@ -2411,7 +2378,7 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
     -- The arguments must inhabit the manifest's inputs before the handler is troubled.
     let bound ← match fieldsIn fact.manifest "inputs" with
       | none => pure (some [])
-      | some inputs => pure (DepCheck.checkContract [] inputs (Eval.data args))
+      | some inputs => pure (Judge.checkContract [] inputs (Eval.data args))
     let some bound := bound | inst.refuse goalPath goal "contract" "the arguments do not fit the inputs"
     let contract := (fieldsIn fact.manifest "outcomes").map fun outcomes => (bound, outcomes)
     let depOutcome := ((Read.get fact.manifest "outcomeType").filter (· != Read.null)).map fun spec =>
@@ -2448,7 +2415,7 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
       inst.journal tx (Journal.answer about (Eval.data value))
     -- An answer must inhabit the outcomes, given what the arguments bound.
     if let some (bound, outcomes) := p.contract then
-      unless (DepCheck.checkContract bound outcomes (Eval.data value)).isSome do
+      unless (Judge.checkContract bound outcomes (Eval.data value)).isSome do
         inst.pending.modify (·.erase about)
         inst.board.modify fun b => ⟨b.pending.filter (· != about), []⟩
         unless p.closed do
@@ -2457,7 +2424,7 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
     -- An `outcomeType` is checked (`MDep.check`) before the answer goes anywhere.
     if let some (spec, callFrames) := p.depOutcome then
       let depOk := match spec, DepCheck.typedNodeOf value with
-        | some spec, .ok answer => DepCheck.check spec callFrames answer
+        | some spec, .ok answer => Judge.checkType spec callFrames answer
         | _, _ => false
       unless depOk do
         inst.pending.modify (·.erase about)
@@ -2717,7 +2684,15 @@ def Instance.handleReplicate (inst : Instance) (path : List String) (goal : Stri
     let mode := ((payload.getObjValAs? String "mode").toOption.bind fun m => (Eval.parseEvalMode m).toOption).getD .structural
     let .ok node := Eval.nodeOf ((payload.getObjVal? "term").toOption.getD .null)
       | return ← inst.done path goal (Lean.Json.mkObj [("ok", false), ("reason", "invalid_term")])
-    match ← (inst.resolveBoxes callerId callerLogin callerAdmin (fun _ => true) goal mode (.atPath []) Eval.maxFuel none node).run with
+    -- Decode the portable authority boundary (`Mesh/Judge.spatial_transport_no_widening`),
+    -- failing closed (`denyAll`) if omitted or malformed so spatial hops never widen rights.
+    let remoteAuth :=
+      match (payload.getObjVal? "authority").toOption.bind fun j => (Eval.nodeOf j).toOption with
+      | some authNode =>
+        (Judge.Authority.ofNode callerId callerLogin callerAdmin authNode).getD
+          (Judge.Authority.denyAll callerId callerLogin callerAdmin)
+      | none => Judge.Authority.denyAll callerId callerLogin callerAdmin
+    match ← (inst.resolveBoxes remoteAuth goal mode (.atPath []) Eval.maxFuel none node).run with
     | .ok value => inst.done path goal (Lean.Json.mkObj [("ok", true), ("value", Eval.show_ value)])
     | .error (reason, _) => inst.done path goal (Lean.Json.mkObj [("ok", false), ("reason", reason)])
   | "catchup" =>
@@ -2813,7 +2788,8 @@ def Instance.handleFrame (inst : Instance) (conn : Conn) (j : Lean.Json) : IO (A
   let (connect, visible) ← Pudding.Auth.reading root fun _ c =>
     pure (c.mayConnect principal.user.id, c.visible principal.user.id {})
   let admin := principal.user.role == .admin
-  let caveats := Pudding.Auth.Limits.caveat opName principal.limits :: steps.map fun s => caveatAdmits s.2
+  let authority := Judge.Authority.ofLimits principal.user.id principal.user.login admin principal.limits (steps.map (·.2))
+  let caveats := authority.caveatPreds opName
   let actor : Actor := {
     principal := principal
     id := principal.user.id
@@ -2822,7 +2798,7 @@ def Instance.handleFrame (inst : Instance) (conn : Conn) (j : Lean.Json) : IO (A
     limits := toJson principal.limits
     admin := admin
     chain := steps.map (·.1)
-    permits := fun p => caveats.all fun c => c (parsePath p, .goal) }
+    auth := authority }
   -- The writer is the account. Its number is the hash of its id.
   let facts ← inst.facts.get
   let groups ← inst.groups

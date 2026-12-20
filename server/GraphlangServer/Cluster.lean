@@ -305,16 +305,18 @@ def announcePlace (cfg : Config) (selfPlace : String) (selfPort : UInt16) :
     | _ => pure ()
   return discovered
 
-/-- Have a peer evaluate a box. The box goes as a node and its value comes back as one;
-nothing a connection holds crosses. The peer is told who is asking, and the mode the box
-stands in. -/
+/-- Have a peer evaluate a box. The box and the caller's portable authority boundary
+(`Mesh/Judge.AuthoritySpec`) go as nodes and the value comes back as one; nothing a
+connection holds crosses, and authority never widens across hops. -/
 def remoteEval (cfg : Config) (targetPort : UInt16)
-    (callerId callerLogin : String) (callerAdmin : Bool) (box : Json) (mode : String) :
+    (callerId callerLogin : String) (callerAdmin : Bool) (authority : Json)
+    (box : Json) (mode : String) :
     IO (Except String Json) := do
   let payload := Json.mkObj [
     ("callerId", toJson callerId),
     ("callerLogin", toJson callerLogin),
     ("callerAdmin", toJson callerAdmin),
+    ("authority", authority),
     ("term", box),
     ("mode", toJson mode)]
   match ← sendPeerRpc targetPort cfg.secret "eval_at" payload 10000 with

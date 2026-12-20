@@ -143,11 +143,8 @@ Kept current; remove an item when it is no longer true.
   evaluates again.
 - **A quorum box is agreement on a value, not on the state it was read from.** Each
   replica evaluates against whatever it has; nothing ties the `k` answers to one version.
-- **Authority is widened across places.** A box sent to a peer runs with the asker's
-  identity but without the caveats of the asker's token.
 - **Places are ports on one machine.** Instances listen on, and connect to, the loopback
   address only, and are found by port.
-- **Routes are not tested**, and the drivers do not document them.
 - **What crosses the wire is still read as it came, in places.** Everything kept is
   nodes, and so is everything read from what is kept. The body of a message is JSON, and
   the instance reads it by key to find out what is asked: which operation, which
@@ -155,14 +152,16 @@ Kept current; remove an item when it is no longer true.
   checked against a contract or given to a pool.
 - **That the graph does what `Mesh/Persist` says is tested, not proved.** A node is stored
   as its rows, each a pair of references, under the hash of those rows, which is its
-  identity (`Mesh/Cid`); there are no literals in what is stored. How a commit merges is
+  identity (`Mesh/Cid`). Strings and 64-bit integers are stored as packed literal records
+  keeping their exact `Mesh/Cid` identity (`Cid.atomCid_literal?`, `cidStr_eq_fast`) and
+  unfold lazily to canonical rows on demand (`Graph.asNodes`). How a commit merges is
   proved over the model (`merge_held`, `merge_frame`), and the store runs that same
   decision for each place; but that the store's reads and writes are the model's is not
-  proved. The faster code it runs for two definitions is proved equal to them
-  (`canon_eq_canonFast`, `dedupExactEdges_eq_fast`).
-- **A scope is one node, written whole.** Each write to a scope stores that scope's rows
-  again, as a difference from the last. Space was not the aim; a string of 70,000
-  characters takes 3.4 MB.
+  proved. The faster code it runs for its proved definitions is proved equal to them
+  (`canon_eq_canonFast`, `dedupExactEdges_eq_fast`, `cidStr_eq_fast`, `cidInt_eq_fast`).
+- **A scope is one node, written whole.** Each write to a scope updates that flat scope
+  node (with delta compression up to `maxDepth`); packed literals cut a 70,000-character
+  string from 3.4 MB to ~84 KB on disk, while large scopes still need trie sharding.
 - **The account authority's passwords are beside the graph.** Accounts, sessions, grants
   and groups are nodes in a graph of their own; password verifiers and signing keys are a
   JSON file, readable only by the owner. The graph keeps every version, and an old
@@ -177,9 +176,10 @@ Kept current; remove an item when it is no longer true.
   behind a reference. It is proved to find only steps and is checked against the kernel's
   evaluator; it carries no hit events, so no coherence, budgets or linearity, and the
   instance does not use it. A definition is identified by its name and state, not by its
-  rows. That two references are one node is claimed with evidence and checked
-  (`checkSame_sound`), not decided. The evidence is a node, and a query matches a key by
-  it (`steps_given`).
+  rows. Equality is the kernel's: an equation is a claim with a row and its transpose, and
+  it holds in a scope by a proof that gives a path of steps for each row
+  (`Kernel/Core`, `Certificate`). The experiment replays such proofs over references
+  (`replay_sound`).
 - **A transaction is one instance's.** Its writes, journal and leases' intentions are not
   replicated, a box that leaves the place inside one is refused, and so is an effect
   reached from inside any box. Effects reached by plain evaluation are journaled.

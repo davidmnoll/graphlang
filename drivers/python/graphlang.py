@@ -519,7 +519,10 @@ class Connection:
                 except StopIteration:
                     break
                 self.send(["answer"] + reply_path, "proof", {"goal": goal, "value": value}, token)
-            self.send(["end"] + reply_path, "proof", {"goal": goal}, token)
+            try:
+                self.send(["end"] + reply_path, "proof", {"goal": goal}, token)
+            except (Refused, Duplicate, ConnectionError, OSError):
+                pass
         except Refused as e:
             # Either the handler refused, or the instance refused one of its answers (a
             # broken contract, a linear goal already answered). The asker has been told in
@@ -527,7 +530,7 @@ class Connection:
             try:
                 self.send(["refuse"] + reply_path, "proof",
                           {"goal": goal, "reason": e.reason, "detail": e.detail}, token)
-            except (Refused, ConnectionError, OSError):
+            except (Refused, Duplicate, ConnectionError, OSError):
                 pass
         except (ConnectionError, OSError):
             pass
@@ -535,7 +538,7 @@ class Connection:
             try:
                 self.send(["refuse"] + reply_path, "proof",
                           {"goal": goal, "reason": "handler_error", "detail": type(e).__name__}, token)
-            except (ConnectionError, OSError, Refused):
+            except (ConnectionError, OSError, Refused, Duplicate):
                 pass
         finally:
             with self._state:

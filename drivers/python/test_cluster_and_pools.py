@@ -421,7 +421,113 @@ def main(binary):
                 except graphlang.Refused as e:
                     assert e.reason == "no_quorum", e.reason
 
-        print("cluster replication, spatial modalities, cross-instance subs, pool concurrency & crash-recovery tests passed")
+        # 7. Non-mesh 3-hop sub-spatial routing (`edge1 — relay — leaf`) + spatial authority non-widening!
+        # `edge1` peers ONLY with `relay`; `leaf` peers ONLY with `relay` (`edge1` cannot reach `leaf` directly).
+        chain_ports = [55471, 55472, 55473]
+        chain_roots = [os.path.join(base_dir, name) for name in ("edge1", "relay", "leaf")]
+        for r in chain_roots:
+            os.makedirs(r, exist_ok=True)
+            shutil.copytree(os.path.join(roots[0], ".pudding"), os.path.join(r, ".pudding"), dirs_exist_ok=True)
+        chain_procs = []
+        try:
+            chain_procs.append(start_node(binary, chain_roots[0], chain_ports[0], [chain_ports[1]], quorum=1, place="edge1"))
+            chain_procs.append(start_node(binary, chain_roots[1], chain_ports[1], [chain_ports[0], chain_ports[2]], quorum=1, place="relay"))
+            chain_procs.append(start_node(binary, chain_roots[2], chain_ports[2], [chain_ports[1]], quorum=1, place="leaf"))
+            with (
+                graphlang.connect(chain_ports[0], token) as edge1,
+                graphlang.connect(chain_ports[2], token) as leaf,
+            ):
+                leaf.step("cap").step("ada").step("leaf_public").bind("ok-from-leaf")
+                leaf.step("cap").step("ada").step("leaf_secret").bind("top-secret-leaf")
+                leaf.step("cap").step("ada").step("leaf_sensor").serve(
+                    lambda args, caller: {"from": "leaf", "temp": 19, "caller": caller["login"]}
+                )
+                leaf.step("cap").step("ada").step("leaf_secret_op").serve(
+                    lambda args, caller: "leaked!"
+                )
+                # (a) `edge1` cannot reach `leaf` directly (non-mesh topology)
+                try:
+                    edge1.eval_modal(
+                        graphlang.box(graphlang.ref("ada", "leaf_sensor"), mode="structural", place={"at": "leaf"}),
+                        mode="structural",
+                    )
+                    raise AssertionError("edge1 reached non-peer leaf directly!")
+                except graphlang.Refused as e:
+                    assert e.reason == "unknown_place", e.reason
+
+                # (b) Multi-hop route `{"at": ["relay", "leaf"]}` reaches `leaf` through `relay`!
+                hop_res = edge1.eval_modal(
+                    graphlang.box(graphlang.ref("ada", "leaf_sensor"), mode="structural", place={"at": ["relay", "leaf"]}),
+                    mode="structural",
+                )
+                assert hop_res == {"status": "terminated", "values": [{"from": "leaf", "temp": 19, "caller": "ada"}]}, hop_res
+
+                # (c) Equivalent nested sub-spatial box `@relay (@leaf ...)` also succeeds!
+                nested_res = edge1.eval_modal(
+                    graphlang.box(
+                        graphlang.box(graphlang.ref("ada", "leaf_sensor"), mode="structural", place={"at": "leaf"}),
+                        mode="structural",
+                        place={"at": "relay"},
+                    ),
+                    mode="structural",
+                )
+                assert nested_res == {"status": "terminated", "values": [{"from": "leaf", "temp": 19, "caller": "ada"}]}, nested_res
+
+                # (d) Spatial authority non-widening (`Mesh/Judge.spatial_transport_no_widening`):
+                # Delegate a key on `edge1` whose caveats allow ONLY `cap/eval`, `cap/ada/leaf_public`,
+                # and `cap/ada/leaf_sensor` (NOT `leaf_secret` or `leaf_secret_op`).
+                hop_key = graphlang.Key.generate(os.path.join(base_dir, "hop_key"))
+                hop_chain = edge1.delegate(
+                    hop_key.public,
+                    [
+                        {"path": ["cap", "eval"]},
+                        {"path": ["cap", "ada", "leaf_public"]},
+                        {"path": ["cap", "ada", "leaf_sensor"]},
+                    ],
+                    seconds=3600,
+                )
+                with graphlang.signed(chain_ports[0], hop_chain, hop_key) as scoped_edge:
+                    # Allowed across 2 hops!
+                    ok_pub = scoped_edge.eval_modal(
+                        {
+                            "pub": graphlang.box(graphlang.ref("ada", "leaf_public"), place={"at": ["relay", "leaf"]}),
+                            "sen": graphlang.box(graphlang.ref("ada", "leaf_sensor"), place={"at": ["relay", "leaf"]}),
+                        },
+                        mode="structural",
+                    )
+                    assert ok_pub == {
+                        "status": "terminated",
+                        "values": [{"pub": "ok-from-leaf", "sen": {"from": "leaf", "temp": 19, "caller": "ada"}}],
+                    }, ok_pub
+
+                    # Secret variable on `leaf` MUST remain hidden (no authority widening across hops!)
+                    try:
+                        scoped_edge.eval_modal(
+                            graphlang.box(graphlang.ref("ada", "leaf_secret"), place={"at": ["relay", "leaf"]}),
+                            mode="structural",
+                        )
+                        raise AssertionError("delegated caveat widened across spatial hop to read leaf_secret!")
+                    except graphlang.Refused as e:
+                        assert e.reason in ("unbound", "forbidden"), e.reason
+
+                    # Secret handler on `leaf` MUST remain unreachable (no authority widening across hops!)
+                    try:
+                        scoped_edge.eval_modal(
+                            graphlang.box(graphlang.ref("ada", "leaf_secret_op"), place={"at": ["relay", "leaf"]}),
+                            mode="structural",
+                        )
+                        raise AssertionError("delegated caveat widened across spatial hop to invoke leaf_secret_op!")
+                    except graphlang.Refused as e:
+                        assert e.reason in ("unbound", "forbidden"), e.reason
+        finally:
+            for p in chain_procs:
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+
+        print("cluster replication, spatial modalities, multi-hop routes, authority non-widening, pool concurrency & crash-recovery tests passed")
     finally:
         for p in procs:
             if p is not None:
