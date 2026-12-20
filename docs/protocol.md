@@ -261,8 +261,7 @@ handle on the answers, and consuming a handle on a linear path.
   sent with `auth: null` and a body of `{"login", "password"}`; the writer of such a message
   is the login name. `cap/session` answers who a token is. `revoke` ends a session.
 - Section 5: every operation. A scope is one key: `["store", "notes/x"]`. A fetch walks
-  keys down from a commit (`{"commit": id}` in the body, the head if absent); a key is an
-  atom's text, or `kind:text` where the text alone is ambiguous.
+  keys down from a commit (`{"commit": id}` in the body, the head if absent); a key is text.
 - Replies: each message is answered on its connection by zero or more `answer` envelopes,
   then one `end` or `refuse`, each with the message's hash as `goal`. A duplicate is
   answered by `end` with `"duplicate": true`. A divergence is answered by `refuse` with

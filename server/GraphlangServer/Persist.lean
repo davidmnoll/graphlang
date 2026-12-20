@@ -18,8 +18,8 @@ open Lean Graphlang.Mesh PuddingDB PuddingDB.Log
 open Fos.Core.Finite (FNode)
 
 /-- Where an instance keeps what it serves, and what it keeps for itself. -/
-def storePath (root : System.FilePath) : System.FilePath := root / ".graphlang" / "store.graph"
-def ownPath (root : System.FilePath) : System.FilePath := root / ".graphlang" / "own.graph"
+def storePath (root : System.FilePath) : System.FilePath := root / ("." ++ projectName) / "store.graph"
+def ownPath (root : System.FilePath) : System.FilePath := root / ("." ++ projectName) / "own.graph"
 
 /-- What a name holds, as the query languages see it: a record, and its layout if it has one. -/
 def ofTarget (t : Repo.Target) : FNode :=

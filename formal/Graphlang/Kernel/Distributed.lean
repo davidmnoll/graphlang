@@ -711,7 +711,6 @@ theorem multi_round_agreement_safety {n : Nat}
 
 Storage-agnostic lazy lookup over handle-addressed graphs (`H → Option (List (H × H))`):
 FOS's kernel determines the semantics, and concrete storage backends implement them.
-See `FosStorage.lean` for lawful lenses, bounded-memory access, and interchangeable codecs.
 -/
 
 abbrev Cid := Nat

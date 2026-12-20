@@ -290,7 +290,7 @@ private def Node.ofTriples (head : Object) (rest : Array (Predicate × Ref)) : E
 def Store.load (path : System.FilePath) : IO Store := do
   let lines ← IO.FS.lines path
   if lines[0]? == some "PUDDING-DB 1" || lines[0]? == some "PUDDING-DB 2" then
-    throw (IO.userError s!"{path} uses an older format, which this version cannot read. Move it aside, then run `pudding import` to rebuild pages from their sources.")
+    throw (IO.userError s!"{path} uses an older format, which this version cannot read.")
   unless lines[0]? == some header do throw (IO.userError "invalid Pudding DB header or version")
   let mut s := Store.empty
   let mut pending : Option (Object × Array (Predicate × Ref)) := none

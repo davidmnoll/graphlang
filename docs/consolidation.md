@@ -31,7 +31,7 @@ The term model is the same in fos and graphlang, so the fos kernel is graphlang'
 | Computable evaluator, traces, budgets | `Kernel/Finite`, `Kernel/Semantics` | proved (from fos) |
 | Receipts, escrow, quorums, delegation trees with quotas | `Kernel/Distributed` | proved (from fos) |
 | Values, schemas, matching | `Store/Value`, `Store/Correctness` | proved (from pudding) |
-| Records, lenses, rules and queries over them | `Store/Value`, `Store/Rule`, `Store/Fixpoint`, `Store/Load` | proved (from pudding); the store they came with is removed |
+| Records, lenses, rules and queries over them | `Store/Value`, `Store/Rule`, `Store/Fixpoint`, `Store/Load` | proved (from pudding) |
 | Datalog meaning and solver | `Store/Fixpoint` | proved (from pudding) |
 | Text CRDT | `Sync/Text` | proved (from pudding) |
 | Streams, replay | `Mesh/Stream` | proved (new) |
@@ -57,8 +57,9 @@ graphlang is the store. Pudding's store was the most developed of the three and 
 same shape as the kernel underneath (a node is a list of pairs of links), so its engine is
 now [`engine/`](../engine/README.md) and its proofs are `formal/Graphlang/Store`. The store
 is optional: it is the default thing serving `store/`, `commit/`, `sub/` and `node/`, and
-an instance can attach something else there or nothing. Documents read through a parser and
-printer are a second backend ([`formats/`](../formats/README.md)). PostgreSQL is planned as
+an instance can attach something else there or nothing. Documents are read through a parser
+and printer ([`formats/`](../formats/README.md)) and kept in step with a scope by a
+capability module. PostgreSQL is planned as
 a capability module and not started. The evaluator alone is also built as WebAssembly
 ([`wasm/`](../wasm/README.md)).
 
@@ -76,14 +77,11 @@ Three things to settle:
   `Mesh/Stored.setNodeOf`, collapsing exact duplicate `(Stored × Stored)` rows while
   proving collision safety (`setNodeOf_mem_links`) and matching `setHash` under
   collision-free hashing (`setNodeOf_hash_eq_setHash`).
-- **Sidecar metadata collapsed into atomic store commits (2026-12-19).** `.graphlang/chains.json`,
-  `.graphlang/delegations.json`, and `.graphlang/transactions.json` are no longer written.
-  Main-store commits (`commit/`, `cap/transaction`, `cap/transaction/close`, durable variable/pool
-  writes) atomically bundle the updated `graphlang.chains` head in the same `Repo.commit` via
-  `History.publish` `extraMoves`, closing the crash-before-persist double-execution window.
-  Non-head-advancing metadata (`graphlang.delegations`, `graphlang.transactions`, and chain heads
-  for non-committing durable messages) is committed to an internal sorted-set Merkle store
-  (`.pudding/meta`), with read-only fallback for legacy `.graphlang/*.json` files.
+- **Nothing is kept beside the nodes.** Chain heads, delegations, open transactions and
+  their journals are nodes in scopes (`graphlang.chains`, `graphlang.delegations`,
+  `graphlang.transactions`, `graphlang.journals`), kept through the capability to persist
+  like everything else. The chain head of a message that changes something is written in
+  the same commit as what the message writes, so a message resent after a restart is absorbed.
 - **Live capabilities queryable alongside stored scopes (2026-12-19).** `store/<scope>` queries
   (`type`, `sql`, `datalog`) accept `"includeLive": true` to project visible live session
   capabilities into `Capability.mk` values via `View.extend` (so a single Datalog/SQL query can
@@ -100,7 +98,7 @@ Three things to settle:
   - Cross-replica pool/variable mutations verify canonical `expectFacts` under atomic `replTurn`
     locks held until `inst.facts` updates, verified under multi-customer concurrent booking races
     and minority partition `no_quorum` tests (`drivers/python/test_cluster_and_pools.py`).
-- **The kernel has no store.** fos's store class (`Kernel/Storage`) is gone. To persist is a
+- **The kernel has no store.** To persist is a
   capability (`Mesh/Persist`), answered by a graph of nodes (`GraphlangEngine/Graph`).
 - **Consensus and groups (joined 2026-12-19).** `Mesh/Group` states groups as `Source` nodes
   and proves one generalized threshold quorum theorem (`group_quorum_agreement`), deriving
@@ -125,15 +123,9 @@ How each application would use these is in [`integration.md`](./integration.md).
 
 ## What is not done
 
-**The new layer is not yet stated over kernel nodes.** `Mesh` modules are proved over
-abstract types and lists. Only `Bridge` touches the kernel. Stating streams, grants, chains
-and modalities as kernel rows, and proving those encodings agree with the models here, is
-the main remaining formal work.
-
 **Nothing coinductive existed to reuse beyond the fos observation model.** pudding and
-robo1 have no stream types; robo1 rejects loops at publication. `Mesh/Stream` is new. It is
-not yet connected to `ObservationModel` (`omega`), and fos's productivity/guardedness
-notions were not in its repository.
+robo1 have no stream types; robo1 rejects loops at publication. `Mesh/Stream` is new, and
+fos's productivity/guardedness notions were not in its repository.
 
 **Dependent types are identities, not a type theory.** `Mesh/Contract` covers robo1's
 indexed nominal types. fos has not chosen its type formers, so there is no general
@@ -178,10 +170,9 @@ by a rows-preserving map.
    (`Seg`, `Mesh/Protocol`). The keys a view has walked are the path of its protocol
    handle; a peer answers a fetch with exactly what a view derived from the granted root
    sees (`Mesh/Held`).
-2. *Commits.* A commit is an extension of the source: earlier walks and earlier typings
-   survive it. Shown of pudding's `makeCommit`. A commit is itself a node, with its version
-   and its predecessor one keyed step away, so history is walked with the same handle
-   (removed with the store it was about). pudding edges are read as rows `(child, name)` so the name is the key.
+2. *Versions.* A version is itself a node: its state, the version before it, and who made
+   it and why, so history is walked with the same handle
+   (`engine/GraphlangEngine/Graph`). pudding edges are read as rows `(child, name)` so the name is the key.
 3. *Schemas are types.* pudding's `Schema` and values are read as nodes of one source and
    whatever `Schema.accepts` accepts is a term of the type (`Mesh/Schema`). Sequences need
    nothing new: a sequence type is a type that contains itself.
@@ -189,9 +180,8 @@ by a rows-preserving map.
    is attenuating twice (`accounts/GraphlangAccounts/Tokens`).
 5. *One step relation.* The five rules stated once over any source that can build nodes;
    `FStep` and `HStep` are each exactly it, and every `FStep` is an `HStep` (`Mesh/Step`).
-6. *The row rule in front of the copied code.* `setStore` in front of any fos backend,
-   `setHash` for pudding nodes, equal to pudding's hash when no pair repeats
-   (`Mesh/Stored`).
+6. *The row rule in front of the copied code.* `setHash` for pudding nodes, equal to
+   pudding's hash when no pair repeats (`Mesh/Stored`).
 
 **Running (2026-12-18):** `graphlang-node` (`server/`) speaks the protocol over the engine
 through the proved receiver, and `drivers/python` drives it through handles. Sessions
@@ -234,11 +224,8 @@ case by case (`wasm/test.sh`); it has been run in Node, not yet in a browser.
 - *One direction only* for schemas: typing accepts records with extra fields, `Matches`
   does not.
 - *The engine* reads rows the way `Source.ofModel` does (`engine/GraphlangEngine/Rows`),
-  but nothing proves the log on disk agrees with the model, and it still hashes with
-  `nodeOf` (repeats kept). The instance fixes `opName`, the mapping from protocol tags to
-  the account authority's operation names.
-- *Merge* is pudding's own theorem about its `State`; it is about the same store but is
-  not restated over `Source`.
+  but nothing proves the log on disk agrees with the model. The instance fixes `opName`,
+  the mapping from protocol tags to the account authority's operation names.
 - The reading of a type (sum, product, base) is chosen outside the node, as fos's design
   says. It is not rows in the graph.
 
@@ -247,10 +234,9 @@ older experimental Lean project (Lean 4.23, Mathlib) and is untouched.
 
 ## Suggested order from here
 
-1. Restate `Mesh` over kernel nodes and prove agreement with the current models.
-2. Formalize robo1's `Run` state machine and leases; they are the largest requirement with
+1. Formalize robo1's `Run` state machine and leases; they are the largest requirement with
    no counterpart yet.
-3. Bring pudding's permission proofs across once their dependencies are separated.
-4. Use the Lean → C → Emscripten WebAssembly build (`wasm/`) as the portable runtime first;
+2. Bring pudding's permission proofs across once their dependencies are separated.
+3. Use the Lean → C → Emscripten WebAssembly build (`wasm/`) as the portable runtime first;
    only introduce a separate Rust implementation later if lower-level runtime control is needed.
-5. Only then start moving the applications.
+4. Only then start moving the applications.

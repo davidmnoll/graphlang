@@ -148,7 +148,7 @@ inductive LoginResult where
   | success (user : User) (token : String)
 
 def login (root : System.FilePath) (name password : String) : IO LoginResult := do
-  unless (← (accountsPath root).pathExists) || (← (legacyPath root).pathExists) do return .denied
+  unless ← (accountsPath root).pathExists do return .denied
   if password.utf8ByteSize > 1024 || name.utf8ByteSize > 64 then return .denied
   withSiteWriter root do
     let s ← load root

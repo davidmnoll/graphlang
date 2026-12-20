@@ -7,7 +7,7 @@ import Lean
 /-! The site's accounts and groups, and the permissions they give. This module needs no cryptography, so
 the rest of Pudding can take permissions without depending on how people sign in (`PuddingCore.Auth`).
 
-The accounts are a database of their own, `.pudding/auth/accounts.pudding`, apart from the site's. Every
+The accounts are a graph of their own, `.pudding/auth/accounts.graph`, apart from the site's. Every
 change to them is a commit whose author and message say what happened, such as a sign-in, a failed one, or
 someone joining a group, so its history is the record of who did what. It keeps no secrets: a session is
 kept as the hash of its ID, and password verifiers and the private halves of signing keys are in
@@ -185,8 +185,6 @@ def State.prune (s : Pudding.Auth.State) : Pudding.Auth.State :=
 def dir (root : System.FilePath) := root / ".pudding" / "auth"
 def accountsPath (root : System.FilePath) := dir root / "accounts.graph"
 def verifiersPath (root : System.FilePath) := dir root / "verifiers.json"
-/-- Where accounts were kept before they had a database. `pudding migrate` moves them. -/
-def legacyPath (root : System.FilePath) := dir root / "accounts.json"
 
 def randomBytes (count : Nat) : IO ByteArray := do
   let source ← IO.FS.Handle.mk "/dev/urandom" .read
@@ -248,10 +246,7 @@ private def readVerifiers (root : System.FilePath) : IO (Std.HashMap String Keye
 /-- The accounts as they are now. -/
 def load (root : System.FilePath) : IO State := do
   let path := accountsPath root
-  unless ← path.pathExists do
-    if ← (legacyPath root).pathExists then
-      throw (IO.userError s!"{legacyPath root} keeps the accounts in an older way. Run `pudding migrate` to move them into their own database.")
-    return {}
+  unless ← path.pathExists do return {}
   -- The accounts are nodes, kept through the capability to persist. What is asked of them
   -- is written as the store's records, which are data.
   let kept ← Graphlang.Persist.graph path (writable := false)
@@ -332,43 +327,6 @@ def save (root : System.FilePath) (s : State) (author what : String) : IO Unit :
   match ← kept.commit author { base := version.id, message := what, writes } none [] false with
   | .ok _ => return
   | .error _ => throw (IO.userError "could not record a change to the accounts")
-
-/-- The accounts as `accounts.json` kept them. -/
-private def loadLegacy (root : System.FilePath) : IO State := do
-  let text ← IO.FS.readFile (legacyPath root)
-  let .ok (.obj fields) := Lean.Json.parse text | throw (IO.userError "Invalid host account store")
-  -- Account files written before self-registration have no enrollment window.
-  let fields := if fields.contains "registrations" then fields else fields.insert "registrations" (.arr #[])
-  -- Account files written before groups have none.
-  let fields := if fields.contains "groups" then fields else fields.insert "groups" (.arr #[])
-  let fields := if fields.contains "grants" then fields else fields.insert "grants" (.arr #[])
-  let .ok state := fromJson? (Lean.Json.obj fields) | throw (IO.userError "Invalid host account store")
-  return state
-
-/-- Move the accounts from `accounts.json` into their own database, if they are still there. The result is
-read back and compared with the original before the old file is renamed `accounts.json.migrated`. Sessions
-carry over, so nobody is signed out. Returns the number of accounts. -/
-def migrate (root : System.FilePath) : IO (Option Nat) := withSiteWriter root do
-  unless ← (legacyPath root).pathExists do return none
-  if ← (accountsPath root).pathExists then
-    throw (IO.userError s!"Both {legacyPath root} and {accountsPath root} exist. Move one of them aside.")
-  let old ← loadLegacy root
-  let s := { old with sessions := old.sessions.map fun v => { v with id := sessionKey v.id } }
-  try
-    save root s "local:migrate" "Moved the accounts from accounts.json"
-    let back ← load root
-    let same := back.accounts.size == s.accounts.size &&
-      s.accounts.all (fun a => back.accounts.any fun b => b.user == a.user && b.argon2idV1 == a.argon2idV1) &&
-      back.groups.size == s.groups.size && s.groups.all back.groups.contains &&
-      back.sessions.size == s.sessions.size && s.sessions.all back.sessions.contains &&
-      back.failures == s.failures && back.registrations == s.registrations
-    unless same do throw (IO.userError "the moved accounts do not match accounts.json")
-  catch e =>
-    for path in [accountsPath root, (accountsPath root).addExtension "index", verifiersPath root] do
-      if ← path.pathExists then IO.FS.removeFile path
-    throw e
-  IO.FS.rename (legacyPath root) ((legacyPath root).addExtension "migrated")
-  return some s.accounts.size
 
 /-- The namespaces a user may publish into: their own, their groups', and the global one for administrators,
 which is the empty name. -/

@@ -172,7 +172,7 @@ def handle (store : Graphlang.Persist.Handler) (root : System.FilePath) (args : 
   -- Internal chain-head pointers (`graphlang.chains`) stay hidden from unscoped queries.
   let within := (args.getObjValAs? String "within").toOption
   let visible := fun scope => visible scope && within.all (· == scope) &&
-    (scope != "graphlang.chains" || within == some "graphlang.chains")
+    (scope != Graphlang.Persist.ownScope "chains" || within == some (Graphlang.Persist.ownScope "chains"))
   if op == "pointer" then
     let .ok scope := args.getObjValAs? String "scope" | return err "invalid_request"
     let .ok name := args.getObjValAs? String "name" | return err "invalid_request"

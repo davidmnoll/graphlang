@@ -5,7 +5,7 @@ that keeps the original spelling, and prints changed values back with that layou
 Markdown, HTML, YAML, LaTeX and Lean, with CSV and data blocks. Optional; nothing else in
 graphlang depends on it.
 
-Copied from pudding's `core/PuddingCore` on 2026-12-18 with only `import` lines changed.
+Copied from pudding's `core/PuddingCore` on 2026-12-18.
 The copies of `Markdown`, `MarkdownFormat` and `Content` include changes that were not yet
 committed in pudding, and `HtmlFormat` was untracked there, so expect to copy them again.
 MIT, see `LICENSE.pudding`.
@@ -28,5 +28,5 @@ the store and read back, and the module survives being restarted and the instanc
 restarted. Lean files are not offered by the module yet: reading them needs the
 `pudding-lean` helper and a Lean project directory.
 
-`Blog.lean` (untracked in pudding when copied) is here. `Files.lean` is in
+`Files.lean` is in
 [`../server`](../server/README.md) because it needs accounts.

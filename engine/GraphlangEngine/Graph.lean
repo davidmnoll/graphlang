@@ -24,9 +24,10 @@ members, each under a key made of it (`memberKey`).
 
 A commit is made against the version it was written for and lands on another: the current
 version, or the end of a line of commits that the current version has not moved to (an
-open transaction). Each place it writes is merged on its own. If the place has not changed
-since the version the commit was written for, the write stands. If it already holds what
-the commit writes, there is nothing to do. Otherwise the commit is refused as a conflict.
+open transaction). Each place it writes is merged on its own, by `Mesh.Persist.mergeOne`.
+If the place has not changed since the version the commit was written for, the write
+stands. If it already holds what the commit writes, there is nothing to do. Otherwise the
+commit is refused as a conflict.
 -/
 
 namespace Graphlang.Persist
@@ -47,6 +48,16 @@ def memberKey (member : FNode) : FNode := Data.tagged 9 member
 /-- Add a member to a scope's set. -/
 def add (scope : String) (member : FNode) : Write := ⟨⟨scope, memberKey member⟩, some member⟩
 def remove (scope : String) (member : FNode) : Write := ⟨⟨scope, memberKey member⟩, none⟩
+
+/-- The project's name, where something kept or shown has to carry it: the scopes an
+instance keeps for itself, the folder its graphs are in, the author of its own commits.
+It is written here and nowhere else in what runs. -/
+def projectName := "graphlang"
+
+/-- A scope an instance keeps for itself. -/
+def ownScope (name : String) : String := projectName ++ "." ++ name
+
+def isOwnScope (scope : String) : Bool := scope.startsWith (projectName ++ ".")
 
 def emptyId := String.ofList (List.replicate 64 '0')
 
@@ -139,7 +150,7 @@ def Handler.under (h : Handler) (scope : String) : IO (List (String × FNode)) :
 def Handler.keep (h : Handler) (message : String) (writes : List Write) : IO Unit := do
   if writes.isEmpty then return
   let head ← h.head
-  match ← h.commit "graphlang" { base := head.id, message, writes := [] } none writes false with
+  match ← h.commit projectName { base := head.id, message, writes := [] } none writes false with
   | .ok _ => return
   | .error _ => throw (IO.userError "could not keep instance state")
 
@@ -319,10 +330,12 @@ def commit (g : Graph) (author : String) (tx : Transaction) (on : Option String)
     let before := (← g.heldAt base w.place.scope key.hash).map (·.hash)
     let now := (← g.heldAt tip w.place.scope key.hash).map (·.hash)
     let wanted ← w.node.mapM fun n => do return (← g.put n).hash
-    if now == before then
-      unless wanted == now do apply := apply ++ [w]
-    else unless now == wanted do
-      unless clashes.contains w.place.scope do clashes := clashes ++ [w.place.scope]
+    -- Each place is decided on its own, by the rule proved in `Mesh/Persist` (`merge_held`,
+    -- `merge_frame`), over the identities of what the place holds.
+    match Graphlang.Mesh.Persist.mergeOne before now wanted with
+    | .write => apply := apply ++ [w]
+    | .same => pure ()
+    | .clash => unless clashes.contains w.place.scope do clashes := clashes ++ [w.place.scope]
   unless clashes.isEmpty do return .error (.conflict tip.id clashes.toArray)
   if dry then return .ok tip
   let mut more : List Write := []

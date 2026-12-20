@@ -155,11 +155,11 @@ Kept current; remove an item when it is no longer true.
   checked against a contract or given to a pool.
 - **That the graph does what `Mesh/Persist` says is tested, not proved.** A node is stored
   as its rows, each a pair of references, under the hash of those rows, which is its
-  identity (`Mesh/Cid`); there are no literals in what is stored. But the store
-  (`GraphlangEngine/Graph`) is not proved against the capability's laws, and neither is
-  its merge of a commit, place by place. Two definitions it relies on run as faster code
-  than the code proved (`Rows.canon`, `Stored.dedupExactEdges`); the two are compared by
-  test.
+  identity (`Mesh/Cid`); there are no literals in what is stored. How a commit merges is
+  proved over the model (`merge_held`, `merge_frame`), and the store runs that same
+  decision for each place; but that the store's reads and writes are the model's is not
+  proved. Two definitions it relies on run as faster code than the code proved
+  (`Rows.canon`, `Stored.dedupExactEdges`); the two are compared by test.
 - **A scope is one node, written whole.** Each write to a scope stores that scope's rows
   again, as a difference from the last. Space was not the aim; a string of 70,000
   characters takes 3.4 MB.

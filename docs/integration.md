@@ -5,7 +5,7 @@ This describes the intended end state. The first pieces exist: an instance (`ser
 ## What graphlang would ship
 
 - `formal/`: the Lean definitions and proofs. Lean projects depend on it directly.
-- **A driver per language** (Rust in `rs/core`, TypeScript, Python, Lean). A driver is small:
+- **A driver per language** (Rust, TypeScript and Python in `drivers/`, and Lean). A driver is small:
   the envelope, canonical JSON, SHA-256, Ed25519, tokens, chain admission, and a handler
   registry. All drivers are checked against one set of test vectors generated from Lean.
   Whether the TypeScript and Python drivers are written natively or built from the Rust one

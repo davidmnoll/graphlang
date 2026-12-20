@@ -82,14 +82,9 @@ def Index.insert (ix : Index) (h : Hash) (offset : Nat) : IO Unit := do
 
 private def page := 4096
 def dataStart := 3 * page
-/-- Format 6 skips the tree levels at which all keys have the same digit. Format 5 had a node for every
-level, and format 4 placed pointers by the hash of their names. -/
 private def magicBase : UInt64 := 0x5055444400000000
-/-- The format this version writes. A change to how anything is placed or encoded needs a new number, an
-upgrade from the older one in `Upgrade`, and a fixture written by the older program (`tests/fixtures`). -/
+/-- The format this version writes. A change to how a record is encoded needs a new number. -/
 def currentFormat : Nat := 6
-/-- Formats this version can read in order to upgrade them, but not use. -/
-def olderFormats : List Nat := [4, 5]
 private def logMagic : UInt64 := magicBase + currentFormat.toUInt64
 
 /-- The only record that changes. `commit` is 0 before the first commit. -/
@@ -127,8 +122,6 @@ structure Log where
   /-- Set while publishing, and left set if that fails. The file may then hold either version, so
   carrying on could overwrite data that it needs. -/
   private uncertain : IO.Ref Bool
-  /-- The format of the file. Only a log in the current format can be written or queried. -/
-  format : Nat
 
 def Log.tip (log : Log) : IO Tip := do
   if ← log.uncertain.get then throw (IO.userError "a commit may not have finished, so reopen the database")
@@ -399,20 +392,16 @@ private def rebuildIndex (log : Log) (path : System.FilePath) : IO Index := do
 
 /-- Open a log. Writers must hold the database's exclusive lock. Readers need no lock, because nothing
 before the committed length ever changes. -/
-def Log.open (path : System.FilePath) (writable := false) (older := false) : IO Log := do
+def Log.open (path : System.FilePath) (writable := false) : IO Log := do
   if writable && !(← path.pathExists) then create path
   let file ← File.open path writable
   let header ← file.read 0 16
   let magic := if header.size == 16 then getWord header 0 else 0
-  let format := (magic - magicBase).toNat
-  unless magic == logMagic do
-    unless magic ≥ magicBase && olderFormats.contains format do corrupt "this is not a Pudding database"
-    unless older && !writable do
-      throw (IO.userError s!"{path} is in format {format}, and this version uses format {currentFormat}. Run `pudding migrate` to upgrade it.")
+  unless magic == logMagic do corrupt "this is not a log of nodes in the format this version writes"
   let id := getWord header 8
   let tip ← readTip file id
   let log : Log := ⟨file, id, none, ← IO.mkRef tip, ← IO.mkRef .empty, ← IO.mkRef {}, ← IO.mkRef {},
-    ← IO.mkRef {}, ← IO.mkRef {}, ← IO.mkRef false, format⟩
+    ← IO.mkRef {}, ← IO.mkRef {}, ← IO.mkRef false⟩
   unless writable do return log
   let indexPath := path.addExtension "index"
   let index ← match ← openIndex indexPath id tip with

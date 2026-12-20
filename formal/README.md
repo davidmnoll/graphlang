@@ -13,9 +13,9 @@ covers, and what is still missing, are in [`../docs/consolidation.md`](../docs/c
 
 | Directory | What it is | Origin |
 |---|---|---|
-| `Graphlang/Kernel` | Nodes as sets of ordered pairs, the five-rule step relation, bisimulation, scoping and binding, certificates, the computable finite core and evaluator, receipts, escrow, quorums, storage lenses | copied from fos |
+| `Graphlang/Kernel` | Nodes as sets of ordered pairs, the five-rule step relation, bisimulation, scoping and binding, certificates, the computable finite core and evaluator, receipts, escrow, quorums | copied from fos |
 | `Graphlang/Foundations` | fos's experimental foundations, 21 modules: information order, binary carry, tensor, residuation, multiplicity, totality, representation, the higher-order step relation, resources, quotation, binding depth, correlation, scope identity | copied from the fos session's scratch folder |
-| `Graphlang/Store` | Values and schemas, the Merkle store model, versions, commits, three-way merge, loading, certified Datalog fixpoint, lenses and rewrite rules | copied from pudding |
+| `Graphlang/Store` | Values and schemas, the Merkle store model, loading, certified Datalog fixpoint, lenses and rewrite rules | copied from pudding |
 | `Graphlang/Sync` | Text CRDT with its convergence proof | copied from pudding |
 | `Graphlang/Mesh` | Streams, grants, hash chains, goals, handlers and scopes, cross-peer queries, modalities, contracts, the shared protocol, and the link to the kernel | written here |
 
@@ -41,26 +41,31 @@ covers, and what is still missing, are in [`../docs/consolidation.md`](../docs/c
 | `Sources` | Each representation as a source: the graph table, fos's finite node, fos's experimental `RawNode`, pudding's store. `fnodeToRaw`, `typed_fnode_is_typed_raw`: the two fos nodes agree. `ofModel_append`: appending to the store leaves existing rows alone |
 | `View` | Handles on source data. `Derived.reach`: a view stands exactly where its path leads from its root. `typed_step`: stepping by a key the type lists lands on a term of the listed type |
 | `Held` | Protocol handles and views are one handle. `handle_step`: stepping a view by a key steps its protocol handle. `fetch_path`: reading through a view is the protocol's fetch. `serve_iff_view`: a peer answers a fetch with exactly what a view derived from the granted root sees |
-| `Commit` | Commits over the interface. `walk_extend`, `Inhabits.extend`: earlier walks and typings survive any extension. `commit_keeps_walks`, `commit_keeps_types`: pudding's `makeCommit` is one. `commit_is_node`: version and predecessor are one keyed step from a commit |
 | `Schema` | pudding's schemas and values as nodes. `matches_inhabits`, `accepts_inhabits`: matching a schema is inhabiting the type |
 | `Step` | The five rules once, over any source with a builder. `fstep_iff`, `hstep_iff`, `Step.map`, `fstep_hstep` |
-| `Stored` | The row rule in front of the copied code. `setStore_ext`, `setStore_repeat_same_handle`, `setHash_ext`, `setHash_eq_nodeHash` |
+| `Stored` | The row rule in front of the copied code. `setHash_ext`, `setHash_eq_nodeHash`, `setNodeOf_mem_links`, `setNodeOf_hash_eq_setHash` |
 | `Ready` | Readiness over `requires`. `Ready` is inductive, so no capability is ready through a cycle (`not_ready_of_self`). `readyWithin` is the runnable version: sound, monotone in depth, complete for some depth |
 | `Role` | Roles, attachments and patterns. `mayAsk_iff`, `mayState_iff`: a permission always comes from one of the account's own attachments. `mayAsk_none`, `mayAsk_own`, `mayAsk_mono`, `mayAsk_detached`. `mayAsk_spread`, `mayAsk_spread_none`: a role attached to a group is held by exactly its members. `maySee`: nothing is visible by default; `maySee_of_mayAsk`, `maySee_of_mayState`, `maySee_none`, `views_grant_nothing`. `roleReady_iff` |
 | `Effect` | A computation uses capabilities by name and is continued with their answers (`Comp`). A variable is the capability whose handler continues with its value: `bindVar_denote` shows that is substitution. `run_ref`: a name nothing is bound to is a reference error. `bindVar_unused`, `run_closed`. `cell`: writing replaces the value |
 | `Data` | JSON with references, written as nodes. `enc_inj`: no two terms are written as the same node. `ref_steps`, `ref_steps_left`, `ref_steps_right`: the kernel's rules take a reference to a bound variable to its value, wherever it sits. `unbound_no_row` |
 | `Lease` | Pools and leases. `total_deposit`, `total_reserve`, `total_settle`: nothing is created or lost. `reserve_short`, `settle_once`, `settle_frame`, `release_restores` |
 | `Transaction` | Expect-and-write. `run_failed`, `run_written`, `run_untouched`, `no_lost_update`, `run_comm`: independent transactions commute. `put_append`: writes in steps are writes at once. `Change.squash`, `after_squash`, `squash_valid`: commits made in turn, as one |
+| `Canon` | A node's one form: its rows' nodes in their forms, sorted, each once. `canon_ext`, `canon_repeat`, `canon_swap`: order and repeats are not part of a node |
+| `Cid` | A node's identity is the hash of its rows. `cid_ext`. Text and whole numbers in range can be written as literals, which read back as the same node (`ofLiteral_literal?`) |
+| `Read` | The readers and writers of data as nodes, and what a manifest and a pool's value say. `get_obj`, `fields?_obj`, `items?_ofItems`, `enc_obj` |
+| `Box` | A box is a node. `decode?_box`: it reads back as written. `whereTo_stay_iff`: whether it stays where it stands is the place theory's boundary policy |
+| `Journal` | What a transaction's journal holds, as nodes. `dec_enc`, `dec_owed`: an entry, and what is owed for it, read back as the entry |
+| `Compensation` | An abort sorts the journal into what was reversed and what is owed. `unwind_accounts`, `unwind_none`, `repay_once` |
+| `Persist` | To persist is a capability: nodes at places. `held_keep_last`: a place holds what was last written to it. `held_keep_untouched` |
 | `Bridge` | `register_conservative`, `reach_after_register`: registering a handler row preserves every existing step |
 
 ## Provenance of copied files
 
-Only `import` lines were changed. Namespaces are still `Fos.*` and `PuddingDB`, so the files
-can be diffed against their sources.
+Namespaces are still `Fos.*` and `PuddingDB`, so the files can be diffed against their
+sources.
 
 - **fos**, `shared/kernel/Fos*.lean`, working tree on top of commit `178513d`.
-  `FosDistributed.lean` had uncommitted edits and `FosStorage.lean` was untracked when copied
-  (2026-12-18). `FosKernel` → `Kernel/Core`; the others drop the `Fos` prefix.
+  `FosDistributed.lean` had uncommitted edits when copied (2026-12-18). `FosKernel` → `Kernel/Core`; the others drop the `Fos` prefix.
 - **fos experimental modules**, not in the fos repository: copied on 2026-12-18 from the
   scratch folder of the session working on fos
   (`~/.gemini/antigravity-cli/brain/75afd016-…/scratch/lean/Fos*.lean`). `FosX` → `Foundations/X`.

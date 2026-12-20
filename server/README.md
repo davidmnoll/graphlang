@@ -2,9 +2,8 @@
 
 The store's socket service and its executable, and the sync between a directory of
 documents and the store. Copied from pudding (`pudding-db/PuddingDB/Service.lean`,
-`pudding-db/DatabaseMain.lean`, `core/PuddingCore/Files.lean`) with only `import` lines
-changed. `Files.lean` was copied with changes not yet committed in pudding. MIT, see
-`LICENSE.pudding`.
+`pudding-db/DatabaseMain.lean`, `core/PuddingCore/Files.lean`). `Files.lean` was copied
+with changes not yet committed in pudding. MIT, see `LICENSE.pudding`.
 
 ```sh
 lake build                      # builds the `graphlang-db` executable
@@ -23,7 +22,7 @@ Depends on `../accounts` and `../formats`.
 [`docs/protocol.md`](../docs/protocol.md). Each envelope goes through the receiver proved
 in `formal/Graphlang/Mesh/Protocol.lean` (`receive`), compiled as it stands; only a
 delivered message is acted on. Acting on it calls the service above, so account rules,
-limits and commit permissions are pudding's, unchanged.
+limits and commit permissions are the account authority's (`accounts/`).
 
 ```sh
 GRAPHLANG_PASSWORD=… .lake/build/bin/graphlang-node add-admin ada   # in the instance's directory
@@ -91,7 +90,8 @@ an expiry; each is signed by the key the step before named, over the step, the r
 the hash of the step before. The message is signed by the last key (`sig`). Keys and
 signatures are OpenSSH's Ed25519 formats. A proof on `revoke` with `{"id": step}` ends a
 step and everything after it, for the issuing account or anyone holding a chain it is in;
-revocations are kept in `.graphlang/delegations.json`. Caveats are applied to each thing a
+revocations are kept with what the instance keeps for itself, in the scope
+`graphlang.delegations`. Caveats are applied to each thing a
 wide request touches (a list, a feed, an evaluation), not only to the message's path.
 
 **Nothing is visible by default.** A capability can be read, inspected, listed and followed
@@ -162,7 +162,7 @@ instance's own scopes (`graphlang.…`) cannot be written this way.
   refused as `conflict` with what is there now.
 - Open: `cap/transaction/open` answers `{id, base}`. An open transaction is a line of real
   commits starting at the commit it was opened at; the current version does not move to it
-  until it closes (`History.stage` in the engine). A store commit, a variable write or a
+  until it closes (a commit made with `on`, `Handler.commit` in the engine). A store commit, a variable write or a
   one-shot transaction that carries `"in": id` is a commit on that line, checked and merged
   against the end of the line when it is made, so a conflict is reported there and then.
 - Reads that carry `"in"` are ordinary reads at the end of the line: every query language,
@@ -176,8 +176,8 @@ instance's own scopes (`graphlang.…`) cannot be written this way.
   refused as `unresolved`. Then everything that differs between the line's start and end
   becomes one commit.
 - `abort` drops a transaction and anything opened inside it. Open transactions belong to
-  the account that opened them and are kept in the store's metadata, so they
-  survive a restart. The commits of an aborted transaction stay in the log, unreachable.
+  the account that opened them and are kept with what the instance keeps for itself, so
+  they survive a restart. The commits of an aborted transaction stay in the log, unreachable.
 - Effects (`formal/Graphlang/Mesh/Compensation.lean`). An invocation that carries `"in": id`
   is journaled before its handler is asked. A manifest's `undo` is the path of the
   capability that reverses it. On `abort` each journaled effect is reversed, newest first,
@@ -229,8 +229,8 @@ message (`GraphlangServer/Wire.lean`). A connection's first bytes say which.
 
 Not done: messages under a session token are not signed, and a session lasts ten minutes
 (a chain lasts as long as its steps say); subscriptions do not see commits made outside the
-instance; evaluation is limited to eight steps and to JSON without fractions; the capability
+instance; evaluation is limited to eight steps; the capability
 registry is not the registry proved in `Mesh/Handler`. `Service.lean`
 gained one optional request field, `within`, which narrows a read to one scope.
 
-The older `graphlang-db` executable still speaks pudding's own socket operations.
+The `graphlang-db` executable answers the service's own operations over a socket, without the protocol.

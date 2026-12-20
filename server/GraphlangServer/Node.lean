@@ -93,7 +93,7 @@ What version 0 of the instance does, and does not:
   `close` makes one commit of everything that differs between the line's start and its end
   (what `Mesh.Change.squash` describes), on the transaction it was opened in if there is
   one, and otherwise on the store. `abort` drops it and anything opened inside it. Open
-  transactions are kept in the store's metadata.
+  transactions are kept with what the instance keeps for itself.
 - Effects in transactions: an invocation that carries `"in"` is journaled before its
   handler is asked, and a pool reservation that carries `"in"` belongs to the transaction.
   `close` settles each lease the way the transaction said (it must say, once) and drops the
@@ -375,10 +375,10 @@ structure Instance where
 
 Each of these is a node at a place, kept through `inst.kept` and nothing else. -/
 
-def chainsScope := "graphlang.chains"
-def delegationsScope := "graphlang.delegations"
-def txsScope := "graphlang.transactions"
-def journalScope := "graphlang.journals"
+def chainsScope := Persist.ownScope "chains"
+def delegationsScope := Persist.ownScope "delegations"
+def txsScope := Persist.ownScope "transactions"
+def journalScope := Persist.ownScope "journals"
 
 /-- How many hashes a chain remembers. An older resend is then reported as diverged and not
 as a duplicate; neither changes anything. -/
@@ -801,7 +801,7 @@ def Instance.groups (inst : Instance) : IO Groups :=
 
 /-! ### Facts in the store -/
 
-def factsScope := "graphlang.facts"
+def factsScope := Persist.ownScope "facts"
 
 /-- Bound with the instance as its handler. -/
 def Fact.variable (f : Fact) : Bool := f.says.var
@@ -850,7 +850,7 @@ def expected (facts : Std.HashMap String Fact) (ef : Cluster.ExpectFact) : Bool 
   | some f, some n => Canon.same f.value n
   | _, _ => false
 
-/-- Record a replicated entry durably in `metaRoot` for idempotency & peer catchup. -/
+/-- Keep a replicated entry, so that it is made once here and can be given to a peer that missed it. -/
 def Instance.recordRepl (inst : Instance) (entry : Cluster.ReplicationEntry) : IO Unit := do
   let added ← inst.replicated.modifyGet fun s =>
     if s.contains entry.sourceId then (false, s) else (true, s.insert entry.sourceId)
@@ -909,7 +909,7 @@ def Instance.quorumApply (inst : Instance) (entry : Cluster.ReplicationEntry)
   inst.recordRepl entry
   discard <| Cluster.applyPeers inst.cluster entry
 
-/-- Write a fact to the store, or remove it, bundling `cc.moves` atomically in the same commit
+/-- Write a fact to the store, or remove it, with the chain head (`cc.writes`) in the same commit
 and replicating to quorum peers when clustered. Runs `localUpdate` atomically before releasing
 the local `preparedLocks` so no concurrent peer `prepare` can observe stale `inst.facts`. -/
 def Instance.save (inst : Instance) (key : String) (fact : Option Fact) (cc : ChainCommit)
@@ -921,7 +921,7 @@ def Instance.save (inst : Instance) (key : String) (fact : Option Fact) (cc : Ch
     localUpdate
     return .ok ()
   let entry : Cluster.ReplicationEntry := {
-    sourceId, author := "graphlang", message := "capability " ++ key,
+    sourceId, author := Persist.projectName, message := "capability " ++ key,
     writes := [write], chain := cc.writes,
     expectFacts := #[⟨key, prevVal⟩] }
   let prepared ← match ← inst.quorumPrepare entry with
@@ -935,7 +935,7 @@ def Instance.save (inst : Instance) (key : String) (fact : Option Fact) (cc : Ch
     Cluster.abortPeers inst.cluster prepared sourceId
     return .ok ()
   -- Written onto the current version, whatever it is: variables are written one at a time.
-  match ← inst.store.commit "graphlang" { base := head.id, message := "capability " ++ key, writes := [] }
+  match ← inst.store.commit Persist.projectName { base := head.id, message := "capability " ++ key, writes := [] }
       none (write :: cc.writes) false with
   | .ok _ =>
     cc.mark
@@ -1008,7 +1008,7 @@ def Instance.txOf (inst : Instance) (actor : Actor) (body : Lean.Json) : IO (Exc
 
 /-- Make a commit at the end of an open transaction. It is checked and merged against the
 end of the line as any commit is against the current version, so whatever is wrong with it
-is known now. Persists the updated `OpenTx` and `cc.moves` atomically in `metaRoot`. -/
+is known now. The transaction as it now stands is kept with the chain head (`cc.writes`). -/
 def Instance.stage (inst : Instance) (t : OpenTx) (author : String) (tx : Persist.Transaction)
     (cc : ChainCommit) : IO (Except Persist.Rejection OpenTx) := do
   match ← inst.store.commit author tx (some t.tip) [] false with
@@ -1697,7 +1697,7 @@ def Instance.persist (inst : Instance) (actor : Actor) (goalPath : List String) 
   for item in items do
     let (.ok scope, .ok key) := (item.getObjValAs? String "scope", item.getObjValAs? String "key")
       | return ← inst.refuse goalPath goal "invalid_request"
-    if scope.startsWith "graphlang." then return ← inst.refuse goalPath goal "forbidden" "the instance's own scope"
+    if Persist.isOwnScope scope then return ← inst.refuse goalPath goal "forbidden" "the instance's own scope"
     match item.getObjVal? "node" with
     | .error _ => writes := writes ++ [Persist.drop scope key]
     | .ok written =>
@@ -1709,7 +1709,7 @@ def Instance.persist (inst : Instance) (actor : Actor) (goalPath : List String) 
   inst.done goalPath goal (Lean.Json.mkObj [("kept", writes.length)])
 
 /-- All of it, or none of it: what is expected of variables is checked, and if it holds,
-every write, to variables and to the store, goes into one commit (atomically with `cc.moves`). -/
+every write, to variables and to the store, goes into one commit, with the chain head (`cc.writes`). -/
 def Instance.transaction (inst : Instance) (actor : Actor) (goalPath : List String) (goal : String)
     (args : Lean.Json) (cc : ChainCommit) : IO (Array Lean.Json) := do
   let root := inst.root
@@ -1786,12 +1786,12 @@ def Instance.transaction (inst : Instance) (actor : Actor) (goalPath : List Stri
       if varWrites.isEmpty then pure (.ok head, [], none, [])
       else
         let entry : Cluster.ReplicationEntry := {
-          sourceId := goal, author := "graphlang", message := "transaction",
+          sourceId := goal, author := Persist.projectName, message := "transaction",
           writes := varWrites, chain := cc.writes, expectFacts }
         match ← inst.quorumPrepare entry with
         | .error reason => return ← inst.refuse goalPath goal reason
         | .ok prepared =>
-          pure (← inst.store.commit "graphlang" { base := head.id, message := "transaction", writes := [] }
+          pure (← inst.store.commit Persist.projectName { base := head.id, message := "transaction", writes := [] }
             none (varWrites ++ cc.writes) false, [], some entry, prepared)
     | some store =>
       let .ok stx := (store.getObjVal? "transaction").bind Persist.txOfWire
@@ -1996,13 +1996,13 @@ def Instance.transact (inst : Instance) (conn : Conn) (actor : Actor) (goalPath 
   -- The outermost. Variables were checked when they were written; the rest is the account's to commit.
   let places := (Pudding.Auth.placesOf squashed.writes).filter fun (p : Pudding.Auth.Place) => p.scope != factsScope
   let replEntry : Cluster.ReplicationEntry := {
-    sourceId := goal, author := if places.isEmpty then "graphlang" else actor.login,
+    sourceId := goal, author := if places.isEmpty then Persist.projectName else actor.login,
     message := squashed.message, writes := squashed.writes, chain := cc.writes }
   let prepared ← match ← inst.quorumPrepare replEntry with
     | .error reason => return ← inst.refuse goalPath goal reason
     | .ok ps => pure ps
   let result ← if places.isEmpty then
-      pure (some (← store.commit "graphlang" squashed none cc.writes false))
+      pure (some (← store.commit Persist.projectName squashed none cc.writes false))
     else Pudding.Auth.reading root fun _ c => do
       match c.commitTo? actor.id actor.principal.limits places with
       | none => return none
@@ -2883,7 +2883,7 @@ def serve (port : UInt16) (root : System.FilePath) : IO Unit := Async.block do
       inst.discoverPeers
       inst.catchUpFromPeers
   let next ← IO.mkRef 0
-  IO.println s!"graphlang instance listening on {← listener.getSockName}"
+  IO.println s!"instance listening on {← listener.getSockName}"
   (← IO.getStdout).flush
   repeat
     await (← slots.acquire)
@@ -2909,7 +2909,7 @@ def serve (port : UInt16) (root : System.FilePath) : IO Unit := Async.block do
         -- A connection that simply ended is not worth a line; anything else is.
         let said := toString e
         unless said == "closed" || said == "idle timeout" || (said.splitOn "connection").length > 1 do
-          IO.eprintln s!"graphlang: a connection was dropped: {e}"
+          IO.eprintln s!"a connection was dropped: {e}"
       finally
         inst.closed conn
         discard <| (conn.out.close).toBaseIO

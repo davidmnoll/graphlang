@@ -75,7 +75,7 @@ instance : FromJson ReplicationEntry where
 
 Each entry is kept as a node, so that it can be made again on a peer that missed it. -/
 
-def replScope := "graphlang.repl"
+def replScope := Persist.ownScope "repl"
 
 private def padSeq (n : Nat) : String :=
   let s := toString n

@@ -302,7 +302,11 @@ export class Connection {
           const deadline = Date.now() + timeout;
           for (;;) {
             if (!queue.length) {
-              await Promise.race([new Promise<void>((r) => (wake = r)), sleep(Math.max(0, deadline - Date.now()))]);
+              // The timer is cleared once an answer comes, so it does not keep the process alive.
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              await Promise.race([new Promise<void>((r) => (wake = r)),
+                new Promise<void>((r) => (timer = setTimeout(r, Math.max(0, deadline - Date.now()))))]);
+              clearTimeout(timer);
               wake = null;
               if (!queue.length) throw new Error(`no answer on ${path.join("/")}`);
             }

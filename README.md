@@ -13,9 +13,18 @@ Avenues I'm trying to explore:
 - using 2-adics/infinite bitstrings and operations as a model for a coinductive language
 - using operations such as geometric product for evaluation mechanism to provide clear geometric interpretation of computation
 
-## Shared semantics for fos, pudding and robo1
+## What is here now
 
-graphlang is becoming the common core for three applications that share one architecture:
-peers exchanging nodes through granted capabilities, handlers and streams. The Lean
-formalization is in [`formal/`](./formal/README.md) and the plan and current gaps are in
-[`docs/consolidation.md`](./docs/consolidation.md).
+A capability mesh runtime derived from a small core, with its proofs.
+
+- [`formal/`](./formal/README.md): the kernel (nodes as sets of rows, a five-rule step
+  relation) and what is proved over it.
+- [`engine/`](./engine/README.md): the graph of nodes that answers the capability to persist.
+- [`accounts/`](./accounts/README.md): who may do what.
+- [`server/`](./server/README.md): an instance that speaks [the protocol](./docs/protocol.md).
+- [`drivers/`](./drivers): Python, TypeScript and Rust clients. [`wasm/`](./wasm/README.md):
+  the evaluator in a browser.
+- [`docs/modalities.md`](./docs/modalities.md): what is intended, and where the code is
+  short of it.
+
+`py/`, `cpp/`, `js/` and `prove/` are the earlier experiments described above.
