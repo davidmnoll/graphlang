@@ -1,5 +1,8 @@
 import Lean.Data.Json
 import Graphlang.Mesh.Data
+import Graphlang.Mesh.Box
+import Graphlang.Mesh.Read
+import Graphlang.Mesh.Cid
 
 /-!
 # Evaluation
@@ -8,131 +11,223 @@ Terms arrive as JSON and are evaluated as nodes, by fos's evaluator and nothing 
 (`evalTerminalValues` in `Graphlang.Kernel.Finite`, proved sound and complete for its five
 step rules). This file is only the translation in and out.
 
-A term is JSON, with two extra forms:
+There is one way a JSON value is a node (`Mesh/Data`): an object is a row `(value, key)`
+for each field, a list a row `(item, position)` for each item, and anything else a single
+row under its kind. `read` writes it with the writers of `Mesh/Read`, which are proved to
+be `Data.enc`, and `written` reads it back with that file's readers.
+
+On the wire a term has four more forms, which are notation and not other nodes:
 
 - `{"ref": ["a", "b"]}` is a reference to the capability at that path;
 - `{"rows": [[left, right], …]}` is a node given directly by its rows;
-- `{"quote": x}` is `x` taken literally, for data that happens to look like the two above.
-
-JSON is written as nodes by `Mesh.Data.enc`, which is proved injective. Fractional numbers
-have no encoding and are refused.
+- `{"box": {"mode", "place", "linear", "affine", "fuel", "term"}}` is a box (`Mesh/Box`);
+- `{"quote": x}` is `x` taken literally, for data that happens to look like one of these.
 -/
 
 namespace Graphlang.Eval
 open Lean Fos.Core.Finite Graphlang.Mesh
 
-mutual
-  partial def termOf : Lean.Json → Except String Data.Term
-    | .null => pure .null
-    | .bool b => pure (.bool b)
-    | .num n => if n.exponent == 0 then pure (.int n.mantissa) else throw "fractional numbers cannot be evaluated"
-    | .str s => pure (.str s)
-    | .arr xs => return .arr (← itemsOf xs.toList)
-    | .obj kvs =>
-      match kvs.toList with
-      | [("ref", path)] => do
-        let .ok (p : List String) := fromJson? path | throw "a reference is a list of strings"
-        return .ref p
-      | [("quote", inner)] => quoted inner
-      | fields => return .obj (← fieldsOf fields)
-  partial def itemsOf : List Lean.Json → Except String Data.TermList
-    | [] => pure .nil
-    | x :: xs => return .cons (← termOf x) (← itemsOf xs)
-  partial def fieldsOf : List (String × Lean.Json) → Except String Data.TermFields
-    | [] => pure .nil
-    | (k, v) :: rest => return .cons k (← termOf v) (← fieldsOf rest)
-  /-- JSON taken literally: nothing inside it is a reference. -/
-  partial def quoted : Lean.Json → Except String Data.Term
-    | .arr xs => return .arr (← xs.toList.foldrM (fun x acc => return .cons (← quoted x) acc) .nil)
-    | .obj kvs => return .obj (← kvs.toList.foldrM (fun (k, v) acc => return .cons k (← quoted v) acc) .nil)
-    | .num n => if n.exponent == 0 then pure (.int n.mantissa) else throw "fractional numbers cannot be evaluated"
-    | .null => pure .null
-    | .bool b => pure (.bool b)
-    | .str s => pure (.str s)
-end
+/-! ### What a box says, as written on the wire -/
 
-/-- A term as a node. -/
-partial def nodeOf : Lean.Json → Except String FNode
-  | j@(.obj kvs) =>
-    match kvs.toList with
+def parseEvalMode : String → Except String EvalMode
+  | "opaque" => pure .opaqueLookup
+  | "structural" => pure .structural
+  | "workspace" => pure (.workspace 1)
+  | other => throw s!"unknown evaluation mode: {other}"
+
+def evalModeName : EvalMode → String
+  | .opaqueLookup => "opaque"
+  | .structural => "structural"
+  | .workspace _ => "workspace"
+
+/-- A place. A string is one place's name, whatever characters it has; a route is a list of
+names. Each name becomes a node, and is not looked into again. -/
+def placeOf : Lean.Json → Except String Box.Place
+  | .str "mobile" => pure .mobile
+  | .str "local" => pure (.atPath [])
+  | j@(.obj _) =>
+    if let .ok name := j.getObjValAs? String "at" then
+      if name.isEmpty then throw "place 'at' must be a non-empty place name or a list of them"
+      else pure (.atPath [Data.encStr name])
+    else if let .ok hops := j.getObjValAs? (List String) "at" then
+      if hops.isEmpty || hops.any String.isEmpty then
+        throw "place 'at' path must be a non-empty list of non-empty place names"
+      else pure (.atPath (hops.map Data.encStr))
+    else if let .ok k := j.getObjValAs? Nat "quorum" then
+      if k == 0 then throw "place 'quorum' threshold must be at least 1"
+      else pure (.quorum [] k)
+    else
+      throw "invalid place (expected \"mobile\", \"local\", {\"at\": name | [names…]}, or {\"quorum\": k})"
+  | _ => throw "invalid place (expected \"mobile\", \"local\", {\"at\": name | [names…]}, or {\"quorum\": k})"
+
+def specOf (j : Lean.Json) : Except String Box.Spec := do
+  let mode ← match j.getObjVal? "mode" with
+    | .error _ | .ok .null => pure none
+    | .ok (.str s) => some <$> parseEvalMode s
+    | .ok _ => throw "box mode must be a string (opaque, structural, or workspace)"
+  let place ← match j.getObjVal? "place" with
+    | .error _ | .ok .null => pure none
+    | .ok p => some <$> placeOf p
+  let names := fun (key : String) => match j.getObjVal? key with
+    | .error _ | .ok .null => pure []
+    | .ok v =>
+      match (fromJson? v : Except String (List (List String))) with
+      | .ok paths => pure (paths.map Data.name)
+      | .error _ => throw s!"box {key} must be a list of paths"
+  return { mode, place, linear := ← names "linear", affine := ← names "affine",
+           fuel := (j.getObjValAs? Nat "fuel").toOption }
+
+/-- How much of the wire's notation is read. -/
+inductive Notation where
+  /-- A term: references, rows, boxes and quotes. -/
+  | term
+  /-- A node given by its rows, as a type is: rows and quotes. Nothing is looked up. -/
+  | rows
+  /-- Data: every JSON value is itself. -/
+  | data
+  deriving DecidableEq
+
+/-- A JSON value as a node. -/
+partial def read (how : Notation) : Lean.Json → Except String FNode
+  | .null => pure Read.null
+  | .bool b => pure (Read.ofBool b)
+  | .num n => pure (if n.exponent == 0 then Read.ofInt n.mantissa else Read.ofFrac n.mantissa n.exponent)
+  | .str s => pure (Read.ofStr s)
+  | .arr xs => return Read.ofItems (← xs.toList.mapM (read how))
+  | .obj kvs =>
+    let fields := kvs.toList
+    let plain : Except String FNode := do
+      return Read.obj (← fields.mapM fun (k, v) => return (k, ← read how v))
+    if how == .data then plain else
+    match fields with
+    | [("quote", inner)] => read .data inner
     | [("rows", .arr rows)] => do
       let pairs ← rows.toList.mapM fun row =>
         match row with
-        | .arr #[l, r] => return (← nodeOf l, ← nodeOf r)
+        | .arr #[l, r] => return (← read how l, ← read how r)
         | _ => throw "a row is a pair"
       return ofFRows pairs
-    | _ => return Data.enc (← termOf j)
-  | j => return Data.enc (← termOf j)
+    | [("unit", .bool true)] => if how == .rows then pure fOne else plain
+    | [("ref", path)] =>
+      if how == .term then do
+        let .ok (p : List String) := fromJson? path | throw "a reference is a list of strings"
+        return Data.name p
+      else plain
+    | [("box", said)] =>
+      if how == .term then
+        return Box.box (← specOf said) (← read .term ((said.getObjVal? "term").toOption.getD .null))
+      else plain
+    | _ => plain
+
+/-- A term as a node, in its one form (`Mesh/Canon`). -/
+def nodeOf (j : Lean.Json) : Except String FNode := Canon.canon <$> read .term j
 
 /-- Data as a node, with nothing in it read as a reference. -/
-def dataNode (j : Lean.Json) : Except String FNode := return Data.enc (← quoted j)
+def dataNode (j : Lean.Json) : Except String FNode := Canon.canon <$> read .data j
+
+/-- A node given by its rows, as a type is. -/
+def rowsNode (j : Lean.Json) : Except String FNode := Canon.canon <$> read .rows j
+
+/-- The same, as what it is: every JSON value has a node. -/
+def data (j : Lean.Json) : FNode := (dataNode j).toOption.getD Read.null
 
 /-! ### Reading nodes back -/
 
-def listOf? : Nat → FNode → Option (List FNode)
-  | 0, _ => none
-  | fuel + 1, n =>
-    match fRows n with
-    | [] => some []
-    | [(x, rest)] => (listOf? fuel rest).map (x :: ·)
-    | _ => none
+def strOf? (n : FNode) : Option String := Read.decStr n
 
-def bitOf? (n : FNode) : Option Bool :=
-  if n = fZero then some false else if n = fOne then some true else none
+def pathOf? (n : FNode) : Option (List String) := (Data.decList n).bind (Read.decAll Read.decStr)
 
-def natOf? (n : FNode) : Option Nat := do
-  let bits ← (← listOf? 4096 n).mapM bitOf?
-  return Data.ofBits bits
-
-def strOf? (n : FNode) : Option String := do
-  let codes ← (← listOf? 1000000 n).mapM natOf?
-  return String.ofList (codes.map Char.ofNat)
-
-def pathOf? (n : FNode) : Option (List String) := do (← listOf? 4096 n).mapM strOf?
-
-/-- A node as the JSON it was written from, if it was. -/
-partial def jsonOf? (n : FNode) : Option Lean.Json := do
-  let [(tag, payload)] := fRows n | none
-  match ← decodeFIndex tag with
-  | 0 => if payload = fZero then some .null else none
-  | 1 => (bitOf? payload).map .bool
-  | 2 =>
-    let [(sign, size)] := fRows payload | none
-    let negative ← bitOf? sign
-    let size ← natOf? size
-    some (.num ⟨if negative then -(size : Int) else size, 0⟩)
-  | 3 => (strOf? payload).map .str
-  | 4 => do
-    let items ← (← listOf? 1000000 payload).mapM jsonOf?
-    some (.arr items.toArray)
-  | 5 => do
-    let fields ← (← listOf? 1000000 payload).mapM fun f => do
-      let [(k, v)] := fRows f | none
-      some (← strOf? k, ← jsonOf? v)
-    -- Data that looks like one of the special forms is shown quoted, so it reads back as data.
-    if fields.length == 1 && ["ref", "rows", "quote", "box"].contains (fields.map (·.1)).head! then
-      some (Lean.Json.mkObj [("quote", Lean.Json.mkObj fields)])
-    else some (Lean.Json.mkObj fields)
-  | 6 => do some (Lean.Json.mkObj [("ref", toJson (← pathOf? payload))])
+/-- A scalar's kind and payload. -/
+def scalar? (n : FNode) : Option (Nat × FNode) :=
+  match fRows n with
+  | [(payload, key)] => (Data.kindOf? key).map (·, payload)
   | _ => none
 
-/-- A node as JSON: the value it encodes if reading it back gives the same node, and
-otherwise its rows. So what is shown is never a guess. -/
+/-- The path a reference node names. -/
+def refPath? (n : FNode) : Option (List String) :=
+  match scalar? n with
+  | some (6, payload) => pathOf? payload
+  | _ => none
+
+/-- A decimal number, from its payload. -/
+def fracOf? (payload : FNode) : Option Lean.Json := do
+  let [(mantissa, exponent)] := fRows payload | none
+  some (.num ⟨← Read.decInt mantissa, ← Read.decNat exponent⟩)
+
+/-- The fields that are notation when they stand alone in an object. -/
+def special : List String := ["ref", "rows", "quote", "box"]
+
+/-- A node as the JSON `read` makes it from, in the same notation. None if there is none. -/
+partial def written (how : Notation) (n : FNode) : Option Lean.Json :=
+  match scalar? n with
+  | some (0, p) => if p = fZero then some .null else none
+  | some (1, p) => (Data.decBit p).map .bool
+  | some (2, p) => (Read.decInt p).map fun i => .num ⟨i, 0⟩
+  | some (3, p) => (Read.decStr p).map .str
+  | some (4, p) => if p = fZero then some (.arr #[]) else none
+  | some (6, p) => do
+    guard (how == .term)
+    some (Lean.Json.mkObj [("ref", toJson (← pathOf? p))])
+  | some (7, p) => do
+    guard (how == .term)
+    let [(said, body)] := fRows p | none
+    let spec ← Box.decSpec said
+    let place ← match spec.place with
+      | none => some []
+      | some .mobile => some [("place", ("mobile" : Lean.Json))]
+      | some (.atPath []) => some [("place", ("local" : Lean.Json))]
+      | some (.atPath hops) => do some [("place", Lean.Json.mkObj [("at", toJson (← hops.mapM strOf?))])]
+      | some (.quorum _ k) => some [("place", Lean.Json.mkObj [("quorum", k)])]
+    let linear ← spec.linear.mapM refPath?
+    let affine ← spec.affine.mapM refPath?
+    some (Lean.Json.mkObj [("box", Lean.Json.mkObj (
+      (spec.mode.map fun m => [("mode", (evalModeName m : Lean.Json))]).getD [] ++ place ++
+      (if linear.isEmpty then [] else [("linear", toJson linear)]) ++
+      (if affine.isEmpty then [] else [("affine", toJson affine)]) ++
+      (spec.fuel.map fun f => [("fuel", (f : Lean.Json))]).getD [] ++
+      [("term", ← written how body)]))])
+  | some (8, p) => fracOf? p
+  | some _ => none
+  | none =>
+    match Read.items? n with
+    | some items => do some (.arr (← items.mapM (written how)).toArray)
+    | none => do
+      let fields ← (← Read.fields? n).mapM fun (k, v) => return (k, ← written how v)
+      -- Data that looks like notation is shown quoted, so it reads back as data.
+      if how != .data && fields.length == 1 && special.contains (fields.map (·.1)).head! then
+        some (Lean.Json.mkObj [("quote", Lean.Json.mkObj fields)])
+      else some (Lean.Json.mkObj fields)
+
+/-- A node as JSON: the term it is written from if reading that back gives the same node,
+and otherwise its rows. So what is shown is never a guess. The same node means the same
+rows, in whatever order they are held. -/
 partial def show_ (n : FNode) : Lean.Json :=
-  match jsonOf? n with
+  match written .term n with
   | some j =>
     match nodeOf j with
-    | .ok m => if m = n then j else rows
+    | .ok m => if m = Canon.canon n then j else rows
     | .error _ => rows
   | none => rows
 where rows := Lean.Json.mkObj [("rows", Lean.Json.arr ((fRows n).map fun (l, r) => Lean.Json.arr #[show_ l, show_ r]).toArray)]
 
-/-- Every reference left anywhere in a node. -/
+/-- Data as JSON. A node that is not data is shown as a term is. -/
+def dataJson (n : FNode) : Lean.Json :=
+  match written .data n with
+  | some j => if data j = Canon.canon n then j else show_ n
+  | none => show_ n
+
+/-- The kinds with nothing in them to evaluate: numbers, text, references. -/
+def inert (kind : Nat) : Bool := [0, 1, 2, 3, 4, 6, 8].contains kind
+
+/-- Every reference left anywhere in a node. Of a box, those in the term inside it. -/
 partial def refsIn (n : FNode) : List (List String) :=
-  let here := match fRows n with
-    | [(tag, payload)] => if decodeFIndex tag == some 6 then (pathOf? payload).toList else []
-    | _ => []
-  if here.isEmpty then (fRows n).flatMap fun (l, r) => refsIn l ++ refsIn r else here
+  match Box.decode? n with
+  | some (_, body) => refsIn body
+  | none =>
+    match scalar? n with
+    | some (6, payload) => (pathOf? payload).toList
+    | some (kind, payload) => if inert kind then [] else refsIn payload
+    | none => (fRows n).flatMap fun (l, r) => refsIn l ++ refsIn r
 
 /-- The most steps one evaluation may take. fos's evaluator explores every order in which
 steps can be taken, so this has to stay small. -/
@@ -156,12 +251,18 @@ def slotOfPath (path : List String) : FNode :=
   | some (_, s) => s
   | none => n
 
+/-- The slot of a name node. -/
+def slotOfName (name : FNode) : FNode :=
+  match decodeVarSlot name with
+  | some (_, s) => s
+  | none => name
+
 /-- Build a kernel `LinearPolicy` and lower-bound obligation list from linear (`= 1`) and
-affine (`≤ 1`) capability paths. -/
-def buildLinearPolicy (env : FNode) (linearPaths affinePaths : List (List String)) :
+affine (`≤ 1`) names. -/
+def buildLinearPolicy (env : FNode) (linear affine : List FNode) :
     LinearPolicy × List (FNode × FNode) :=
-  let linSlots := linearPaths.map slotOfPath
-  let affSlots := affinePaths.map slotOfPath
+  let linSlots := linear.map slotOfName
+  let affSlots := affine.map slotOfName
   let pol : LinearPolicy := fun e s =>
     if e == env && linSlots.contains s then some ⟨1, some 1⟩
     else if e == env && affSlots.contains s then some ⟨0, some 1⟩
@@ -170,10 +271,10 @@ def buildLinearPolicy (env : FNode) (linearPaths affinePaths : List (List String
 
 /-- Evaluate a term under an explicit `EvalMode` (`opaqueLookup`, `structural`, `workspace d`)
 and exact-linearity / affine resource constraints. -/
-def evaluateModal (mode : EvalMode) (bound : List (List String × FNode))
-    (linearPaths affinePaths : List (List String)) (term : FNode) (fuel : Nat) : ModalOutcome :=
+def evaluateNamed (mode : EvalMode) (bound : List (List String × FNode))
+    (linear affine : List FNode) (term : FNode) (fuel : Nat) : ModalOutcome :=
   let env := Data.environment bound
-  let (pol, obs) := buildLinearPolicy env linearPaths affinePaths
+  let (pol, obs) := buildLinearPolicy env linear affine
   match mode with
   | .opaqueLookup =>
     let steps := evalStepMode .opaqueLookup [] [] env term
@@ -199,129 +300,79 @@ def evaluateModal (mode : EvalMode) (bound : List (List String × FNode))
     else
       .rejectedByConstraints
 
-/-! ### Nested runtime modal boxes (`ModalSystem.EvalModeOrder.theory.allowBox`) -/
+/-- The same, with the linear and affine names given as paths. -/
+def evaluateModal (mode : EvalMode) (bound : List (List String × FNode))
+    (linearPaths affinePaths : List (List String)) (term : FNode) (fuel : Nat) : ModalOutcome :=
+  evaluateNamed mode bound (linearPaths.map Data.name) (affinePaths.map Data.name) term fuel
 
-def parseEvalMode : String → Except String EvalMode
-  | "opaque" => pure .opaqueLookup
-  | "structural" => pure .structural
-  | "workspace" => pure (.workspace 1)
-  | other => throw s!"unknown evaluation mode: {other}"
+/-! ### Boxes
 
-def evalModeRank : EvalMode → Nat
-  | .opaqueLookup => 0
-  | .structural => 1
-  | .workspace d => d + 1
+A box is a node (`Mesh/Box`), found by reading nodes and evaluated to a node. Whether it
+may sit where it does, and whether it stays or is sent, is `Box.modeAllowed` and
+`Box.whereTo`: the mode theories' own boundary policies. -/
 
-/-- Mirrors `Graphlang.Mesh.Modal.EvalModeOrder.theory.allowBox`: inner mode may narrow
-(`workspace → structural → opaque`), never escalate (`opaque ↛ structural/workspace`). -/
-def allowBoxMode (outer inner : EvalMode) : Bool :=
-  evalModeRank inner ≤ evalModeRank outer
+instance : Inhabited FNode := ⟨fZero⟩
 
-/-- Check whether a JSON term contains any nested `{"box": {...}}` modal boundaries. -/
-partial def hasBox : Lean.Json → Bool
-  | .arr xs => xs.any hasBox
-  | .obj kvs =>
-    match kvs.toList with
-    | [("box", _)] => true
-    | [("quote", _)] => false
-    | fields => fields.any fun (_, v) => hasBox v
-  | _ => false
+/-- Whether a node has a box in it. -/
+partial def hasBox (n : FNode) : Bool :=
+  (Box.decode? n).isSome ||
+    match scalar? n with
+    | some (kind, payload) => !inert kind && hasBox payload
+    | none => (fRows n).any fun (l, r) => hasBox l || hasBox r
 
-/-- Spatial / locality modality specification for a modal box (`ModalSystem.PlaceMode`):
-- `.local_`: current node (default)
-- `.mobile`: pure portable computation (no pinned local handlers, cannot nest `atPlace`/`quorum`)
-- `.atPlace name`: execute at named cluster peer `name`, returning a mobile value
-- `.quorum k`: execute across cluster replicas and require `k` agreeing results -/
-inductive PlaceSpec where
-  | local_
-  | mobile
-  | atPlace (name : String)
-  | quorum (k : Nat)
-  deriving BEq, Repr
+/-- Replace each outermost box in a node by what `onBox` makes of it. -/
+partial def overBoxes {m : Type → Type} [Monad m] (onBox : Box.Spec → FNode → m FNode)
+    (n : FNode) : m FNode := do
+  match Box.decode? n with
+  | some (spec, body) => onBox spec body
+  | none =>
+    match scalar? n with
+    | some (kind, payload) =>
+      if inert kind then return n
+      else return Data.tagged kind (← overBoxes onBox payload)
+    | none =>
+      let rows ← (fRows n).mapM fun (l, r) => return (← overBoxes onBox l, ← overBoxes onBox r)
+      return ofFRows rows
 
-def evalModeName : EvalMode → String
-  | .opaqueLookup => "opaque"
-  | .structural => "structural"
-  | .workspace _ => "workspace"
+/-- References made into data that reads the same, so that nothing looks them up. -/
+partial def quoteRefs (n : FNode) : FNode :=
+  match scalar? n with
+  | some (6, payload) =>
+    match Data.decList payload with
+    | some names => Read.obj [("ref", Read.ofItems (names.map (Data.tagged 3)))]
+    | none => n
+  | some (kind, payload) => if inert kind then n else Data.tagged kind (quoteRefs payload)
+  | none => ofFRows ((fRows n).map fun (l, r) => (quoteRefs l, quoteRefs r))
 
-def parsePlaceSpec : Lean.Json → Except String PlaceSpec
-  | .null => pure .local_
-  | .str "mobile" => pure .mobile
-  | .str "local" => pure .local_
-  | j@(.obj _) =>
-    if let .ok name := j.getObjValAs? String "at" then
-      if name.isEmpty then throw "place 'at' must be a non-empty string"
-      else pure (.atPlace name)
-    else if let .ok k := j.getObjValAs? Nat "quorum" then
-      if k == 0 then throw "place 'quorum' threshold must be at least 1"
-      else pure (.quorum k)
-    else
-      throw "invalid place spec (expected \"mobile\", {\"at\": name}, or {\"quorum\": k})"
-  | _ => throw "invalid place spec (expected \"mobile\", {\"at\": name}, or {\"quorum\": k})"
+/-- The value of a box whose inside has no boxes left, among what is bound. None if its
+linear and affine names are not used as they must be. -/
+def boxValue (mode : EvalMode) (bound : List (List String × FNode)) (spec : Box.Spec)
+    (body : FNode) (fuel : Nat) : Except String (Option FNode) :=
+  match evaluateNamed mode bound spec.linear spec.affine body
+      (spec.fuel.getD (max fuel ((refsIn body).length + 1))) with
+  | .terminated (v :: _) => pure (some v)
+  | .suspended (v :: _) =>
+    -- An opaque box keeps what it could not look up, as it was written.
+    pure (some (if mode == .opaqueLookup then quoteRefs v else v))
+  | .budgetExhausted _ => throw "out_of_fuel"
+  | .rejectedByConstraints | .terminated [] | .suspended [] => pure none
 
-/-- Evaluate all nested `{"box": {"mode": ..., "place": ..., "linear": ..., "affine": ..., "term": ...}}`
-subtrees bottom-up in a pure mobile evaluator (such as standalone WASM), enforcing
-`allowBoxMode` (no mode escalation), `PlaceMode.mobile_cannot_box_atPlace` / `quorum`
-(pinned/quorum places are rejected in standalone mobile mode), and per-box substructural
-`linear`/`affine` resource bounds. -/
-partial def evalBoxes (outerMode : EvalMode) (bound : List (List String × FNode)) (fuel : Nat) :
-    Lean.Json → Except String (Option Lean.Json)
-  | .arr xs => do
-    let mut out : Array Lean.Json := #[]
-    for x in xs do
-      match ← evalBoxes outerMode bound fuel x with
-      | none => return none
-      | some v => out := out.push v
-    return some (.arr out)
-  | j@(.obj kvs) =>
-    match kvs.toList with
-    | [("quote", _)] | [("ref", _)] => return some j
-    | [("box", boxSpec)] => do
-      let innerMode ← match boxSpec.getObjVal? "mode" with
-        | .error _ | .ok .null => pure outerMode
-        | .ok (.str s) => parseEvalMode s
-        | .ok _ => throw "box mode must be a string (opaque, structural, or workspace)"
-      unless allowBoxMode outerMode innerMode do
-        throw "mode_escalation: inner modal box cannot widen outer evaluation mode"
-      let innerPlace ← match boxSpec.getObjVal? "place" with
-        | .error _ | .ok .null => pure .mobile
-        | .ok pj => parsePlaceSpec pj
-      match innerPlace with
-      | .mobile | .local_ => pure ()
-      | .atPlace name =>
-        throw s!"place_violation: cannot execute pinned place '{name}' inside mobile evaluator"
-      | .quorum k =>
-        throw s!"place_violation: cannot execute quorum({k}) place inside mobile evaluator"
-      let innerLin : List (List String) ← match boxSpec.getObjVal? "linear" with
-        | .error _ | .ok .null => pure []
-        | .ok lv => fromJson? lv
-      let innerAff : List (List String) ← match boxSpec.getObjVal? "affine" with
-        | .error _ | .ok .null => pure []
-        | .ok av => fromJson? av
-      let innerJson := (boxSpec.getObjVal? "term").toOption.getD .null
-      -- Recursively resolve any deeper boxes nested inside this box under `innerMode`
-      let some resolvedInner ← evalBoxes innerMode bound fuel innerJson | return none
-      let innerNode ← nodeOf resolvedInner
-      let innerFuel := (boxSpec.getObjValAs? Nat "fuel").toOption.getD (max fuel ((refsIn innerNode).length + 1))
-      match evaluateModal innerMode bound innerLin innerAff innerNode innerFuel with
-      | .terminated (v :: _) =>
-        -- Quote the resulting value so outer evaluation treats the sealed box output as data!
-        return some (Lean.Json.mkObj [("quote", show_ v)])
-      | .suspended (v :: _) =>
-        -- In opaque mode, a suspended nested structure is intentionally preserved as literal data!
-        if innerMode == .opaqueLookup then
-          return some (Lean.Json.mkObj [("quote", show_ v)])
-        else
-          return some (show_ v)
-      | .budgetExhausted _ => throw "out_of_fuel"
-      | .rejectedByConstraints | .terminated [] | .suspended [] => return none
-    | fields => do
-      let mut out : List (String × Lean.Json) := []
-      for (k, v) in fields do
-        match ← evalBoxes outerMode bound fuel v with
-        | none => return none
-        | some v' => out := out ++ [(k, v')]
-      return some (Lean.Json.mkObj out)
-  | other => return some other
+/-- Evaluate every box in a node, innermost first, where there is no instance (the
+WebAssembly build): everything is mobile, so only a mobile box may stand. None if some
+box's linear or affine names are not used as they must be. -/
+partial def evalBoxes (outerMode : EvalMode) (bound : List (List String × FNode)) (fuel : Nat)
+    (n : FNode) : ExceptT String Option FNode :=
+  overBoxes (n := n) fun spec body => do
+    let mode := spec.mode.getD outerMode
+    unless Box.modeAllowed outerMode mode do
+      throw "mode_escalation: inner modal box cannot widen outer evaluation mode"
+    match Box.whereTo .mobile (spec.place.getD .mobile) with
+    | .stay _ => pure ()
+    | _ => throw "place_violation: only a mobile box can be evaluated where there is no instance"
+    let inner ← evalBoxes mode bound fuel body
+    match boxValue mode bound spec inner fuel with
+    | .ok (some v) => pure v
+    | .ok none => liftM (none : Option FNode)
+    | .error e => throw e
 
 end Graphlang.Eval

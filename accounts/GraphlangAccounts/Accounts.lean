@@ -1,5 +1,7 @@
 import GraphlangAccounts.HostState
-import GraphlangEngine.History
+import GraphlangEngine.Graph
+import Graphlang.Store.Deriving
+import Graphlang.Store.Basic
 import Lean
 
 /-! The site's accounts and groups, and the permissions they give. This module needs no cryptography, so
@@ -13,7 +15,8 @@ kept as the hash of its ID, and password verifiers and the private halves of sig
 through `Current` (below). -/
 
 namespace Pudding.Auth
-open Lean PuddingDB PuddingDB.Log PuddingDB.Repo
+open Lean PuddingDB PuddingDB.Log
+open Fos.Core.Finite (FNode)
 
 /-- Names that are paths of the site itself, so no user, group or global page may take them. -/
 def reservedNames : List String :=
@@ -63,7 +66,7 @@ structure Session where
 
 /-- What is kept of a session's ID: its SHA-256 hash, so that the accounts' history holds nothing that
 would let someone use a session. -/
-def sessionKey (id : String) : String := History.hexId (Merkle.sha256 id.toUTF8)
+def sessionKey (id : String) : String := Graphlang.Persist.hexId (Merkle.sha256 id.toUTF8)
 
 /-- A group of users with its own namespace for published pages. Nobody manages it: people join only when
 everyone in it and they agree to a `Proposal`, and anyone may leave. Nobody is removed: members who want to
@@ -180,7 +183,7 @@ def State.prune (s : Pudding.Auth.State) : Pudding.Auth.State :=
            proposals := s.proposals.filter fun p => s.groups.any (·.name == p.group) }
 
 def dir (root : System.FilePath) := root / ".pudding" / "auth"
-def accountsPath (root : System.FilePath) := dir root / "accounts.pudding"
+def accountsPath (root : System.FilePath) := dir root / "accounts.graph"
 def verifiersPath (root : System.FilePath) := dir root / "verifiers.json"
 /-- Where accounts were kept before they had a database. `pudding migrate` moves them. -/
 def legacyPath (root : System.FilePath) := dir root / "accounts.json"
@@ -217,14 +220,14 @@ def proposalsScope := "proposals"
 def keysScope := "keys"
 def settingsScope := "settings"
 
-private def decodeWith (dec : Value → Except String α) (what : String) (pointers : Array (String × Repo.Target)) :
+private def decodeWith (dec : Value → Except String α) (what : String) (pointers : Array (String × Value)) :
     IO (Array α) :=
-  pointers.mapM fun (name, t) => match dec t.value with
+  pointers.mapM fun (name, value) => match dec value with
     | .ok x => pure x
     | .error e => throw (IO.userError s!"damaged accounts: {what} {name}: {e}")
 
-private def decodeAll [Decode α] (what : String) (pointers : Array (String × Repo.Target)) : IO (Array α) :=
-  pointers.mapM fun (name, t) => match (decode t.value : Except String α) with
+private def decodeAll [Decode α] (what : String) (pointers : Array (String × Value)) : IO (Array α) :=
+  pointers.mapM fun (name, value) => match (decode value : Except String α) with
     | .ok x => pure x
     | .error e => throw (IO.userError s!"damaged accounts: {what} {name}: {e}")
 
@@ -249,12 +252,19 @@ def load (root : System.FilePath) : IO State := do
     if ← (legacyPath root).pathExists then
       throw (IO.userError s!"{legacyPath root} keeps the accounts in an older way. Run `pudding migrate` to move them into their own database.")
     return {}
-  let log ← Log.open path
-  let some commit ← Repo.head? log | return {}
+  -- The accounts are nodes, kept through the capability to persist. What is asked of them
+  -- is written as the store's records, which are data.
+  let kept ← Graphlang.Persist.graph path (writable := false)
+  let version ← kept.head
+  let named := fun (scope : String) => do
+    (← kept.named version scope).toArray.mapM fun (name, n) =>
+      match Graphlang.Persist.toValue? n with
+      | some value => pure (name, value)
+      | none => throw (IO.userError s!"damaged accounts: {scope} {name} is not a record")
   let verifiers ← readVerifiers root
-  let users : Array User ← decodeAll "user" (← Repo.pointers log commit usersScope)
-  let publicKeys : Array (String × String) ← (← Repo.pointers log commit keysScope).mapM fun (id, t) =>
-    match (decode t.value : Except String String) with
+  let users : Array User ← decodeAll "user" (← named usersScope)
+  let publicKeys : Array (String × String) ← (← named keysScope).mapM fun (id, value) =>
+    match (decode value : Except String String) with
     | .ok text => pure (id, text)
     | .error e => throw (IO.userError s!"damaged accounts: key {id}: {e}")
   -- A key is usable only with both halves.
@@ -263,36 +273,33 @@ def load (root : System.FilePath) : IO State := do
     let (_, «public») ← publicKeys.find? (·.1 == id)
     some (⟨secret, «public»⟩ : SigningKey)
   let limit := fun (name : String) => do
-    let some t ← Repo.pointer? log commit limitsScope name | return #[]
-    match (decode t.value : Except String (Array Int)) with
+    let some (_, value) := (← named limitsScope).find? (·.1 == name) | return #[]
+    match (decode value : Except String (Array Int)) with
     | .ok xs => pure xs
     | .error e => throw (IO.userError s!"damaged accounts: {name}: {e}")
   return {
     -- An account without a verifier cannot sign in: no password derives to an empty digest.
     accounts := users.map fun u => ⟨u, ((verifiers.get? u.id).map (·.verifier)).getD ⟨"", ""⟩, keyOf u.id⟩
-    groups := ← decodeWith decodeGroup "group" (← Repo.pointers log commit groupsScope)
-    proposals := ← decodeAll "proposal" (← Repo.pointers log commit proposalsScope)
+    groups := ← decodeWith decodeGroup "group" (← named groupsScope)
+    proposals := ← decodeAll "proposal" (← named proposalsScope)
     socketOpen := ← do
-      let some t ← Repo.pointer? log commit settingsScope "socket-open" | pure false
-      match (decode t.value : Except String Bool) with
+      let some (_, value) := (← named settingsScope).find? (·.1 == "socket-open") | pure false
+      match (decode value : Except String Bool) with
       | .ok b => pure b
       | .error e => throw (IO.userError s!"damaged accounts: socket-open: {e}")
-    sessions := ← decodeAll "session" (← Repo.pointers log commit sessionsScope)
-    grants := ← decodeAll "grant" (← Repo.pointers log commit grantsScope)
+    sessions := ← decodeAll "session" (← named sessionsScope)
+    grants := ← decodeAll "grant" (← named grantsScope)
     failures := ← limit "failures"
     registrations := ← limit "registrations" }
 
-/-- The moves that make a scope hold exactly `next`, given what it holds now. -/
-private def movesTo (scope : String) (now : Array (String × Repo.Target)) (next : Array (String × Value)) :
-    Array Move := Id.run do
-  let old := Std.HashMap.ofList now.toList
-  let new := Std.HashMap.ofList next.toList
-  let mut moves := #[]
-  for (name, value) in next do
-    unless (old.get? name).map (·.value) == some value do moves := moves.push ⟨scope, name, some { value }⟩
-  for (name, _) in now do
-    unless new.contains name do moves := moves.push ⟨scope, name, none⟩
-  return moves
+/-- The writes that make a scope hold exactly `next`, given what it holds now. -/
+private def writesTo (scope : String) (now : List (String × FNode)) (next : Array (String × Value)) :
+    List Graphlang.Persist.Write :=
+  let wanted := next.toList.map fun (name, value) => (name, Graphlang.Mesh.Canon.canon (Graphlang.Persist.ofValue value))
+  (wanted.filterMap fun (name, n) =>
+    if now.lookup name == some n then none else some (Graphlang.Persist.put scope name n)) ++
+  (now.filterMap fun (name, _) =>
+    if wanted.any (·.1 == name) then none else some (Graphlang.Persist.drop scope name))
 
 /-- Record a change to the accounts, as one commit by `author` that says `what` happened. Verifiers are
 written first, so a new password works as soon as anything records it. The caller holds the exclusive site
@@ -306,25 +313,25 @@ def save (root : System.FilePath) (s : State) (author what : String) : IO Unit :
   let known ← readVerifiers root
   unless list.size == known.size && list.all (fun k => known.get? k.id == some k) do
     saveFile (verifiersPath root) (toJson list).compress.toUTF8
-  let log ← Log.open (accountsPath root) (writable := true)
+  let kept ← Graphlang.Persist.graph (accountsPath root)
   -- Only the site's owner may read the accounts, as with everything in this folder.
   for path in [accountsPath root, (accountsPath root).addExtension "index"] do
     if ← path.pathExists then IO.Prim.setAccessRights path 0o600
-  let head ← Repo.head? log
-  let now := fun (scope : String) => match head with
-    | some c => Repo.pointers log c scope
-    | none => pure #[]
-  let moves :=
-    movesTo usersScope (← now usersScope) (s.accounts.map fun a => (a.user.login, encode a.user)) ++
-    movesTo groupsScope (← now groupsScope) (s.groups.map fun g => (g.name, encode g)) ++
-    movesTo sessionsScope (← now sessionsScope) (s.sessions.map fun v => (v.id, encode v)) ++
-    movesTo limitsScope (← now limitsScope) #[("failures", encode s.failures), ("registrations", encode s.registrations)] ++
-    movesTo grantsScope (← now grantsScope) (s.grants.map fun g => (g.id, encode g)) ++
-    movesTo proposalsScope (← now proposalsScope) (s.proposals.map fun p => (p.id, encode p)) ++
-    movesTo keysScope (← now keysScope) (s.accounts.filterMap fun a => a.key.map fun k => (a.user.id, encode k.public)) ++
-    movesTo settingsScope (← now settingsScope) (if s.socketOpen then #[("socket-open", encode true)] else #[])
-  if moves.isEmpty then return
-  discard <| Repo.commit log author what #[] moves (head.map (·.link))
+  let version ← kept.head
+  let now := fun (scope : String) => kept.named version scope
+  let writes :=
+    writesTo usersScope (← now usersScope) (s.accounts.map fun a => (a.user.login, encode a.user)) ++
+    writesTo groupsScope (← now groupsScope) (s.groups.map fun g => (g.name, encode g)) ++
+    writesTo sessionsScope (← now sessionsScope) (s.sessions.map fun v => (v.id, encode v)) ++
+    writesTo limitsScope (← now limitsScope) #[("failures", encode s.failures), ("registrations", encode s.registrations)] ++
+    writesTo grantsScope (← now grantsScope) (s.grants.map fun g => (g.id, encode g)) ++
+    writesTo proposalsScope (← now proposalsScope) (s.proposals.map fun p => (p.id, encode p)) ++
+    writesTo keysScope (← now keysScope) (s.accounts.filterMap fun a => a.key.map fun k => (a.user.id, encode k.public)) ++
+    writesTo settingsScope (← now settingsScope) (if s.socketOpen then #[("socket-open", encode true)] else #[])
+  if writes.isEmpty then return
+  match ← kept.commit author { base := version.id, message := what, writes } none [] false with
+  | .ok _ => return
+  | .error _ => throw (IO.userError "could not record a change to the accounts")
 
 /-- The accounts as `accounts.json` kept them. -/
 private def loadLegacy (root : System.FilePath) : IO State := do
@@ -609,10 +616,11 @@ end
 A request to the database socket carries a token. Its authority is what the account may do now, narrowed
 by the token's grant, if it is one. -/
 
-/-- Every place a transaction changes: each scope whose members it changes, and each pointer it moves. -/
-def placesOf (tx : PuddingDB.History.Transaction) : List Place :=
-  (tx.changes.toList.map (fun (c : Repo.Change) => ({ scope := c.scope } : Place)) ++
-    (tx.moves.getD #[]).toList.map fun (m : Repo.Move) => ({ scope := m.scope, name := some m.name } : Place)).eraseDups
+/-- Every place a commit changes: each scope whose members it changes, and each name it writes. -/
+def placesOf (writes : List Graphlang.Persist.Write) : List Place :=
+  (writes.map fun w => match Graphlang.Mesh.Read.str? w.place.key with
+    | some name => ({ scope := w.place.scope, name := some name } : Place)
+    | none => { scope := w.place.scope }).eraseDups
 
 section
 variable {σ : Type} (c : Current σ)

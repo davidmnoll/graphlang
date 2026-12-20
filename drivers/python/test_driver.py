@@ -87,6 +87,29 @@ def main(binary):
                 assert e.reason == "unauthorized", e.reason
             assert graphlang.register(55441, "grace", "another long password 1")["login"] == "grace"
 
+            # Persistence is a capability: what the instance keeps its own state with can
+            # be asked by name, and what it holds is nodes.
+            persist = ada.step("cap").step("persist")
+            assert persist.read({"keep": [
+                {"scope": "notes", "key": "a", "node": {"b": 1, "a": [1, "two"]}},
+                {"scope": "notes", "key": "b", "node": 7}]})[0] == {"kept": 2}
+            assert persist.read({"held": ["notes", "a"]})[0] == {"node": {"a": [1, "two"], "b": 1}}
+            assert persist.read({"under": "notes"})[0] == {"keys": ["a", "b"]}
+            assert persist.read({"keep": [{"scope": "notes", "key": "b"}]})[0] == {"kept": 1}
+            assert persist.read({"held": ["notes", "b"]})[0] == {"node": None}
+            try:
+                persist.read({"keep": [{"scope": "graphlang.chains", "key": "x", "node": 1}]})
+                raise AssertionError("the instance's own state was written from outside")
+            except graphlang.Refused as e:
+                assert e.reason == "forbidden", e.reason
+            grace = graphlang.login(55441, "grace", "another long password 1")
+            try:
+                grace.step("cap").step("persist").read({"under": "notes"})
+                raise AssertionError("persist asked by someone who is not an administrator")
+            except graphlang.Refused as e:
+                assert e.reason == "forbidden", e.reason
+            grace.close()
+
             # A subscription: where the scope stands now, then every commit that touches it.
             events = []
             sub = ada.step("sub").step("facts").subscribe(events.append)
@@ -364,7 +387,8 @@ def main(binary):
                 assert grace.eval(R("ada", "board", "status")) == ["ready"]
                 refused(lambda: grace.eval(R("ada", "board", "secret")), "unbound")
                 refused(lambda: grace.eval(R("ada", "board", "count")), "unbound")
-                refused(lambda: ada.eval(1.5), "invalid_term")
+                # A number with a decimal point is a node like any other.
+                assert ada.eval(1.5) == [1.5]
                 # A reference to a capability a connection answers for: that connection is
                 # asked, and the evaluation continues with its answer in the reference's place.
                 board.step("clock").serve(lambda args, caller: {"asked_by": caller["login"], "tick": 41})

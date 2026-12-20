@@ -21,12 +21,6 @@ standing in the values, or `{"error": "…"}`.
 namespace Graphlang.Wasm
 open Lean Graphlang.Eval
 
-def parseMode : String → Except String Fos.Core.Finite.EvalMode
-  | "opaque" => pure .opaqueLookup
-  | "structural" => pure .structural
-  | "workspace" => pure (.workspace 1)
-  | other => throw s!"unknown evaluation mode: {other}"
-
 def parsePathsField (request : Json) (key : String) : Except String (Option (List (List String))) :=
   match request.getObjVal? key with
   | .error _ => pure none
@@ -50,19 +44,20 @@ def run (input : String) : Except String Json := do
     | .ok _ => throw "mode must be a string (opaque, structural, or workspace)"
   let linearOpt ← parsePathsField request "linear"
   let affineOpt ← parsePathsField request "affine"
-  let boxed := hasBox rawTerm
+  let written ← nodeOf rawTerm
+  let boxed := hasBox written
   let outerMode := modeOpt.getD .structural
   let initialFuel := (request.getObjValAs? Nat "fuel").toOption.getD maxFuel
-  let resolvedJson ← if boxed then
-      match ← evalBoxes outerMode bound initialFuel rawTerm with
+  let term ← if boxed then
+      match (evalBoxes outerMode bound initialFuel written).run with
       | none =>
         return Json.mkObj [
           ("status", Json.str "rejectedByConstraints"),
           ("values", Json.arr #[]),
           ("unbound", Json.arr #[])]
-      | some j => pure j
-    else pure rawTerm
-  let term ← nodeOf resolvedJson
+      | some (.error e) => throw e
+      | some (.ok n) => pure n
+    else pure written
   let fuel := (request.getObjValAs? Nat "fuel").toOption.getD ((refsIn term).length + 1)
   if !boxed && modeOpt.isNone && linearOpt.isNone && affineOpt.isNone then
     let values := evaluate bound term fuel

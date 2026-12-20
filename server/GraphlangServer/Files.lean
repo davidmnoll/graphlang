@@ -3,7 +3,7 @@ import GraphlangFormats.MarkdownFormat
 import GraphlangFormats.YamlFormat
 import GraphlangFormats.LeanFormat
 import GraphlangFormats.LatexFormat
-import GraphlangEngine.History
+import GraphlangServer.Persist
 import GraphlangAccounts.Auth
 
 /-! Files kept in the database, like a Git repository with a working copy. Each file is a pointer in the
@@ -15,7 +15,8 @@ meanwhile, and then writes the database's changes to disk. A file changed in bot
 neither copy is overwritten. -/
 
 namespace Pudding.Files
-open PuddingDB PuddingDB.History PuddingDB.Repo
+open PuddingDB PuddingDB.Repo
+open Graphlang.Persist (Handler Version emptyId)
 
 def scope := "files"
 
@@ -107,10 +108,10 @@ def setSynced (root : System.FilePath) (id : String) : IO Unit := do
   IO.FS.writeFile tmp (id ++ "\n")
   IO.FS.rename tmp (recordPath root)
 
-def pointersOf (v : Version) : IO (Std.HashMap String Target) := do
-  match v.log, v.commit with
-  | some log, some commit => return Std.HashMap.ofList (← Repo.pointers log commit scope).toList
-  | _, _ => return {}
+/-- What each file's name holds in a version of what is kept. -/
+def pointersOf (store : Handler) (v : Version) : IO (Std.HashMap String Target) := do
+  return Std.HashMap.ofList ((← store.named v scope).filterMap fun (name, n) =>
+    (Graphlang.Persist.targetOf? n).map (name, ·))
 
 structure Report where
   committed : Option String := none
@@ -121,12 +122,12 @@ structure Report where
   deriving Repr
 
 /-- Commit what changed on disk since the last sync, then write what changed in the database. -/
-def sync (root dir : System.FilePath) (owner : Auth.Owner) (message := "Sync files") : IO Report := do
+def sync (store : Handler) (root dir : System.FilePath) (owner : Auth.Owner) (message := "Sync files") : IO Report := do
   let author := owner.name
   let baseId ← synced root
-  let head ← Version.current root
-  let some base ← head.find? baseId | throw (IO.userError s!"the last synced version {baseId} is missing")
-  let before ← pointersOf base
+  let head ← store.head
+  let some base ← store.find? baseId | throw (IO.userError s!"the last synced version {baseId} is missing")
+  let before ← pointersOf store base
   let (disk, skipped) ← readTree dir
   -- A file that prints the same as its stored version has not changed, so it is not parsed again.
   let mut parsed : Array (String × Target) := #[]
@@ -146,22 +147,24 @@ def sync (root dir : System.FilePath) (owner : Auth.Owner) (message := "Sync fil
   let mut report : Report := { skipped }
   let mut headNow := head
   if !moves.isEmpty then
-    match ← publish root author { base := baseId, message, changes := #[], moves := some moves } with
-    | .ok id =>
-      report := { report with committed := some id }
-      headNow ← Version.current root
+    let writes := moves.toList.map fun m =>
+      (⟨⟨m.scope, Graphlang.Mesh.Read.ofStr m.name⟩, m.target.map Graphlang.Persist.ofTarget⟩ : Graphlang.Persist.Write)
+    match ← store.commit author { base := baseId, message, writes } none [] false with
+    | .ok landed =>
+      report := { report with committed := some landed.id }
+      headNow := landed
     | .error (.conflict _ _) =>
       -- Report each file changed both on disk and in the database, and change nothing.
-      let now ← pointersOf head
+      let now ← pointersOf store head
       let conflicts := moves.filterMap fun m =>
         let disk := m.target
         let was := before.get? m.name
         let db := now.get? m.name
         if db != was && db != disk then some m.name else none
       return { report with conflicts }
-    | .error e => throw (IO.userError s!"the files could not be committed: {repr e}")
+    | .error e => throw (IO.userError s!"the files could not be committed: {(Lean.toJson e).compress}")
   -- Write the database's changes to disk.
-  let after ← pointersOf headNow
+  let after ← pointersOf store headNow
   for (path, t) in after.toList.toArray.qsort (·.1 < ·.1) do
     if onDisk.get? path == some t then continue
     let some contents ← (kindOf path).write dir path t

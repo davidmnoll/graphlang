@@ -187,7 +187,7 @@ def test_effect_handler_and_modal_checks(ada):
         except graphlang.Refused as e:
             assert e.reason == "invalid_manifest", (bad, e.reason)
 
-    # 2. Linear effect handler in cap/eval: called ONCE for 1 ref, NEVER called for 2 refs!
+    # 2. Linear effect handler in cap/eval: called ONCE for 1 ref, NEVER called for 2 refs
     calls = []
     ada.step("cap").step("ada").step("lin_tok").serve(
         lambda a, c: (calls.append(1), "secret_once")[1],
@@ -241,7 +241,7 @@ def test_effect_handler_and_modal_checks(ada):
     except graphlang.Refused as e:
         assert e.reason == "rejected_by_constraints", e.reason
 
-    # 5. Dependent modal `outcomeType` checked by `MDep.check` BEFORE resuming continuation!
+    # 5. Dependent modal `outcomeType` checked by `MDep.check` BEFORE resuming continuation
     # Record type: {target: {"t1" | "t2"}, photo: Photo(target), token: Unit (linear)}
     target_ty = {"rows": [[1, "t1_tag"]]}
     photo_t1 = {"rows": [[1, "p1_tag"]]}
@@ -309,7 +309,7 @@ def test_effect_handler_and_modal_checks(ada):
         expected_type=cont_expected_spec,
     )
     assert ok_cont == [{"target": "t1", "photo": "p1"}], ok_cont
-    # Now handler returns "t2" while continuation supplies "p1" -> fails C(a, v) at v :: fs!
+    # Now handler returns "t2" while continuation supplies "p1" -> fails C(a, v) at v :: fs
     picked[0] = "t2"
     try:
         ada.eval(
@@ -378,7 +378,7 @@ def test_effect_handler_and_modal_checks(ada):
 
     # 9. Nested runtime modal boxes (`graphlang.box` / `ModalSystem.EvalModeOrder.allowBox`)
     ada.step("cap").step("ada").step("secret_tok").bind("one-shot-key")
-    # 9a) Structural outer term with nested opaque box AND closed linear box!
+    # 9a) Structural outer term with nested opaque box AND closed linear box
     boxed_res = ada.eval_modal(
         {
             "expanded": graphlang.ref("ada", "x"),
@@ -412,7 +412,7 @@ def test_effect_handler_and_modal_checks(ada):
     except graphlang.Refused as e:
         assert e.reason == "rejected_by_constraints", e.reason
 
-    # 9c) Mode escalation (`structural` box inside `opaque` outer mode) is forbidden!
+    # 9c) Mode escalation (`structural` box inside `opaque` outer mode) is forbidden
     try:
         ada.eval_modal(
             graphlang.box(graphlang.ref("ada", "x"), mode="structural"),
@@ -594,7 +594,7 @@ def main(binary):
                 ack2 = r2.step("cap").step("station1").step("host").step("cues").read({"move": "right"})[0]
                 assert ack2 == {"accepted": True} and received_cues[-1] == ("rider2", {"move": "right"})
 
-                # Step C2: Unified store/station1 query joining stored RouteRule.mk with live Capability.mk!
+                # Step C2: Unified store/station1 query joining stored RouteRule.mk with live Capability.mk
                 head_now = ada.step("node").read()[0]["commit"]
                 ada.step("commit").step("station1").read({"transaction": {
                     "base": head_now,
@@ -623,7 +623,7 @@ def main(binary):
                 assert {"station1/host/camera", "station1/host/cues"} <= live_paths, live_paths
                 assert {"cam_to_viewers", "cues_to_host"} <= rule_ids, rule_ids
 
-                # 2) Single Datalog query joins stored RouteRule.mk with live connected Capability.mk!
+                # 2) Single Datalog query joins stored RouteRule.mk with live connected Capability.mk
                 aliases = [
                     ["RouteRule", {
                         "shapes": [
@@ -707,7 +707,7 @@ def main(binary):
                 )
 
                 # Step E: Simulate silent phone disconnect (stop heartbeat, DO NOT close socket!)
-                # Server GRAPHLANG_IDLE_MS=1500 must detect dead socket, withdraw host caps, and drop all routes!
+                # Server GRAPHLANG_IDLE_MS=1500 must detect dead socket, withdraw host caps, and drop all routes
                 phone.stop_heartbeat()
                 # Also pause reader recovery on the simulated dead phone so it does not auto-reconnect
                 phone._connection._closing = True
@@ -724,9 +724,9 @@ def main(binary):
                 router2.stop()
 
         # Step F: Full server restart — saved rules and roles survive, zero stale device caps,
-        # and ZERO `.graphlang/*.json` sidecar files exist on disk!
-        sidecar_dir = os.path.join(root, ".graphlang")
-        assert not os.path.exists(sidecar_dir), f"unexpected sidecar directory created: {os.listdir(sidecar_dir)}"
+        # and nothing is kept beside the graphs: `.graphlang` holds them and their indexes only
+        kept = sorted(os.listdir(os.path.join(root, ".graphlang")))
+        assert kept == ["own.graph", "own.graph.index", "store.graph", "store.graph.index"], kept
         server.terminate()
         server.wait(timeout=5)
         server = start_server(binary, root, env)
@@ -737,7 +737,8 @@ def main(binary):
                 f for f in editor_after.step("cap").step("station1").step("host").list()
             ]
             assert live_host_caps == [], f"stale ephemeral host capabilities survived restart: {live_host_caps}"
-        assert not os.path.exists(sidecar_dir), f"sidecar directory appeared after restart: {os.listdir(sidecar_dir)}"
+        kept = sorted(os.listdir(os.path.join(root, ".graphlang")))
+        assert kept == ["own.graph", "own.graph.index", "store.graph", "store.graph.index"], kept
         print("station routing, unified query & seam-collapse E2E tests passed")
     finally:
         server.terminate()

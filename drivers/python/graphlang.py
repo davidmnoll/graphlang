@@ -636,7 +636,32 @@ class Transaction:
         return self._root.step("cap").step("transaction").step("close").read(body)[0]
 
     def abort(self):
+        """Drop the transaction. Leases reserved in it go back to their pools, and each
+        effect invoked in it is reversed by the capability its manifest names as `undo`.
+        Answers `{"aborted", "undone", "owed"}`: what could not be reversed is declared at
+        `cap/<login>/owed/<goal>` and stays there until it is discharged."""
         return self._root.step("cap").step("transaction").step("abort").read({"id": self.id})[0]
+
+    def invoke(self, handle, args=None):
+        """Invoke a capability inside the transaction. It is journaled before its handler
+        is asked, so an abort reverses it."""
+        return handle.read(dict(args or {}, **{"in": self.id}))
+
+    def reserve(self, pool, amount, seconds=None):
+        """Reserve from a pool inside the transaction. The lease is settled exactly once:
+        say which way with `consume` or `release` before closing; an abort releases it."""
+        body = {"reserve": amount, "in": self.id}
+        if seconds is not None:
+            body["seconds"] = seconds
+        return pool.read(body)[0]
+
+    def consume(self, pool, lease):
+        """Spend the lease when the transaction closes."""
+        return pool.read({"consume": lease["lease"], "in": self.id})[0]
+
+    def release(self, pool, lease):
+        """Put the lease back when the transaction closes."""
+        return pool.read({"release": lease["lease"], "in": self.id})[0]
 
     def __enter__(self):
         return self
@@ -771,6 +796,11 @@ class Handle:
     def release(self, lease):
         """On a pool: put back what a lease holds."""
         return self.read({"release": lease["lease"]})[0]
+
+    def discharge(self):
+        """Under `cap/<login>/owed/<goal>`: try again to reverse an effect an aborted
+        transaction could not reverse. If its `undo` answers, the obligation is withdrawn."""
+        return self.read({"discharge": True})[0]
 
     def define_role(self, name, grants=(), exports=(), obligations=(), views=()):
         """Administrators: state a role. `grants` are patterns of paths its holders may

@@ -25,3 +25,6 @@
 {"term": {"box": {"mode": "structural", "term": {"ref": ["x"]}}}, "bound": [{"path": ["x"], "value": 1}], "mode": "opaque"}
 {"term": {"box": {"place": "mobile", "mode": "structural", "term": {"x": {"ref": ["x"]}}}}, "bound": [{"path": ["x"], "value": 9}]}
 {"term": {"box": {"place": {"at": "node2"}, "term": 1}}}
+{"term": {"box": {"place": {"at": ["a.b", "c"]}, "term": 1}}}
+{"term": {"box": {"place": "local", "term": 1}}}
+{"term": {"outer": {"box": {"mode": "structural", "term": {"inner": {"box": {"mode": "opaque", "term": {"ref": ["x"]}}}, "y": {"ref": ["x"]}}}}}, "bound": [{"path": ["x"], "value": 3}], "mode": "structural"}

@@ -39,7 +39,7 @@ lake exe nodeTests                                                  # end to end
 | `store/<scope>` goal | query (`language`: `type`, `sql`, `datalog`), narrowed to the scope; `language: "pointers"` lists what the scope's names refer to |
 | `commit/<scope>` goal | commit a transaction, all of whose places must be in the scope |
 | `sub/<scope>` goal | subscribe: one answer now, then one per commit through this instance that touches the scope, until the subscriber sends `end/sub/<scope>` naming the goal, or disconnects |
-| `node/<keys…>` goal | the rows at the end of the keys, walked down from a commit (administrators only) |
+| `node/<keys…>` goal | the rows at the end of the keys, walked down from a version's own node: `state`, then a scope, then a name; or `previous`. Text and whole numbers are written out, any other node is named by its identity (administrators only) |
 | `manifest/<name…>` proof | state a fact about `cap/<name…>`: `{"manifest"}` (the sender becomes its handler), `{"value"}` (replaces the last), or `{"tombstone": true}`. An account declares under its own login; administrators anywhere |
 | `manifest/<name…>` goal | inspect: manifest, value, readiness, and what is missing; `{"list": true}` lists everything below |
 | `sub/manifest/<prefix…>` goal | follow capability facts: what is there now, then each change |
@@ -60,11 +60,14 @@ is refused as `unbound`. That includes a capability whose handler has gone.
 (`evalTerminalValues`, proved sound and complete for the five step rules); the server code
 is only the translation in and out. A term is JSON in which `{"ref": [path…]}` refers to a
 capability, `{"rows": [[l, r], …]}` gives a node by its rows, and `{"quote": x}` is `x`
-taken literally. JSON is written as nodes by `Data.enc`, proved injective. The environment
+taken literally. JSON is written as nodes one way (`Data.enc`, proved injective): an object is a
+row `(value, key)` for each field, a list a row `(item, position)` for each item, and anything
+else a single row under its kind. Rows are a set: two terms with the same rows in another order
+are the same node (`Mesh/Canon`). The environment
 has one row per variable the asker can see, so the kernel's own rules take each reference
 to its value. A reference to a capability a connection answers for is asked of that
 connection and the evaluation continues with the answer. A reference to anything else is
-refused as `unbound`. Fractional numbers have no encoding. fos's evaluator explores every
+refused as `unbound`. A number with a decimal point is kept as its digits and its scale. fos's evaluator explores every
 order of steps, so an evaluation is limited to eight steps.
 
 **Contracts.** A manifest's `inputs` and `outcomes` are lists of fields
@@ -132,9 +135,24 @@ A value with `active`, `connected` or `ready` false switches a capability off. W
 connection goes, the facts it handled are withdrawn and whoever follows them is told.
 | `grant` proof, `revoke` proof | make a narrower token; end the token it is sent with |
 
-Chains for messages that change something are written to `.graphlang/chains.json` after
-the message is acted on, so a resend after a restart is absorbed. A stop between acting and
-writing can let one message be acted on twice. Chains remember the last 64 hashes.
+The chain head of a message that changes something is kept with what the message writes,
+so a resend after a restart is absorbed. Chains remember the last 64 hashes.
+
+**Persistence** (`formal/Graphlang/Mesh/Persist.lean`, `engine/GraphlangEngine/Graph.lean`).
+Everything kept is nodes at places, a scope and a key, and the key is a node. To keep them
+is one capability, and nothing is kept any other way: what the instance serves
+(`.graphlang/store.graph`), what it keeps for itself (`.graphlang/own.graph`: chains, open
+transactions and their journals, delegations, the replication log), and the accounts
+(`.pudding/auth/accounts.graph`). A node is stored as its rows, each a pair of references,
+under the hash of those rows; a version is a node of the state, the version before, and
+who made it and why. A commit is merged place by place against the version it was written
+for. A record of the query languages is data, and so a node: `commit/` writes records and
+`store/` queries read them from the nodes the asker may see.
+
+An administrator can ask the instance's own capability by name: a goal on `cap/persist`
+with `{"held": [scope, key]}`, `{"under": scope}`, or `{"keep": [{scope, key, node?}, …]}`,
+which writes all of its places or none and drops a place given without `node`. The
+instance's own scopes (`graphlang.…`) cannot be written this way.
 
 **Transactions** (`formal/Graphlang/Mesh/Transaction.lean`).
 
@@ -158,8 +176,31 @@ writing can let one message be acted on twice. Chains remember the last 64 hashe
   refused as `unresolved`. Then everything that differs between the line's start and end
   becomes one commit.
 - `abort` drops a transaction and anything opened inside it. Open transactions belong to
-  the account that opened them and are kept in `.graphlang/transactions.json`, so they
+  the account that opened them and are kept in the store's metadata, so they
   survive a restart. The commits of an aborted transaction stay in the log, unreachable.
+- Effects (`formal/Graphlang/Mesh/Compensation.lean`). An invocation that carries `"in": id`
+  is journaled before its handler is asked. A manifest's `undo` is the path of the
+  capability that reverses it. On `abort` each journaled effect is reversed, newest first,
+  by a goal on its `undo` with `{"undo": {goal, path, args, answer, answered, by}}`; `goal`
+  is the goal the handler was first given, so both sides can tell a repeat from a new
+  request, and a handler must treat a repeated goal as already done. The abort answers
+  `{aborted, undone, owed}`. What could not be reversed, because nothing answers at the
+  `undo`, it refused or failed, or none was named, is declared at
+  `cap/<login>/owed/<goal>`: a capability with no handler whose value is the effect. It
+  goes when it is discharged: by a goal on it with `{"discharge": true}`, or by itself when
+  a connection next states the `undo` capability. Only an administrator may withdraw it
+  otherwise. An effect whose handler refused before answering did not happen and is not
+  reversed; one whose handler went away without answering is reversed, since it may have
+  happened.
+- Leases. A pool reservation that carries `"in"` holds the amount at once, for everyone,
+  and belongs to the transaction. `consume` or `release` with `"in"` only says which way
+  it will be settled; saying twice is refused as `settled`. A close is refused as
+  `unsettled` while any lease has not said, and as `lease_expired` if one to be consumed
+  has run out; otherwise it settles each. An abort releases them all. So what a transaction
+  holds is settled exactly once.
+- A transaction is one instance's. A box that leaves the place (`{"at": …}`,
+  `{"quorum": …}`) inside one is refused as `transaction_is_local`, and an effect reached
+  from inside any box as `untracked_effect`.
 - Squashing is what `Mesh.Change.squash` describes: proved to have exactly the effect of
   the commits it replaces. The instance computes it as the difference between two versions.
 - Capability messages are acted on one at a time, so nothing changes between a one-shot

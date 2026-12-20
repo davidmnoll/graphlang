@@ -1,195 +1,184 @@
-# Programming with Modalities in GraphLang
+# Modalities in graphlang
 
-GraphLang lets a single program combine **five orthogonal modality axes** on the same graph nodes, without separate languages or reserved data tags:
+This says what the modalities are meant to be and to guarantee. It is the intent the code
+is held to, not a description of the code; where the two differ, the last section says so.
 
-| Axis | Values | What it controls | Formal basis |
-|---|---|---|---|
-| **Substructural mode** | `linear` (exact once), `affine` (at most once), `relevant` (at least once), `persistent`/`unrestricted` (any #) | How many times a variable, capability, handler, or record field may be used | `Mesh/ModalSystem`, `Mesh/ModalDependent`, `Mesh/TypedHandler` |
-| **Evaluation mode** | `opaque` ⊑ `structural` ⊑ `workspace` | Whether a node is matched whole-object (`opaque`), reduced inside rows (`structural`), or executed as a rule workspace (`workspace`) | `Mesh/ModalSystem.ModalStep`, `Mesh/ModalPreservation` |
-| **Nested modal boxes** | `{"box": {"mode": ..., "place": ..., "linear": ..., "affine": ..., "term": ...}}` | Locally narrow evaluation mode (`workspace → structural → opaque`), scope linear/affine discharge, and select spatial locality (`mobile`, `local`, `{"at": place}`, `{"quorum": k}`) | `Mesh/ModalSystem.ModeTheory`, `Eval.evalBoxes`, `Node.resolveSpatialBoxes` |
-| **Spatial locality (`PlaceMode`)** | `"mobile"`, `"local"`, `{"at": "<place>"}`, `{"quorum": k}` | Control where a subcomputation executes (pure portable anywhere, pinned to a named machine, or agreed across `k` replicas) without leaking local handles across machines | `Mesh/ModalSystem.PlaceMode`, `Cluster.remoteEval` |
-| **Dependent type/contract gate** | `inputs`/`outcomes` telescopes, `outcomeType`, `expectedType` | Dependent modal type checking (`MDep.check`) on handler inputs, handler answers, and continuation results | `Mesh/ModalDependent`, `Mesh/ContractBridge`, `DepCheck` |
-| **Lifetime & Consensus** | `durable` vs `ephemeral` (leased/connection-bound); `quorum` (`1/1`, CFT majority, `n/n`) | Whether a binding survives restart and how many cluster replicas must agree | `Mesh/Group`, `Cluster.lean` |
+A modality is a way of reading a node that restricts what may be done with it. Graphlang
+has several, and they are meant to be independent: any combination is a mode, a program
+may mix them freely, and no modality needs its own syntax or reserved tags. Each is one
+axis of a product of mode theories (`formal/Graphlang/Mesh/ModalSystem.lean`), and a
+boundary between modes is written as a box.
 
----
-
-## 1. Combining Modalities in One Python Program
-
-Suppose you are building a station controller that combines:
-- **Persistent durable data** (routing rules and config that survive restarts and replicate across a cluster),
-- **Ephemeral live capabilities** (a phone camera/cue handler bound to a live session with idle timeout),
-- **Linear single-shot authorization** (an approval handler that may be called **exact once** and cannot be duplicated),
-- **Affine resource pools** (cancellable booking/credit leases that can be consumed or released at most once),
-- **Nested modal boxes** (`opaque` IDs that must not be subterm-rewritten alongside `structural` evaluation and sealed `linear` boxes),
-- **Dependent modal types** (`outcomeType` / `expectedType` checked by `MDep.check` before resuming a continuation).
-
-```python
-import graphlang
-
-with graphlang.login(55440, "ada", "correct horse battery staple") as node:
-    # 1. Persistent durable variable (unrestricted, survives restarts & replicates)
-    node.step("cap").step("ada").step("station_id").bind("station-7")
-
-    # 2. Affine pool (leases are affine: each lease settles at most once — consume OR release)
-    credits = node.step("cap").step("ada").step("credits")
-    credits.bind({"balance": 10}, manifest={"pool": True})
-    lease = credits.reserve(1, seconds=30)      # holds 1 credit atomically across quorum
-    credits.consume(lease)                      # settled once; a second consume is refused
-
-    # 3. Linear effect handler (mode: "linear" -> discharged exact once per evaluation)
-    node.step("cap").step("ada").step("deploy_auth").serve(
-        lambda args, caller: {"approved_by": caller["login"], "nonce": "n-42"},
-        manifest={"mode": "linear"},
-    )
-
-    # 4. Dependent modal handler: outcomeType verified by MDep.check BEFORE continuation runs!
-    target_ty = {"rows": [[1, "t1_tag"]]}
-    photo_t1  = {"rows": [[1, "p1_tag"]]}
-    photo_t2  = {"rows": [[1, "p2_tag"]]}
-    photo_fam = {"rows": [[photo_t1, "t1"], [photo_t2, "t2"]]}
-    lin_unit  = {"unit": True}
-
-    node.step("cap").step("ada").step("capture_album").serve(
-        lambda args, caller: {"target": "t1", "photo": "p1", "token": 1},
-        manifest={
-            "outcomeType": {
-                "type": {"target": target_ty, "photo": photo_fam, "token": lin_unit},
-                "readings": [
-                    {"node": target_ty, "kind": "enum", "values": ["t1", "t2"]},
-                    {"node": photo_t1,  "kind": "enum", "values": ["p1"]},
-                    {"node": photo_t2,  "kind": "enum", "values": ["p2"]},
-                    {"node": photo_fam, "kind": "dep", "depDepth": 0, "depSlot": "target"},
-                    {"node": lin_unit,  "kind": "any", "mode": "linear"},
-                ],
-            }
-        },
-    )
-
-    # 5. Evaluate a single term mixing ALL modalities via nested `graphlang.box(...)`:
-    #    - outer mode is "structural"
-    #    - `opaque_ref` narrows to "opaque" so nested refs stay literal/unexpanded
-    #    - `auth_box` scopes a linear token and discharges it exact once inside the box
-    #    - `album` invokes the dependent handler; MDep.check validates before returning
-    result = node.eval_modal(
-        {
-            "station": graphlang.ref("ada", "station_id"),
-            "opaque_pattern": graphlang.box(
-                {"raw_id": graphlang.ref("ada", "station_id")},
-                mode="opaque",
-            ),
-            "auth": graphlang.ref("ada", "deploy_auth"),
-            "album": graphlang.ref("ada", "capture_album"),
-        },
-        mode="structural",
-    )
-    print(result)
-```
-
-### What gets rejected automatically (and why)
-- **Duplicating a linear handler or variable** (`[ref("ada", "deploy_auth"), ref("ada", "deploy_auth")]`): rejected with `rejected_by_constraints` *before* the handler is ever called.
-- **Dropping a required linear variable** (`eval_modal(1, linear=[["ada", "tok"]])`): rejected with `rejected_by_constraints` (linear requires exact-once completion).
-- **Escalating mode inside a box** (`eval_modal(box(ref("ada", "x"), mode="structural"), mode="opaque")`): rejected with `mode_escalation` (`EvalModeOrder.allowBox` allows narrowing `workspace → structural → opaque`, never widening).
-- **Ill-typed handler reply** (`capture_album` returning `{"target": "t1", "photo": "p2", "token": 1}` or omitting `"token"`): rejected with `type_error` *before* the continuation resumes.
-
----
-
-## 2. Running the Same Modal Evaluator Standalone in WebAssembly
-
-The exact same evaluator (`Eval.lean`) compiles to `wasm/dist/graphlang.wasm` via Emscripten (`wasm/build.sh`):
-
-```js
-import createGraphlang from "./wasm/dist/graphlang.mjs";
-const mod = await createGraphlang();
-const evalJson = mod.cwrap("graphlang_eval", "string", ["string"]);
-
-const out = JSON.parse(evalJson(JSON.stringify({
-  mode: "structural",
-  bound: [
-    { path: ["x"], value: 42 },
-    { path: ["tok"], value: "once" },
-  ],
-  term: {
-    expanded: { ref: ["x"] },
-    kept_opaque: { box: { mode: "opaque", term: { nested: { ref: ["x"] } } } },
-    sealed: { box: { mode: "structural", linear: [["tok"]], term: { used: { ref: ["tok"] } } } },
-  },
-})));
-// out.status === "terminated"
-// out.values[0] === { expanded: 42, kept_opaque: { nested: { ref: ["x"] } }, sealed: { used: "once" } }
-```
-
----
-
-## 3. Running a Multi-Node Replicated Cluster
-
-Start 3 instances sharing an initialized `.pudding` account authority directory:
-
-```bash
-export GRAPHLANG_CLUSTER_SECRET="your-shared-secret"
-export GRAPHLANG_QUORUM=2   # CFT majority over 3 nodes (or 3 for unanimity)
-
-GRAPHLANG_PLACE=node1 GRAPHLANG_PORT=55461 GRAPHLANG_PEERS=55462,55463 graphlang-node &
-GRAPHLANG_PLACE=node2 GRAPHLANG_PORT=55462 GRAPHLANG_PEERS=55461,55463 graphlang-node &
-GRAPHLANG_PLACE=node3 GRAPHLANG_PORT=55463 GRAPHLANG_PEERS=55461,55462 graphlang-node &
-```
-
-- Commits, durable variables/pools, chain heads, delegations/revocations, and live ephemeral capability presence replicate across peers automatically.
-- `sub/<scope>` and `sub/manifest/<prefix>` subscribers receive live push events regardless of which node originated the change.
-- Live capabilities on Peer 1 are queryable (`store/<scope>` with `"includeLive": true`) and invocable (`cap/<path>`) from clients connected to Peer 2.
-
----
-
-## 4. Spatial Modalities in Practice (`place="mobile"` / `{"at": ...}` / `{"quorum": k}`)
-
-Remote execution is a first-class third modality axis (`SpatialGraphMode P = (StructuralRules × EvalMode) × PlaceMode P` in `formal/Graphlang/Mesh/ModalSystem.lean`), executed directly by `graphlang-node` and `graphlang.wasm`:
-
-```python
-import graphlang
-
-with graphlang.login(55461, "ada", "correct horse battery staple") as node1:
-    result = node1.eval_modal(
-        {
-            # Pure portable subcomputation: forbidden from touching pinned handlers
-            "portable": graphlang.box(
-                graphlang.ref("ada", "shared_tag"),
-                mode="structural",
-                place="mobile",
-            ),
-            # Runs on `node2`, invoking a live sensor handler pinned ONLY to `node2`,
-            # returning a mobile JSON value back to `node1`
-            "remote_sensor": graphlang.box(
-                graphlang.ref("ada", "node2_sensor"),
-                mode="structural",
-                place={"at": "node2"},
-            ),
-            # Evaluates across replicas in parallel and succeeds iff >= 2 agree
-            "agreed": graphlang.box(
-                graphlang.ref("ada", "shared_tag"),
-                mode="structural",
-                place={"quorum": 2},
-            ),
-        },
-        mode="structural",
-    )
-```
-
-### Spatial safety enforced at runtime (matching `spatialMode_box_discipline`)
-- `place="mobile"` (and standalone `graphlang.wasm`) refuses pinned handlers and nested `{"at": ...}` / `{"quorum": k}` boxes with `place_violation`.
-- `place={"at": "node1"}` refuses handlers pinned to a *different* machine (`node2`) with `place_violation` — crossing machines requires an explicit `{"at": "node2"}` box that ships mobile JSON.
-- `place={"quorum": k}` refuses pinned single-node handlers (`place_violation`) and refuses minority partitions (`no_quorum`).
-
----
-
-## 5. Architecture: Lean 4 Core vs Thin Client Drivers
-
-Everything in GraphLang's core is written in **Lean 4** (zero core logic is in Python):
-
-| Layer | Implementation | Role |
+| Axis | Values | What it restricts |
 |---|---|---|
-| Kernel, modalities, proofs | `formal/` (**Lean 4**) | 5-rule modal kernel, `ModalSystem` (`PlaceMode`), `ModalDependent`, `Group`, zero `sorry`/axioms |
-| Sorted-set Merkle filestore | `engine/` (**Lean 4** + tiny `file.c`) | Persistent `.pudding/store.pudding` log, SQL/Datalog/row queries, atomic transactions |
-| Live node & cluster server | `server/` (**Lean 4**) | `graphlang-node` binary: TCP/WebSocket protocol, `MDep.check`, 2PC quorum replication, spatial RPCs |
-| Standalone WASM evaluator | `wasm/` (**Lean 4 → C → Emscripten**) | `graphlang.wasm` pure mobile evaluator |
-| Client drivers | `drivers/python`, `drivers/ts`, `drivers/rust`, `server/GraphlangServer/Client.lean` | Thin wire clients connecting over TCP/WebSocket to `graphlang-node` (which owns the on-disk filestore) |
+| Resource | `linear`, `affine`, `relevant`, `unrestricted` | How many times a variable, capability or held amount is used |
+| Evaluation | `opaque` ⊑ `structural` ⊑ `workspace` | How far into a node evaluation reaches |
+| Place | `mobile`, at a place, a quorum | Where something is valid, and so where it runs |
+| Type | contracts and dependent types | What a handler may be given and may answer |
+| Lifetime | durable, bound to a connection | Whether a binding outlives whoever stated it |
 
-From Lean itself, you can either connect to a running `graphlang-node` via `GraphlangServer.Client`, or embed `GraphlangEngine` directly against a local `.pudding` filestore with no network hop.
+## 1. Resource
+
+A linear thing is used exactly once, an affine thing at most once, a relevant thing at
+least once. The intent is that these are checked before anything irreversible happens: a
+term that would use a linear capability twice, or not at all, is refused before its
+handler is asked.
+
+- A handler whose manifest says `mode: "linear"` answers each invocation exactly once.
+- A term may name paths as `linear` or `affine` for one evaluation.
+- What a pool holds under a lease is settled exactly once, by consuming or releasing it.
+  Nothing is created or lost: balance, held and spent always add up to what was deposited.
+- An unrestricted box cannot capture something linear from outside it; a closed linear
+  box uses up everything linear it owns and gives back an ordinary value.
+
+## 2. Evaluation
+
+`opaque` matches a node whole and looks nothing up inside it. `structural` reduces inside
+rows. `workspace` runs rules. A box may narrow the mode it sits in and never widen it, so
+data marked opaque stays as written however it is embedded.
+
+## 3. Place
+
+Something is `mobile` if it is valid everywhere: plain data, and computation over plain
+data. Something is at a place if only that place holds it: whatever a connection to that
+instance answers for. A quorum value is what `k` replicas agree on.
+
+- What is mobile may be used anywhere, including where there is no instance at all (the
+  WebAssembly build), and is the only thing that crosses between places.
+- What is at a place is used only there. To use it from elsewhere, the computation goes to
+  it: a box at that place is sent there as a term and its value, which is mobile, comes
+  back. Nothing is reached across places by accident.
+- A route reaches a place through others, one hop at a time, so the asker need only
+  reach the first. A route is a list of place names (`{"at": ["A", "B", "C"]}`); a name is
+  never taken apart, so it may contain any characters.
+- A quorum box is evaluated by every replica and has a value only if `k` agree. It can
+  use nothing that a single place holds.
+- Inside a mobile box, only mobile boxes.
+- A place is a name, not an address. Where a place is and how it is reached is the
+  cluster's business, and the same program runs when places are processes on one machine
+  or machines on a network.
+- The asker's authority travels with the computation and is not widened by travelling: a
+  box at another place may do there only what the asker's token admits.
+
+```python
+node1.eval_modal({
+    "portable": graphlang.box(graphlang.ref("ada", "shared_tag"), place="mobile"),
+    "sensor":   graphlang.box(graphlang.ref("ada", "node2_sensor"), place={"at": "node2"}),
+    "agreed":   graphlang.box(graphlang.ref("ada", "shared_tag"), place={"quorum": 2}),
+}, mode="structural")
+```
+
+## 4. Type
+
+A manifest's `inputs` and `outcomes` are telescopes: later fields may depend on earlier
+ones. Arguments that do not inhabit the inputs never reach the handler; an answer that
+does not inhabit the outcomes never reaches the asker or a continuation. `outcomeType` and
+`expectedType` do the same with dependent modal types (`Mesh/ModalDependent`).
+
+## 5. Lifetime
+
+A variable is bound with the instance as its handler: it is durable, survives restarts and
+is replicated. A capability a connection answers for lasts as long as the connection.
+Durable state changes only with the agreement of a quorum of replicas, and a minority
+changes nothing.
+
+## 6. Transactions and effects
+
+A transaction is meant to cover everything done in it, not only what it writes to the
+store. Inside one:
+
+- **Writes** to the store and to variables are seen only inside it until it closes, and
+  then become one commit, or none.
+- **Held amounts** are linear. A lease reserved in a transaction holds the amount for
+  everyone at once, and is settled exactly once: the transaction says, once, whether it is
+  to be consumed or released, a close does that, and an abort releases it. A transaction
+  cannot close without saying.
+- **Effects** on the outside world cannot be taken back by forgetting them, so they are
+  reversed. A capability's manifest names the capability that reverses it (`undo`). An
+  effect asked for in a transaction is journaled before its handler hears of it. If the
+  transaction aborts, each effect is reversed, newest first, by asking its `undo` with the
+  effect as journaled.
+- **What cannot be reversed is owed.** If nothing answers at the `undo`, or it refuses or
+  fails, or the effect names none, the reversal is declared as a capability with no
+  handler, under the asker's name, holding the effect. It is durable and visible like any
+  capability. It is discharged, once, when its `undo` succeeds: when asked to, or when the
+  `undo` capability next appears. No journaled effect is ever simply dropped: after an
+  abort each is either undone or owed (`Mesh/Compensation`, `unwind_accounts`).
+- An effect and its reversal carry the same goal id. A handler must treat a goal it has
+  seen as already done, since after a failure the instance asks again.
+- An effect whose handler refused did not happen. One whose handler went away without
+  answering may have happened, and is reversed.
+
+A payment is the case this is built for. The buyer's funds are a pool; the provider is two
+capabilities, `charge` with `undo: refund`.
+
+```python
+with node.begin() as tx:                      # aborts if the block raises
+    lease = tx.reserve(wallet, 30)            # held now, linear
+    tx.invoke(charge, {"order": "o1", "amount": 30})
+    tx.consume(wallet, lease)                 # spent when it closes
+```
+
+If the block raises after the charge, the lease goes back to the wallet and `refund` is
+asked with the charge. If the provider is down, `cap/<login>/owed/<goal>` holds the charge
+until `refund` is back, and is then discharged without anyone asking.
+
+## 7. One language, several places to run
+
+The kernel, the modalities and their proofs are Lean (`formal/`). The store (`engine/`),
+the instance and cluster (`server/`) and the standalone evaluator (`wasm/`) are Lean too
+and use the proved definitions directly where they can. The drivers (`drivers/`) only
+speak the protocol; no rule of the language lives in a driver. From Lean a program may
+connect to an instance as a client or embed the engine against a local store.
+
+## 8. Where the code is short of this
+
+Kept current; remove an item when it is no longer true.
+
+- **Place is only partly connected to the proofs.** A box is a node (`Mesh/Box`, read
+  back as written by `decode?_box`), and whether it stays where it stands is decided by the
+  place theory's own boundary policy (`whereTo_stay_iff`). A box that does not stay is
+  sent to its place; the theory says nothing about the sending, the answer, or agreement
+  among replicas, and nothing is proved of the instance's loop that asks handlers and
+  evaluates again.
+- **A quorum box is agreement on a value, not on the state it was read from.** Each
+  replica evaluates against whatever it has; nothing ties the `k` answers to one version.
+- **Authority is widened across places.** A box sent to a peer runs with the asker's
+  identity but without the caveats of the asker's token.
+- **Places are ports on one machine.** Instances listen on, and connect to, the loopback
+  address only, and are found by port.
+- **Routes are not tested**, and the drivers do not document them.
+- **What crosses the wire is still read as it came, in places.** Everything kept is
+  nodes, and so is everything read from what is kept. The body of a message is JSON, and
+  the instance reads it by key to find out what is asked: which operation, which
+  transaction, which arguments. The arguments themselves are made nodes before they are
+  checked against a contract or given to a pool.
+- **That the graph does what `Mesh/Persist` says is tested, not proved.** A node is stored
+  as its rows, each a pair of references, under the hash of those rows, which is its
+  identity (`Mesh/Cid`); there are no literals in what is stored. But the store
+  (`GraphlangEngine/Graph`) is not proved against the capability's laws, and neither is
+  its merge of a commit, place by place. Two definitions it relies on run as faster code
+  than the code proved (`Rows.canon`, `Stored.dedupExactEdges`); the two are compared by
+  test.
+- **A scope is one node, written whole.** Each write to a scope stores that scope's rows
+  again, as a difference from the last. Space was not the aim; a string of 70,000
+  characters takes 3.4 MB.
+- **The account authority's passwords are beside the graph.** Accounts, sessions, grants
+  and groups are nodes in a graph of their own; password verifiers and signing keys are a
+  JSON file, readable only by the owner.
+- **The earlier store is still in the tree and nothing uses it to keep anything.** Its
+  query languages (types, SQL, Datalog, translation rules) run on records read from nodes.
+  Its versions, trees and values (`Store/State`, `Store/Tree`, `Store/Values` and what is
+  proved of them, and `GraphlangEngine/Repo`, `History`) are used only by their own tests
+  and by the wire's names for a commit.
+- **Every node is held as a whole tree.** Long text is slow: nothing is shared or unfolded
+  on demand, and a node given by a function has no form yet.
+- **What a box says is keyed by position.** A box's mode, place and names are a list
+  (`Box.encSpec`), not a record with named fields.
+- **A transaction is one instance's.** Its writes, journal and leases' intentions are not
+  replicated, a box that leaves the place inside one is refused, and so is an effect
+  reached from inside any box. Effects reached by plain evaluation are journaled.
+- **A lease reserved in a transaction can be settled from outside it.**
+- **Reversal is tried once at abort** and again only when asked or when the `undo`
+  capability is next stated on the instance that holds the obligation. There is no timer.
+- **Only the Python driver** has the transaction calls for effects and leases.

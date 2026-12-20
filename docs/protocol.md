@@ -62,11 +62,22 @@ canonical rows form with every child written as a reference. The empty node is
 `{"rows": []}`.
 
 **JSON values.** A body may also be a plain JSON value, so applications that speak JSON
-need not build nodes themselves. A JSON value stands for the node given by the kernel's
-record, list, string and number encodings (`Kernel/Record`, `List`, `String`, `Nat`).
+need not build nodes themselves. An object is the node with a row `(value, key)` for each
+field, the key being the node of the field's name. A list is the same thing keyed by
+position: a row `(item, position)` for each item. Text is the list of its characters. Any other value is a single row `(payload, kind)`; the
+empty list is one of these, so it is not the empty object.
+
+**Identity and literals.** A node's identity is the hash of its rows as pairs of
+identities, sorted, each once. Every node has its identity this way. Written to bytes, text
+or a whole number that fits in 64 bits with a sign may be put down as a literal instead of
+its rows; that is a shorter way of writing the same node and does not change its identity.
+A list's positions and a whole number's payload are numbers in binary (`Data.pos`).
 
 *Formal:* the hash is a parameter of `receive`; nothing is assumed about it. The
-JSON-to-node mapping is `Mesh/Data` (`enc`, `enc_inj`). *Open:* fractional numbers.
+JSON-to-node mapping is `Mesh/Data` (`enc`, `enc_inj`), a node's one form is `Mesh/Canon`
+(`canon_ext`), and literals and identity are `Mesh/Cid` (`ofLiteral_literal?`, `cid_ext`).
+A number with a decimal point is its digits and its scale, so `1.5` and `1.50` are
+different nodes.
 
 ## 4. Grants
 
@@ -243,7 +254,7 @@ handle on the answers, and consuming a handle on a linear path.
   Keys and signatures use OpenSSH's Ed25519 formats (`ssh-ed25519 …`, `SSHSIG`), with the
   namespaces `graphlang-delegation` and `graphlang-message`. See `server/README.md`.
 - Section 3: the JSON-to-node mapping is fixed and proved injective
-  (`formal/Graphlang/Mesh/Data.lean`), for JSON without fractional numbers.
+  (`formal/Graphlang/Mesh/Data.lean`).
 - Evaluation, contracts (section 6), pools, transactions (one-shot, and open ones that
   nest and squash) and capability modules: see `server/README.md`.
 - Sessions, which the sections above do not cover: `cap/login` and `cap/register` are goals

@@ -30,7 +30,6 @@ The term model is the same in fos and graphlang, so the fos kernel is graphlang'
 | Nodes, step relation, bisimulation, scoping, certificates | `Kernel/Core` | proved (from fos) |
 | Computable evaluator, traces, budgets | `Kernel/Finite`, `Kernel/Semantics` | proved (from fos) |
 | Receipts, escrow, quorums, delegation trees with quotas | `Kernel/Distributed` | proved (from fos) |
-| Store lenses, codecs | `Kernel/Storage` | proved (from fos) |
 | Values, schemas, matching | `Store/Value`, `Store/Correctness` | proved (from pudding) |
 | Versions, commits, merge, load | `Store/State*`, `Store/Merge`, `Store/Load` | proved (from pudding) |
 | Datalog meaning and solver | `Store/Fixpoint` | proved (from pudding) |
@@ -48,7 +47,6 @@ The term model is the same in fos and graphlang, so the fos kernel is graphlang'
 | Linear & modal dependent types | `Mesh/Linear`, `Mesh/ModalDependent` | proved |
 | Typed effect handlers & checked continuations | `Mesh/TypedHandler` | proved; wired into `server/` via `DepCheck` |
 | First-class groups, generalized quorums & client/server groups | `Mesh/Group`, `server/GraphlangServer/Cluster` | proved; 2-phase quorum replication + cross-instance `sub/` fanout running |
-| Unified lenses & storage-as-`Source` (`Kernel/Storage` ↔ `Store/Lens` ↔ `Store/Model`) | `Mesh/UnifiedStorage` | proved |
 | Identity-indexed contracts ↔ modal dependent types | `Mesh/Contract`, `Mesh/ContractBridge` | proved; unified into `DepCheck` (`MDep.check`) in `server/` |
 | Handles: one kind, reach and drop | `Mesh/Handle` | proved (new) |
 | Shared protocol: envelope, receiver, path conventions | `Mesh/Protocol` | proved (new); wire format in [`protocol.md`](./protocol.md) |
@@ -102,12 +100,8 @@ Three things to settle:
   - Cross-replica pool/variable mutations verify canonical `expectFacts` under atomic `replTurn`
     locks held until `inst.facts` updates, verified under multi-customer concurrent booking races
     and minority partition `no_quorum` tests (`drivers/python/test_cluster_and_pools.py`).
-- **Two store interfaces and two lens definitions (joined 2026-12-19).** `Mesh/UnifiedStorage`
-  embeds `Kernel/Storage.LawfulLens` functorially into `Store/Lens.Lens` (`toPuddingLens_id`,
-  `toPuddingLens_comp`), lifts any `Kernel/Storage.GraphStore` snapshot to `Mesh/Source`
-  (`graphStoreSource`), proves both `GraphStore` writes and `PuddingDB.Log.Model` appends
-  preserve all existing `Source.Inhabits` typings, and connects `Model.Good` node hashes to
-  `Mesh/Stored.setHash`.
+- **The kernel has no store.** fos's store class (`Kernel/Storage`) is gone. To persist is a
+  capability (`Mesh/Persist`), answered by a graph of nodes (`GraphlangEngine/Graph`).
 - **Consensus and groups (joined 2026-12-19).** `Mesh/Group` states groups as `Source` nodes
   and proves one generalized threshold quorum theorem (`group_quorum_agreement`), deriving
   singleton authority (`n = 1, k = 1`), pudding unanimity (`k = n`, `unanimity_agreement`),

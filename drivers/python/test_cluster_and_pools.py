@@ -128,7 +128,7 @@ def main(binary):
             assert n2.step("cap").step("ada").step("last_slot").get()["balance"] == 1
             assert n3.step("cap").step("ada").step("last_slot").get()["balance"] == 1
 
-            # 2b. Cross-node ephemeral capability presence & invocation forwarding!
+            # 2b. Cross-node ephemeral capability presence & invocation forwarding
             ephem_conn = graphlang.connect(PORTS[0], token)
             ephem_conn.step("cap").step("ada").step("remote_echo").serve(
                 lambda args, caller: {"echo": args.get("msg"), "via": caller["login"]},
@@ -142,7 +142,7 @@ def main(binary):
                 ),
                 msg=f"Node 2 did not receive live remote presence from Node 1: {n2_facts}",
             )
-            # Rider on Node 2 invokes handler hosted on Node 1!
+            # Rider on Node 2 invokes handler hosted on Node 1
             fwd_res = n2.step("cap").step("ada").step("remote_echo").read({"msg": "hello-across-nodes"})
             assert fwd_res == [{"echo": "hello-across-nodes", "via": "ada"}], fwd_res
             # Closing handler on Node 1 withdraws presence on Node 2
@@ -168,7 +168,7 @@ def main(binary):
             except graphlang.Refused as e:
                 assert e.reason == "forbidden", e.reason
 
-            # 2d. Live Spatial Modality (`PlaceMode`: mobile, atPlace, quorum) across the 3-node cluster!
+            # 2d. Live Spatial Modality (`PlaceMode`: mobile, atPlace, quorum) across the 3-node cluster
             # Register a live ephemeral sensor pinned ONLY to Node 2, and a local handler on Node 1.
             n1_local_conn = graphlang.connect(PORTS[0], token)
             n1_local_conn.step("cap").step("ada").step("node1_local").serve(
@@ -336,7 +336,7 @@ def main(binary):
                 st = node.step("cap").step("ada").step("five_slots").get()
                 assert (st["balance"], st["held"], st["spent"]) == (0, 5, 0), (f"node{idx}", st)
 
-            # 4. Payment callback retry after hard SIGKILL crash of Node 1 -> credited EXACT ONCE!
+            # 4. Payment callback retry after hard SIGKILL crash of Node 1 -> credited EXACT ONCE
             n1.step("cap").step("ada").step("wallet").bind({"balance": 0}, manifest={"pool": True})
             raw1 = graphlang.Connection(PORTS[0])
             wallet_path = ["cap", "ada", "wallet"]
@@ -347,12 +347,12 @@ def main(binary):
             assert dep_res[0]["balance"] == 100, dep_res
             raw1.close()
 
-            # Hard-kill Node 1 immediately (SIGKILL)!
+            # Hard-kill Node 1 immediately (SIGKILL)
             os.kill(procs[0].pid, signal.SIGKILL)
             procs[0].wait(timeout=5)
             procs[0] = None
 
-            # Client fails over to Node 2 and replays the EXACT SAME deposit envelope!
+            # Client fails over to Node 2 and replays the EXACT SAME deposit envelope
             raw2 = graphlang.Connection(PORTS[1])
             raw2.heads[chain_key] = prev_before_deposit
             try:
@@ -365,7 +365,7 @@ def main(binary):
             assert n2.step("cap").step("ada").step("wallet").get()["balance"] == 100
             assert n3.step("cap").step("ada").step("wallet").get()["balance"] == 100
 
-            # 5. Quorum (2/3) continues while Node 1 is down; restarted Node 1 catches up!
+            # 5. Quorum (2/3) continues while Node 1 is down; restarted Node 1 catches up
             head_n2 = n2.step("node").read()[0]["commit"]
             n2.step("commit").step("public").read({"transaction": {
                 "base": head_n2, "message": "while node1 down",
@@ -385,7 +385,7 @@ def main(binary):
                     msg="restarted Node 1 failed to catch up missed commits & wallet deposit",
                 )
 
-                # 6. Minority partition safety: kill Node 2 & Node 3 -> Node 1 refuses writes with no_quorum!
+                # 6. Minority partition safety: kill Node 2 & Node 3 -> Node 1 refuses writes with no_quorum
                 for idx in (1, 2):
                     os.kill(procs[idx].pid, signal.SIGKILL)
                     procs[idx].wait(timeout=5)
@@ -411,7 +411,7 @@ def main(binary):
                 assert "split-brain" not in n1_restarted.step("store").step("public").read(ANY)[0]["rows"]
                 assert n1_restarted.step("cap").step("ada").step("wallet").get()["balance"] == 125
 
-                # Spatial quorum(2) read must also fail with no_quorum on the isolated minority node!
+                # Spatial quorum(2) read must also fail with no_quorum on the isolated minority node
                 try:
                     n1_restarted.eval_modal(
                         graphlang.box(graphlang.ref("ada", "shared_tag"), mode="structural", place={"quorum": 2}),

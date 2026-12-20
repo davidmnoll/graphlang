@@ -1,4 +1,4 @@
-import GraphlangEngine.History
+import GraphlangServer.Persist
 import GraphlangEngine.Socket
 import Graphlang.Mesh.Group
 import Graphlang.Mesh.Protocol
@@ -18,7 +18,7 @@ Wires `Graphlang.Mesh.Group`'s generalized threshold quorum policy (`n=1, k=1` s
   - Minority partitions fail cleanly with `"no_quorum"` without dirtying local disk;
   - Concurrent cross-replica mutations on the same pool/variable serialize via `expectFacts` +
     quorum intersection (`Mesh.Group.group_quorum_agreement`);
-  - Replicated commits carry `chainMoves` (`graphlang.chains`), so client failover retries
+  - Replicated commits carry the chain head (`graphlang.chains`), so client failover retries
     after a leader crash are absorbed as `duplicate` (exactly-once wallet/pool execution);
   - Receiving replicas immediately fan out `sub/<scope>` and `sub/manifest/<prefix>` events to
     their own live subscribers.
@@ -26,24 +26,94 @@ Wires `Graphlang.Mesh.Group`'s generalized threshold quorum policy (`n=1, k=1` s
 
 namespace Graphlang.Cluster
 
-open Lean PuddingDB PuddingDB.History Std Async
+open Lean PuddingDB Std Async
+open Graphlang.Mesh
+open Fos.Core.Finite (FNode)
 
 /-- Expected prior value of a durable fact key (for cross-replica pool/variable linearizability). -/
 structure ExpectFact where
   key : String
-  expected : Option Json
-  deriving ToJson, FromJson, BEq
+  expected : Option FNode
 
-/-- One replicated durable commit payload sent between cluster peers. -/
+instance : ToJson ExpectFact where
+  toJson ef := Json.mkObj ([("key", (ef.key : Json))] ++
+    (match ef.expected with | some n => [("expected", Eval.show_ n)] | none => []))
+
+instance : FromJson ExpectFact where
+  fromJson? j := do
+    let key ← j.getObjValAs? String "key"
+    match j.getObjVal? "expected" with
+    | .error _ | .ok .null => return ⟨key, none⟩
+    | .ok written => return ⟨key, some (← Eval.nodeOf written)⟩
+
+/-- One commit as it is sent between peers and made again on each: what it writes to what
+the instance serves, and the chain head that goes with it. -/
 structure ReplicationEntry where
   sourceId : String
   author : String
   message : String
-  changes : Array Repo.Change := #[]
-  moves : Array Repo.Move := #[]
-  chainMoves : Array Repo.Move := #[]
+  writes : List Persist.Write := []
+  chain : List Persist.Write := []
   expectFacts : Array ExpectFact := #[]
-  deriving ToJson, FromJson
+
+instance : ToJson ReplicationEntry where
+  toJson e := Json.mkObj [("sourceId", e.sourceId), ("author", e.author), ("message", e.message),
+    ("writes", toJson (e.writes.map Persist.writeJson)), ("chain", toJson (e.chain.map Persist.writeJson)),
+    ("expectFacts", toJson e.expectFacts)]
+
+instance : FromJson ReplicationEntry where
+  fromJson? j := do
+    let writes := fun (key : String) => do
+      match j.getObjVal? key with
+      | .error _ => pure []
+      | .ok ws => (← (fromJson? ws : Except String (List Json))).mapM Persist.writeOfJson
+    return { sourceId := ← j.getObjValAs? String "sourceId", author := ← j.getObjValAs? String "author"
+             message := ← j.getObjValAs? String "message", writes := ← writes "writes", chain := ← writes "chain"
+             expectFacts := (j.getObjValAs? (Array ExpectFact) "expectFacts").toOption.getD #[] }
+
+/-! ### The replication log
+
+Each entry is kept as a node, so that it can be made again on a peer that missed it. -/
+
+def replScope := "graphlang.repl"
+
+private def padSeq (n : Nat) : String :=
+  let s := toString n
+  String.ofList (List.replicate (10 - min 10 s.length) '0') ++ s
+
+private def writeNode (w : Persist.Write) : FNode :=
+  Read.obj ([("scope", Read.ofStr w.place.scope), ("key", w.place.key)] ++
+    (match w.node with | some n => [("node", n)] | none => []))
+
+private def writeOfNode (n : FNode) : Option Persist.Write := do
+  some ⟨⟨← (Read.get n "scope").bind Read.str?, ← Read.get n "key"⟩, Read.get n "node"⟩
+
+def entryNode (e : ReplicationEntry) : FNode :=
+  Read.obj [("sourceId", Read.ofStr e.sourceId), ("author", Read.ofStr e.author), ("message", Read.ofStr e.message),
+    ("writes", Read.ofItems (e.writes.map writeNode)), ("chain", Read.ofItems (e.chain.map writeNode)),
+    ("expect", Read.ofItems (e.expectFacts.toList.map fun ef =>
+      Read.obj ([("key", Read.ofStr ef.key)] ++
+        (match ef.expected with | some n => [("expected", n)] | none => []))))]
+
+def entryOf? (n : FNode) : Option ReplicationEntry := do
+  let text := fun (k : String) => (Read.get n k).bind Read.str?
+  let writes := fun (k : String) => ((Read.get n k).bind Read.items?).bind fun ws => ws.mapM writeOfNode
+  let expect ← ((Read.get n "expect").bind Read.items?).bind fun es => es.mapM fun e => do
+    some (⟨← (Read.get e "key").bind Read.str?, Read.get e "expected"⟩ : ExpectFact)
+  some { sourceId := ← text "sourceId", author := ← text "author", message := ← text "message"
+         writes := ← writes "writes", chain := ← writes "chain", expectFacts := expect.toArray }
+
+def keepEntry (kept : Persist.Handler) (index : Nat) (e : ReplicationEntry) : IO Unit :=
+  kept.keep ("repl " ++ padSeq index) [Persist.put replScope (padSeq index) (entryNode e)]
+
+def keptEntries (kept : Persist.Handler) : IO (Std.HashSet String × Array ReplicationEntry) := do
+  let mut seen : Std.HashSet String := {}
+  let mut entries : Array ReplicationEntry := #[]
+  for (_, n) in ← kept.named (← kept.head) replScope do
+    let some e := entryOf? n | continue
+    seen := seen.insert e.sourceId
+    entries := entries.push e
+  return (seen, entries)
 
 /-- Runtime cluster configuration read from environment variables. -/
 structure Config where
@@ -216,8 +286,7 @@ def forwardInvoke (cfg : Config) (targetPort : UInt16) (goal : String)
     else
       return .error ((val.getObjValAs? String "reason").toOption.getD "refused")
 
-/-- Exchange `(place, port)` identity with all peers (`op = "hello"`), returning discovered
-`(peerPlace, peerPort)` pairs. -/
+/-- Tell every peer this instance's place and port, and learn theirs. -/
 def announcePlace (cfg : Config) (selfPlace : String) (selfPort : UInt16) :
     IO (List (String × UInt16)) := do
   if cfg.peers.isEmpty || selfPort == 0 then return []
@@ -236,22 +305,18 @@ def announcePlace (cfg : Config) (selfPlace : String) (selfPort : UInt16) :
     | _ => pure ()
   return discovered
 
-/-- Execute a spatial modal box (`place: {"at": ...}` or `{"quorum": k}`) on a remote cluster
-peer (`op = "eval_at"`), shipping only mobile JSON across the wire. -/
+/-- Have a peer evaluate a box. The box goes as a node and its value comes back as one;
+nothing a connection holds crosses. The peer is told who is asking, and the mode the box
+stands in. -/
 def remoteEval (cfg : Config) (targetPort : UInt16)
-    (callerId callerLogin : String) (callerAdmin : Bool) (allowPinned : Bool)
-    (term : Json) (mode : String) (linear affine : List (List String)) (fuel : Nat) :
+    (callerId callerLogin : String) (callerAdmin : Bool) (box : Json) (mode : String) :
     IO (Except String Json) := do
   let payload := Json.mkObj [
     ("callerId", toJson callerId),
     ("callerLogin", toJson callerLogin),
     ("callerAdmin", toJson callerAdmin),
-    ("allowPinned", toJson allowPinned),
-    ("term", term),
-    ("mode", toJson mode),
-    ("linear", toJson linear),
-    ("affine", toJson affine),
-    ("fuel", toJson fuel)]
+    ("term", box),
+    ("mode", toJson mode)]
   match ← sendPeerRpc targetPort cfg.secret "eval_at" payload 10000 with
   | none => return .error "place_unreachable"
   | some val =>
