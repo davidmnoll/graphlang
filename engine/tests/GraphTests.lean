@@ -173,6 +173,15 @@ def main : IO Unit := IO.FS.withTempDir fun dir => do
   let itemSchema : PuddingDB.Schema := {
     shapes := #[.sum #[("Item.mk", #[("name", 1), ("score", 2)])], .str, .nat]
     refined := false }
+  -- Cancel between roots even if no row has been emitted.
+  let checks ← IO.mkRef 0
+  let cancel := do
+    checks.modify (· + 1)
+    return (← checks.get) >= 10
+  let missing : PuddingDB.Schema := { shapes := #[.sum #[("Missing.mk", #[])]], refined := false }
+  Graphlang.NodeQuery.streamType hq vq (· == "qscope") #[] missing
+    (fun _ => throw (IO.userError "unexpected match")) cancel
+  chk ((← checks.get) == 10) "sparse stream stops walking on cancellation"
   let tNq0 ← IO.monoMsNow
   let nv ← Graphlang.NodeQuery.loadView hq vq (· == "qscope")
   let matched ← Graphlang.NodeQuery.selectJson nv itemSchema

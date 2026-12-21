@@ -160,6 +160,8 @@ structure Handler where
   lookupAt : Cursor → Merkle.Hash → IO (Option Cursor) := fun _ _ => pure none
   /-- Direct `(keyCursor, valCursor)` entries of a scope in `v`, without materializing values. -/
   scopeCursors : Version → String → IO (List (Cursor × Cursor)) := fun _ _ => pure []
+  /-- Start a lazy scan without enumerating all leaves. -/
+  scopeRoot : Version → String → IO (Option Cursor) := fun _ _ => pure none
   /-- Materialize a single cursor on demand. -/
   materialize : Cursor → IO FNode := fun _ => pure fZero
   /-- Evaluate a term directly over disk cursors (`Graph.asNodes` + `Unfold.evalModal`),
@@ -798,9 +800,27 @@ def graph (path : System.FilePath) (writable : Bool := true) : IO Handler := do
     lookupAt := fun c kh => runAt c none fun g => g.lookupAtCursor c kh
     scopeCursors := fun v scope => run [] fun g => do
       return (← g.trieEntries (← g.scopeOf v scope)).map fun (k, n) => (⟨k.link, k.hash⟩, ⟨n.link, n.hash⟩)
+    scopeRoot := fun v scope => run none fun g => do
+      return (← g.scopeOf v scope).map fun s => ⟨s.link, s.hash⟩
     materialize := fun c => runAt c fZero fun g => g.get c.link
     evalCursor := fun v scope bindings mode lin aff term fuel =>
       run .rejectedByConstraints fun g => g.evalAtCursor v scope bindings mode lin aff term fuel }
+
+/-- Release the graph lock between reads so callbacks may themselves read the store. -/
+partial def Handler.scanTrie (h : Handler) (root : Cursor) (cancelled : IO Bool)
+    (visit : Cursor → Cursor → IO Bool) : IO Bool := do
+  if ← cancelled then return false
+  let some (.node es) ← h.readAt root | return true
+  if let [(tag, branches)] := es then
+    if tag.hash == Cid.cid (Data.kind 10) then
+      let some (.node children) ← h.readAt branches | return true
+      for (_, child) in children do
+        unless ← h.scanTrie child cancelled visit do return false
+      return true
+  for (k, v) in es do
+    if ← cancelled then return false
+    unless ← visit k v do return false
+  return true
 
 /-- Use the graph in the file at `path` directly, without the capability. For experiments. -/
 def withGraph {α : Type} (path : System.FilePath) (act : Graph → GM α) : IO α := do

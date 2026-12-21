@@ -373,6 +373,8 @@ structure Instance where
   discharging : IO.Ref (List String)
   /-- Last attempt timestamp (monotonic ms) per owed obligation, for per-obligation retry backoff. -/
   lastRetry : IO.Ref (Std.HashMap String Nat)
+  /-- Cancellation flags for active streaming store queries and streaming `cap/eval` continuations. -/
+  streamCancels : IO.Ref (Std.HashMap String (Nat × IO.Ref Bool))
 
 /-! ### What the instance keeps for itself
 
@@ -467,7 +469,7 @@ def Instance.new (root : System.FilePath) : IO Instance := do
     ← IO.mkRef (← loadTxs kept), cluster, ← IO.mkRef ⟨"127.0.0.1", 0⟩, ← IO.mkRef cluster.place, ← IO.mkRef {},
     ← IO.mkRef replSeen, ← IO.mkRef replEntries,
     ← IO.mkRef {}, ← Std.Mutex.new (),
-    ← IO.mkRef (← loadJournals kept), ← Std.Mutex.new (), ← IO.mkRef [], ← IO.mkRef {}⟩
+    ← IO.mkRef (← loadJournals kept), ← Std.Mutex.new (), ← IO.mkRef [], ← IO.mkRef {}, ← IO.mkRef {}⟩
 
 /-! ### Rights -/
 
@@ -529,6 +531,12 @@ def Instance.answer (inst : Instance) (goalPath : List String) (goal : String) (
 
 def Instance.finish (inst : Instance) (goalPath : List String) (goal : String) : IO Lean.Json :=
   inst.envelope ("end" :: goalPath) "proof" (Lean.Json.mkObj [("goal", goal)])
+
+/-- Exhaustive completion marker (`0 = ∅` written to the querier when a streaming query
+or continuation search finishes exhaustively). -/
+def Instance.finishExhausted (inst : Instance) (goalPath : List String) (goal : String) : IO Lean.Json :=
+  inst.envelope ("end" :: goalPath) "proof"
+    (Lean.Json.mkObj [("goal", goal), ("exhaustive", true), ("marker", Eval.show_ Fos.Core.Finite.fZero)])
 
 def Instance.refusal (inst : Instance) (goalPath : List String) (goal : String) (reason : String)
     (detail : Lean.Json := .null) : IO Lean.Json :=
@@ -1282,6 +1290,74 @@ def Instance.ask (inst : Instance) (callerId callerLogin : String) (goal : Strin
   handler.push (← inst.finish path id)
   return .error "timeout"
 
+/-- Ask a handler capability and stream every validated answer directly into `onAnswer`
+as it arrives over time, returning `.ok ()` when the handler closes exhaustively (`end`),
+or `.error reason` on refusal/contract error/timeout. When `forceLinear` or `fact.says.linear`
+is set, the linear modality enforces single-shot discharge (`discharge .linear`). -/
+def Instance.askStream (inst : Instance) (callerId callerLogin : String) (goal : String)
+    (fact : Fact) (handler : Conn) (forceLinear : Bool := false)
+    (callFrames : List Fos.Core.Finite.FNode := []) (callArgs : Lean.Json := .null)
+    (tx : Option String := none) (cancelled : Option (IO.Ref Bool) := none)
+    (onAnswer : Lean.Json → IO Bool) : IO (Except String Unit) := do
+  let bound ← match fieldsIn fact.manifest "inputs" with
+    | none => pure (some [])
+    | some inputs => pure (Judge.checkContract [] inputs (Eval.data callArgs))
+  let some bound := bound | return .error "contract"
+  let contract := (fieldsIn fact.manifest "outcomes").map fun outcomes => (bound, outcomes)
+  let depOutcome := ((Read.get fact.manifest "outcomeType").filter (· != Read.null)).map fun spec =>
+    let frames := if callFrames.isEmpty && !callArgs.isNull then
+        match DepCheck.typedNodeOf callArgs with
+        | .ok argNode => [argNode]
+        | .error _ => []
+      else callFrames
+    ((DepCheck.Spec.read spec).toOption, frames)
+  let linear := forceLinear || fact.says.linear
+  let inbox : Conn := ⟨0, ← Std.CloseableChannel.new⟩
+  let id := hashOf (goal ++ "\nstream\n" ++ capKey fact.path).toUTF8
+  let path := "cap" :: fact.path
+  if linear then inst.board.modify fun b => ⟨id :: b.pending, []⟩
+  if let some t := tx then
+    inst.journal t (.effect id fact.path (Eval.data callArgs) fact.says.undo none ⟨callerId, callerLogin⟩ :: ·)
+  inst.pending.modify (·.insert id
+    { asker := inbox, askerPath := path, handler := handler.id, linear, contract, depOutcome,
+      handlerConn := some handler, tx })
+  handler.push (← inst.envelope path "goal" (Lean.Json.mkObj
+    [("goal", id), ("from", Lean.Json.mkObj [("id", callerId), ("login", callerLogin)]), ("args", callArgs)]))
+  let cleanup := do
+    inst.pending.modify (·.erase id)
+    if linear then inst.board.modify fun b => ⟨b.pending.filter (· != id), []⟩
+  let mut idle := 0
+  while idle < 1500 do
+    if let some c := cancelled then
+      if ← c.get then
+        cleanup
+        handler.push (← inst.finish path id)
+        return .ok ()
+    match ← inbox.out.tryRecv with
+    | some reply =>
+      idle := 0
+      let kind := ((reply.getObjValAs? (List String) "path").toOption.bind (·.head?)).getD ""
+      let body := (reply.getObjVal? "body").toOption.getD .null
+      if kind == "answer" then
+        let val := (body.getObjVal? "value").toOption.getD .null
+        let keep ← onAnswer val
+        if !keep then
+          cleanup
+          handler.push (← inst.finish path id)
+          return .ok ()
+      else if kind == "end" then
+        cleanup
+        return .ok ()
+      else
+        cleanup
+        return .error ((body.getObjValAs? String "reason").toOption.getD "refused")
+    | none =>
+      idle := idle + 1
+      IO.sleep 20
+  cleanup
+  handler.push (← inst.finish path id)
+  return .error "timeout"
+
 /-- Learn the peers' place names and reachable addresses, so a box at a place can be sent there. -/
 def Instance.discoverPeers (inst : Instance) : IO Unit := do
   if inst.cluster.peers.isEmpty then return
@@ -1596,17 +1672,21 @@ def Instance.eval (inst : Instance) (conn : Conn) (actor : Actor) (goalPath : Li
   let variables := facts.toList.filterMap fun (key, f) =>
     if f.variable && see f.path then some (f.path, (inTx.lookup key).getD f.value) else none
   let boxed := Eval.hasBox written
+  let streamMode := (args.getObjValAs? Bool "stream").toOption == some true
   let outerMode := modeOpt.getD .structural
   let boxFuel := (args.getObjValAs? Nat "fuel").toOption.getD Eval.maxFuel
   let runAfterBoxes (term : Fos.Core.Finite.FNode) : IO (Array Lean.Json) := do
     let fuel := (args.getObjValAs? Nat "fuel").toOption.getD ((Eval.refsIn term).length + 1)
     let useModal := boxed || modeOpt.isSome || !reqLinear.isEmpty || !reqAffine.isEmpty
-    let finish := fun (bound : List (List String × Fos.Core.Finite.FNode))
-        (extraLinear : List (List String)) (ansFrames : List Fos.Core.Finite.FNode) => do
+    let evalOnce := fun (bound : List (List String × Fos.Core.Finite.FNode))
+        (extraLinear : List (List String)) (ansFrames : List Fos.Core.Finite.FNode) =>
       let allLinear := ((reqLinear ++ extraLinear).eraseDups).map Data.name
       let allAffine := reqAffine.map Data.name
       let mode := modeOpt.getD .structural
-      match Judge.evaluate useModal mode bound allLinear allAffine term fuel expectedTypeOpt ansFrames with
+      Judge.evaluate useModal mode bound allLinear allAffine term fuel expectedTypeOpt ansFrames
+    let finish := fun (bound : List (List String × Fos.Core.Finite.FNode))
+        (extraLinear : List (List String)) (ansFrames : List Fos.Core.Finite.FNode) => do
+      match evalOnce bound extraLinear ansFrames with
       | .ok none values _ =>
         inst.done goalPath goal (Lean.Json.mkObj [("values", Lean.Json.arr (values.map Eval.show_).toArray)])
       | .ok (some status) values unbound =>
@@ -1627,7 +1707,17 @@ def Instance.eval (inst : Instance) (conn : Conn) (actor : Actor) (goalPath : Li
     -- What the asker cannot see is, to them, not bound.
     let handled := left.filterMap fun p =>
       if see p then (facts[capKey p]?).bind fun f => f.conn.map fun c => (f, c) else none
-    if handled.isEmpty || handled.length != left.length then return ← finish variables [] []
+    if handled.isEmpty || handled.length != left.length then
+      if streamMode then
+        match evalOnce variables [] [] with
+        | .ok _ values _ =>
+          let mut outs : Array Lean.Json := Array.mkEmpty (values.length + 1)
+          for v in values do
+            outs := outs.push (← inst.answer goalPath goal (Eval.show_ v))
+          outs := outs.push (← inst.finishExhausted goalPath goal)
+          return outs
+        | .refused reason detail => return ← inst.refuse goalPath goal reason detail
+      return ← finish variables [] []
     let mut linearHandlers : List (List String) := []
     for (f, _) in handled do
       unless mayInvoke groups facts actor.admin actor.id actor.login f.path && actor.permits ("cap" :: f.path) do
@@ -1650,8 +1740,73 @@ def Instance.eval (inst : Instance) (conn : Conn) (actor : Actor) (goalPath : Li
           return ← inst.refuse goalPath goal "rejected_by_constraints" (toJson f.path)
     -- If the continuation captures any linear variable or handler, handlers must resume it exact once.
     let contIsLinear := !reqLinear.isEmpty || !linearHandlers.isEmpty
-    -- The answers come back on other connections, possibly this one, so the wait must not
-    -- hold this connection's reader. What follows runs when they have arrived.
+    -- Streaming continuation mode: each validated answer from the handler immediately resumes
+    -- the continuation and writes each produced result directly to the querier over time,
+    -- terminating with the exhaustive `0 = ∅` marker (`end`) once the handler exhausts.
+    if streamMode then
+      let cancelRef ← IO.mkRef false
+      inst.streamCancels.modify (·.insert goal (conn.id, cancelRef))
+      discard <| IO.asTask (prio := .dedicated) do
+        try
+          let mut bound := variables
+          let mut ansRows : List (Fos.Core.Finite.FNode × Fos.Core.Finite.FNode) := []
+          let mut ansFrames : List Fos.Core.Finite.FNode := []
+          let mut failed : Option (Array Lean.Json) := none
+          let leading := handled.dropLast
+          for (f, handler) in leading do
+            match ← inst.ask actor.id actor.login goal f handler contIsLinear ansFrames .null (within.map (·.id)) with
+            | .ok value =>
+              if let .ok typedV := DepCheck.typedNodeOf value then
+                ansFrames := typedV :: ansFrames
+                ansRows := (typedV, Read.ofStr ("/".intercalate f.path)) :: ansRows
+              match Eval.dataNode value with
+              | .ok node => bound := (f.path, node) :: bound
+              | .error message =>
+                failed := some (← inst.refuse goalPath goal "invalid_answer" message)
+                break
+            | .error reason =>
+              failed := some (← inst.refuse goalPath goal reason (toJson f.path))
+              break
+          if let some outs := failed then
+            for out in outs do conn.push out
+          else if let some (lastF, lastHandler) := handled.getLast? then
+            let errRef ← IO.mkRef (none : Option (String × Lean.Json))
+            let streamRes ← inst.askStream actor.id actor.login goal lastF lastHandler contIsLinear
+                ansFrames .null (within.map (·.id)) (some cancelRef) fun value => do
+              if ← cancelRef.get then return false
+              let mut frames' := ansFrames
+              let mut rows' := ansRows
+              if let .ok typedV := DepCheck.typedNodeOf value then
+                frames' := typedV :: frames'
+                rows' := (typedV, Read.ofStr ("/".intercalate lastF.path)) :: rows'
+              match Eval.dataNode value with
+              | .error message =>
+                errRef.set (some ("invalid_answer", (message : Lean.Json)))
+                return false
+              | .ok node =>
+                let bound' := (lastF.path, node) :: bound
+                let finalFrames := if rows'.isEmpty then frames' else Fos.Core.Finite.ofFRows rows' :: frames'
+                match evalOnce bound' linearHandlers finalFrames with
+                | .ok _ values _ =>
+                  for v in values do
+                    if ← cancelRef.get then return false
+                    conn.push (← inst.answer goalPath goal (Eval.show_ v))
+                  return true
+                | .refused reason detail =>
+                  errRef.set (some (reason, detail))
+                  return false
+            match ← errRef.get, streamRes with
+            | some (reason, detail), _ =>
+              conn.push (← inst.refusal goalPath goal reason detail)
+            | none, .error reason =>
+              conn.push (← inst.refusal goalPath goal reason (toJson lastF.path))
+            | none, .ok () =>
+              unless ← cancelRef.get do
+                conn.push (← inst.finishExhausted goalPath goal)
+        finally
+          inst.streamCancels.modify (·.erase goal)
+      return #[]
+    -- Non-streaming default: await handler answer(s) and return one batched `{"values": [...]}`.
     discard <| IO.asTask (prio := .dedicated) do
       let mut bound := variables
       let mut ansRows : List (Fos.Core.Finite.FNode × Fos.Core.Finite.FNode) := []
@@ -2203,6 +2358,71 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
         let found ← visibleLiveFacts
         pure (found.map fun (f, _) => factToNode f).toArray
       else pure #[]
+    let withinScope := scopeKeys.head?
+    -- Streaming store query (`"stream": true`): push each matching row directly to the
+    -- querier as disk cursors are visited, and write the exhaustive `0 = ∅` marker (`end`)
+    -- when the search completes.
+    if (q.getObjValAs? Bool "stream").toOption == some true &&
+        (lang == some "type" || lang == some "sql" || lang == some "datalog") then
+      let head ← inst.store.head
+      let branchId := (branch.lookup "branch").bind fun j => (j.getStr?).toOption
+      let reqCommit := (q.getObjValAs? String "commit").toOption
+      let targetId := (branchId <|> reqCommit).getD head.id
+      let some version ← inst.store.find? targetId
+        | return ← inst.refuse goalPath goal "unknown_commit"
+      let rules ← Service.rulesOf inst.store version
+      if rules.isEmpty then
+        let baseVisible ← Pudding.Auth.reading root fun _ c =>
+          pure (c.visible actor.principal.user.id actor.principal.limits)
+        let visible := fun s => baseVisible s && withinScope.all (· == s) &&
+          (s != Persist.ownScope "chains" || withinScope == some (Persist.ownScope "chains"))
+        let aliases : PuddingDB.Query.Aliases ← match q.getObjVal? "aliases" with
+          | .ok value =>
+            match (fromJson? value : Except String PuddingDB.Query.Aliases) with
+            | .ok a => pure a
+            | .error e => return ← inst.refuse goalPath goal "invalid_query" e
+          | .error _ => pure []
+        let .ok spec := q.getObjVal? "spec"
+          | return ← inst.refuse goalPath goal "invalid_query" "missing spec"
+        let cancelRef ← IO.mkRef false
+        let runStream : (Lean.Json → IO Bool) → IO (Except String Unit) ← match lang with
+          | some "type" =>
+            match (fromJson? spec : Except String PuddingDB.Schema) with
+            | .error e => return ← inst.refuse goalPath goal "invalid_query" e
+            | .ok schema => pure fun emit => do
+              Graphlang.NodeQuery.streamType inst.store version visible extraNodes schema emit cancelRef.get
+              return .ok ()
+          | some "sql" =>
+            let plan := spec.getStr? >>= fun sql =>
+              PuddingDB.Query.plan sql ((q.getObjVal? "params").toOption.getD .null) aliases
+            match plan with
+            | .error e => return ← inst.refuse goalPath goal "invalid_query" e
+            | .ok p => pure fun emit =>
+              Graphlang.NodeQuery.streamSql inst.store version visible extraNodes p emit cancelRef.get
+          | some "datalog" =>
+            match (fromJson? spec : Except String PuddingDB.Datalog.Program) with
+            | .error e => return ← inst.refuse goalPath goal "invalid_query" e
+            | .ok prog =>
+              let lim := if actor.principal.user.role == .admin then none else some 5000000
+              pure fun emit =>
+                Graphlang.NodeQuery.streamDatalog inst.store version visible extraNodes prog aliases lim emit cancelRef.get
+          | _ => return ← inst.refuse goalPath goal "invalid_query" "unsupported language"
+        inst.streamCancels.modify (·.insert goal (conn.id, cancelRef))
+        discard <| IO.asTask (prio := .dedicated) do
+          try
+            let res ← runStream fun rowJson => do
+              if ← cancelRef.get then return false
+              conn.push (← inst.answer goalPath goal rowJson)
+              return true
+            match res with
+            | .ok () =>
+              unless ← cancelRef.get do
+                conn.push (← inst.finishExhausted goalPath goal)
+            | .error e =>
+              conn.push (← inst.refusal goalPath goal "invalid_query" e)
+          finally
+            inst.streamCancels.modify (·.erase goal)
+        return #[]
     let within := match scopeKeys with | s :: _ => [("within", (s : Lean.Json))] | [] => []
     inst.answered goalPath goal (← Service.handle inst.store root (serviceArgs "query" token q (within ++ branch)) [] #[] extraNodes)
   | some (.commit scope diff) =>
@@ -2594,6 +2814,11 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
     return #[← inst.finish goalPath goal]
   | some (.finish _ body) =>
     let .ok about := body.getObjValAs? String "goal" | inst.refuse goalPath goal "invalid_request"
+    if let some (ownerConn, cancelRef) := (← inst.streamCancels.get)[about]? then
+      if ownerConn == conn.id then
+        cancelRef.set true
+        inst.streamCancels.modify (·.erase about)
+        return #[← inst.finish goalPath goal]
     if let some p := (← inst.pending.get)[about]? then
       if p.asker.id == conn.id && p.handler != conn.id then
         -- The asker has had enough. The handler is told, and nothing more is passed on.
@@ -2960,6 +3185,11 @@ def Instance.closed (inst : Instance) (conn : Conn) : IO Unit := do
   inst.facts.modify fun m => mine.foldl (fun m (k, _) => m.erase k) m
   inst.subs.modify (·.filter (·.conn.id != conn.id))
   inst.factSubs.modify (·.filter (·.conn.id != conn.id))
+  let activeStreams ← inst.streamCancels.get
+  for (g, (ownerConn, cancelRef)) in activeStreams.toList do
+    if ownerConn == conn.id then
+      cancelRef.set true
+      inst.streamCancels.modify (·.erase g)
   unless mine.isEmpty do
     let selfAddr ← inst.selfAddr.get
     for (_, f) in mine do

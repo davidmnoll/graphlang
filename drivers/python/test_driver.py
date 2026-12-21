@@ -37,6 +37,21 @@ def main(binary):
             rows = node.step("store").step("public").read(ANY)[0]["rows"]
             assert "héllo\tworld" in rows and {"Todo.mk": {"done": False, "title": "write"}} in rows, rows
 
+            store = node.step("store").step("public")
+            todo = {"shapes": [{"sum": {"ctors": [["Todo.mk", [["done", 1], ["title", 2]]]]}},
+                               {"sum": {"ctors": [["Bool.true", []], ["Bool.false", []]]}}, "str"],
+                    "refined": False}
+            sql = {"language": "sql", "spec": "SELECT .title FROM Todo", "aliases": [["Todo", todo]]}
+            for query in (ANY, sql, dict(sql, spec="SELECT .title FROM Todo WHERE .title = $title", params={"title": "missing"})):
+                expected = store.read(query)[0]["rows"]
+                stream = store.stream(query)
+                assert sorted(list(stream), key=repr) == sorted(expected, key=repr)
+                assert stream.exhaustive and stream.end_marker == {}, stream.end_marker
+            stream = store.stream(ANY)
+            assert len(stream.take()) == 1
+            stream.cancel()
+            assert stream.ended and not stream.exhaustive and stream.take() == []
+
             # History is data: the previous commit is one key away.
             keys = [row[1].get("text") for row in node.step("node").read()[0]["rows"]]
             assert {"state", "previous", "message", "author"} <= set(keys), keys
@@ -397,6 +412,24 @@ def main(binary):
                 refused(lambda: grace.eval(R("ada", "board", "clock")), "unbound")   # she cannot see it
                 board.step("broken").serve(lambda args, caller: 1 / 0)
                 refused(lambda: ada.eval(R("ada", "board", "broken")), "handler_error")
+                def numbers(args, caller):
+                    yield from range(3)
+
+                def interrupted(args, caller):
+                    yield 7
+                    raise ValueError("interrupted")
+
+                board.step("numbers").serve(numbers)
+                board.step("interrupted").serve(interrupted)
+                path = ["ada", "board", "numbers"]
+                for linear, expected in (([], [0, 1, 2]), ([path], [0])):
+                    stream = ada.eval_stream({"n": R(*path)}, linear=linear)
+                    assert list(stream) == [{"n": n} for n in expected]
+                    assert stream.exhaustive and stream.end_marker == {}
+                stream = ada.eval_stream(R("ada", "board", "interrupted"))
+                assert stream.take() == [7]
+                refused(lambda: stream.take(), "handler_error")
+                assert not stream.exhaustive
                 # Signed delegation: a key is given part of what the account may do.
                 keys = tempfile.mkdtemp()
                 k1, k2 = graphlang.Key.generate(keys + "/k1"), graphlang.Key.generate(keys + "/k2")

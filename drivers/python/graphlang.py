@@ -147,27 +147,37 @@ class _Flow:
 
 
 class Stream:
-    """The answers to one invocation, taken as they are asked for. The capability computes
-    an answer only once it has been asked for: `take(n)` grants what it needs and no more."""
+    """The answers to one invocation, query, or evaluation continuation, received over time
+    as the node writes proofs to the querier, closing with an exhaustive `end` (`0`) marker."""
 
-    def __init__(self, connection, path, token, body, credit):
-        if credit < 1:
-            raise ValueError("ask for at least one answer to start with")
+    def __init__(self, connection, path, token, body, credit=1, push_stream=False):
         self._connection = connection
         self.path = list(path)
         self._token = token
         body = dict(body or {})
-        body["credit"] = credit
+        self._use_credit = not push_stream
+        if push_stream:
+            body["stream"] = True
+            self._granted = 0
+        else:
+            if credit < 1:
+                raise ValueError("ask for at least one answer to start with")
+            body["credit"] = credit
+            self._granted = credit    # asked for and not yet received
         self.goal, replies = connection._deliver(self.path, "goal", body, token, first_only=True)
         with connection._state:
             self._q = connection._waiting.get(self.goal)
         self._first = [replies[0]]
-        self._granted = credit    # asked for and not yet received
         self.ended = False
+        self.exhaustive = False
+        self.end_marker = None
 
     def _next(self, timeout):
         if self._first:
             return self._first.pop()
+        if self._q is None:
+            self.ended = True
+            return {"path": ["end"] + self.path, "body": {"goal": self.goal}}
         try:
             env = self._q.get(timeout=timeout)
         except queue.Empty:
@@ -186,18 +196,23 @@ class Stream:
         """Up to `n` more answers: fewer only if the stream has ended."""
         out = []
         while len(out) < n and not self.ended:
-            short = (n - len(out)) - self._granted
-            if short > 0 and not self._first:
-                self._connection.send(self.path, "goal", {"goal": self.goal, "credit": short}, self._token)
-                self._granted += short
+            if self._use_credit:
+                short = (n - len(out)) - self._granted
+                if short > 0 and not self._first:
+                    self._connection.send(self.path, "goal", {"goal": self.goal, "credit": short}, self._token)
+                    self._granted += short
             env = self._next(timeout)
             kind = env["path"][0]
             if kind == "answer":
-                self._granted -= 1
+                if self._use_credit:
+                    self._granted -= 1
                 out.append(env["body"]["value"])
             else:
                 self._close()
-                if kind == "refuse":
+                if kind == "end":
+                    self.exhaustive = bool(env["body"].get("exhaustive", False))
+                    self.end_marker = env["body"].get("marker")
+                elif kind == "refuse":
                     raise Refused(env["body"].get("reason"), env["body"].get("detail"))
         return out
 
@@ -696,11 +711,13 @@ class Handle:
         return self._connection.send(list(self.path), "proof", body, self._token, timeout)
 
     def stream(self, body=None, credit=1):
-        """Under `cap/<name…>`: invoke, and take the answers as they are wanted. The
-        capability is asked for `credit` answers to begin with; `take(n)` on what is
-        returned asks for more, and `cancel()` stops it. `credit` is a reserved key of the
-        body."""
-        return Stream(self._connection, self.path, self._token, body, credit)
+        """Stream answers as they arrive over time:
+        - Under `store/<scope>`: streams matching rows incrementally and closes with an
+          exhaustive `0` (`{}`) `end` marker.
+        - Under `cap/eval`: streams continuation outputs as handlers produce answers.
+        - Under `cap/<name…>`: pull-based capability stream with `credit` backpressure."""
+        push = (bool(self.path) and self.path[0] == "store") or list(self.path) == ["cap", "eval"]
+        return Stream(self._connection, self.path, self._token, body, credit=credit, push_stream=push)
 
     def narrow(self, read=None, write=None, ops=None, seconds=3600):
         """A handle at the same position with less authority. `None` leaves a limit as it is."""
@@ -849,6 +866,23 @@ class Handle:
         if expected_type is not None:
             body["expectedType"] = expected_type
         return Handle(self._connection, self._token, ("cap", "eval")).read(body)[0]
+
+    def eval_stream(self, term, fuel=None, mode=None, linear=None, affine=None, expected_type=None):
+        """Evaluate a term with streaming continuations: each handler answer resumes the
+        continuation and writes its result directly to the querier over time, closing with
+        the exhaustive `0` (`{}`) `end` marker."""
+        body = {"term": term}
+        if fuel is not None:
+            body["fuel"] = fuel
+        if mode is not None:
+            body["mode"] = mode
+        if linear is not None:
+            body["linear"] = [list(p) for p in linear]
+        if affine is not None:
+            body["affine"] = [list(p) for p in affine]
+        if expected_type is not None:
+            body["expectedType"] = expected_type
+        return Handle(self._connection, self._token, ("cap", "eval")).stream(body)
 
     def ping(self):
         """Lightweight liveness check (`cap/ping`) that refreshes server idle timers."""

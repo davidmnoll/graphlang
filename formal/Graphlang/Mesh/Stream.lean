@@ -157,4 +157,106 @@ theorem observed_prefix (log : List α) {i j : Nat} (h : i ≤ j) :
 
 end Log
 
+/-! ## Streaming writes to a querier & continuation streams
+
+A query or continuation runs as a writer pushing proofs to the querier node over time:
+each produced witness is written as `.value a`, and exhaustive completion is signaled by
+writing the empty marker `.exhausted` (the empty node `0 = ∅`, serialized as `end` on the
+wire). A linear continuation (`linear = true`) consumes at most one streamed answer before
+closing; a persistent continuation resumes on every streamed answer until exhaustion. -/
+
+/-- One message written by a streaming query or continuation to the querier node. -/
+inductive StreamWrite (α : Type) where
+  | value (a : α)
+  | exhausted
+  deriving DecidableEq, Repr
+
+namespace Producer
+variable {α β : Type}
+
+/-- Emit up to `n` steps of `p` as writes to the querier, emitting `.exhausted` (`0`)
+if and only if the stream reaches `none` within `n` steps. -/
+def emitWrites (p : Producer α) : Nat → p.State → List (StreamWrite α)
+  | 0, _ => []
+  | n + 1, s =>
+    match p.next s with
+    | none => [.exhausted]
+    | some (a, s') => .value a :: p.emitWrites n s'
+
+/-- Whether `p` reaches exhaustive completion (`none`) within `n` steps. -/
+def ExhaustsWithin (p : Producer α) : Nat → p.State → Prop
+  | 0, _ => False
+  | n + 1, s =>
+    match p.next s with
+    | none => True
+    | some (_, s') => p.ExhaustsWithin n s'
+
+/-- The exhaustive marker `.exhausted` (`0`) is written iff the stream actually exhausted. -/
+theorem exhausted_mem_emitWrites_iff (p : Producer α) :
+    ∀ (n : Nat) (s : p.State),
+      StreamWrite.exhausted ∈ p.emitWrites n s ↔ p.ExhaustsWithin n s
+  | 0, _ => by simp [emitWrites, ExhaustsWithin]
+  | n + 1, s => by
+    simp only [emitWrites, ExhaustsWithin]
+    cases p.next s with
+    | none => simp
+    | some pair =>
+      simp only [List.mem_cons, reduceCtorEq, false_or]
+      exact exhausted_mem_emitWrites_iff p n pair.2
+
+/-- The values written before exhaustion are exactly `p.take n s`. -/
+theorem values_emitWrites (p : Producer α) :
+    ∀ (n : Nat) (s : p.State),
+      (p.emitWrites n s).filterMap (fun | .value a => some a | .exhausted => none) = p.take n s
+  | 0, _ => rfl
+  | n + 1, s => by
+    simp only [emitWrites, take]
+    cases p.next s with
+    | none => rfl
+    | some pair =>
+      exact congrArg (pair.1 :: ·) (values_emitWrites p n pair.2)
+
+/-- A continuation `k : α → β` fed by a streaming producer `p`:
+- when `linear = true`, the linear modality enforces single-shot resumption (at most one
+  answer resumes `k`, then the continuation closes immediately);
+- when `linear = false`, every streamed answer resumes `k` and writes its result to the
+  querier until `p` exhausts. -/
+def contStream (p : Producer α) (linear : Bool) (k : α → β) : Producer β where
+  State := Option p.State
+  next
+    | none => none
+    | some s =>
+      match p.next s with
+      | none => none
+      | some (a, s') => some (k a, if linear then none else some s')
+
+/-- Linear modality theorem: a linear continuation resumes at most once regardless of how
+many values the upstream handler can produce. -/
+theorem linear_contStream_at_most_one (p : Producer α) (k : α → β) (n : Nat) (s : p.State) :
+    ((p.contStream true k).take n (some s)).length ≤ 1 := by
+  cases n with
+  | zero => simp [take]
+  | succ m =>
+    simp only [take, contStream, ↓reduceIte]
+    cases p.next s with
+    | none => simp
+    | some pair =>
+      cases m <;> simp [take]
+
+/-- Persistent continuation theorem: a non-linear continuation streams `k` over every
+value produced by `p` in exact order. -/
+theorem persistent_contStream_take (p : Producer α) (k : α → β) :
+    ∀ (n : Nat) (s : p.State),
+      (p.contStream false k).take n (some s) = (p.take n s).map k
+  | 0, _ => rfl
+  | n + 1, s => by
+    simp only [take, contStream, Bool.false_eq_true, ↓reduceIte]
+    cases p.next s with
+    | none => rfl
+    | some pair =>
+      simp only [List.map_cons]
+      exact congrArg (k pair.1 :: ·) (persistent_contStream_take p k n pair.2)
+
+end Producer
+
 end Graphlang.Mesh

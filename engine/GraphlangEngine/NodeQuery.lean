@@ -255,10 +255,11 @@ private partial def visitNode (store : Persist.Handler) (r : NodeRef) :
 /-- Collect visible record roots directly as disk `Persist.Cursor` handles (zero value
 materialization) plus any live `FNode`s. -/
 def loadView (store : Persist.Handler) (v : Persist.Version) (visible : String → Bool)
-    (extraNodes : Array FNode := #[]) : IO NativeView := do
+    (extraNodes : Array FNode := #[]) (cancelled : IO Bool := pure false) : IO NativeView := do
   let mut roots : Array NodeRef := #[]
   for scope in (← store.scopes v).filter visible do
     for (kCur, vCur) in ← store.scopeCursors v scope do
+      if ← cancelled then return { store, objects := #[] }
       match ← store.readAt kCur with
       | some (.node [(tagCur, _)]) =>
         if tagCur.hash == cidMemberTag then
@@ -274,7 +275,9 @@ def loadView (store : Persist.Handler) (v : Persist.Version) (visible : String �
   for n in extraNodes do
     roots := roots.push (NodeRef.ofFNode n)
   let (_, (objs, byCid, triples)) ← (do
-    for r in roots do discard <| visitNode store r).run (#[], {}, [])
+    for r in roots do
+      if ← liftM (m := IO) cancelled then break
+      discard <| visitNode store r).run (#[], {}, [])
   return { store, objects := objs, byCid, triples }
 
 /-- Native `type` query: select matching `NodeRef`s directly using `matchesSchema`. -/
@@ -572,5 +575,125 @@ def runDatalog (p : Datalog.Program) (aliases : Aliases) (nv : NativeView) (mode
       return .ok (if mode == .execute then Json.mkObj [("rows", toJson rows)]
         else Json.mkObj [("plan", plan), ("rows", toJson rows), ("returned", toJson rows.size),
           ("steps", toJson work), ("elapsedNs", toJson elapsed)])
+
+/-! ### Truly incremental streaming queries (emitting rows as disk cursors are visited) -/
+
+private partial def streamVisitNode (store : Persist.Handler) (seenRef : IO.Ref (Std.HashSet Merkle.Hash))
+    (cancelled : IO Bool) (onNode : NodeRef → IO Bool) (r : NodeRef) : IO (Bool × Bool) := do
+  if ← cancelled then return (false, false)
+  -- Returns `(isValidRecord, keepGoing)`.
+  if (← seenRef.get).contains r.cid then return (true, true)
+  if (isBool? r).isSome then
+    seenRef.modify (·.insert r.cid)
+    return (true, ← onNode r)
+  if ← isStr store r then
+    seenRef.modify (·.insert r.cid)
+    return (true, ← onNode r)
+  if ← isInt store r then
+    seenRef.modify (·.insert r.cid)
+    return (true, ← onNode r)
+  if let some xs ← seqItems? store r then
+    for x in xs do
+      let (ok, cont) ← streamVisitNode store seenRef cancelled onNode x
+      if !cont then return (ok, false)
+      if !ok then return (false, true)
+    seenRef.modify (·.insert r.cid)
+    return (true, ← onNode r)
+  if let some (_, fieldsRef) ← ctor? store r then
+    let some fields ← objectFields? store fieldsRef | return (false, true)
+    for (_, vRef) in fields do
+      let (ok, cont) ← streamVisitNode store seenRef cancelled onNode vRef
+      if !cont then return (ok, false)
+      if !ok then return (false, true)
+    seenRef.modify (·.insert r.cid)
+    return (true, ← onNode r)
+  return (false, true)
+
+/-- Stream reachable `NodeRef`s across visible scopes (and optional live `FNode`s) one by one
+without buffering the whole scope; stops early as soon as `onNode` returns `false`. -/
+def streamNodes (store : Persist.Handler) (v : Persist.Version) (visible : String → Bool)
+    (extraNodes : Array FNode) (onNode : NodeRef → IO Bool) (cancelled : IO Bool := pure false) : IO Unit := do
+  let seenRef ← IO.mkRef (∅ : Std.HashSet Merkle.Hash)
+  let mut keepGoing := true
+  for scope in (← store.scopes v).filter visible do
+    if !keepGoing then break
+    let some root ← store.scopeRoot v scope | continue
+    keepGoing ← store.scanTrie root cancelled fun kCur vCur => do
+      let root? : Option NodeRef ← match ← store.readAt kCur with
+        | some (.node [(tagCur, _)]) =>
+          pure (if tagCur.hash == cidMemberTag then some (.disk vCur) else none)
+        | some (.atom .str _ _) =>
+          match ← store.readAt vCur with
+          | some (.node edges) =>
+            if edges.all (fun (ek, _) => ek.hash == cidValueKey || ek.hash == cidLayoutKey) then
+              pure ((edges.find? (fun (ek, _) => ek.hash == cidValueKey)).map fun (_, tv) => .disk tv)
+            else pure none
+          | _ => pure none
+        | _ => pure none
+      if let some r := root? then
+        let (_, cont) ← streamVisitNode store seenRef cancelled onNode r
+        return cont
+      return true
+  for n in extraNodes do
+    if !keepGoing then break
+    let (_, cont) ← streamVisitNode store seenRef cancelled onNode (NodeRef.ofFNode n)
+    keepGoing := cont
+
+/-- Stream `type` query matches directly as each matching disk cursor is discovered. -/
+def streamType (store : Persist.Handler) (v : Persist.Version) (visible : String → Bool)
+    (extraNodes : Array FNode) (schema : Schema) (emit : Json → IO Bool) (cancelled : IO Bool := pure false) : IO Unit :=
+  streamNodes store v visible extraNodes (cancelled := cancelled) fun r => do
+    if ← matchesSchema store schema 0 r then
+      emit (← toWireJson store r)
+    else
+      return true
+
+/-- Stream `sql` query rows incrementally: unordered queries stream directly off disk cursors
+as matches are found; ordered queries sort first and stream each projected row one by one. -/
+def streamSql (store : Persist.Handler) (v : Persist.Version) (visible : String → Bool)
+    (extraNodes : Array FNode) (p : Query.Plan) (emit : Json → IO Bool) (cancelled : IO Bool := pure false) : IO (Except String Unit) := do
+  if p.order.isSome then
+    let nv ← loadView store v visible extraNodes (cancelled := cancelled)
+    match ← runSql p nv .execute with
+    | .error e => return .error e
+    | .ok j =>
+      let rows := (j.getObjValAs? (Array Json) "rows").toOption.getD #[]
+      for row in rows do
+        unless ← emit row do break
+      return .ok ()
+  let errRef ← IO.mkRef (none : Option String)
+  streamNodes store v visible extraNodes (cancelled := cancelled) fun r => do
+    unless ← matchesSchema store p.schema 0 r do return true
+    for f in p.filters do
+      match ← matchesFilter store r f with
+      | .error e => errRef.set (some e); return false
+      | .ok false => return true
+      | .ok true => pure ()
+    let rowJson ← if p.fields.isEmpty then
+        toWireJson store r
+      else
+        let mut proj : List (String × Json) := []
+        for f in p.fields do
+          match ← followFieldPath store r f with
+          | .error e => errRef.set (some e); return false
+          | .ok valRef => proj := proj ++ [((f.drop 1).toString, ← toWireJson store valRef)]
+        pure (Json.mkObj proj)
+    emit rowJson
+  match ← errRef.get with
+  | some e => return .error e
+  | none => return .ok ()
+
+/-- Stream `datalog` output rows one by one to `emit`. -/
+def streamDatalog (store : Persist.Handler) (v : Persist.Version) (visible : String → Bool)
+    (extraNodes : Array FNode) (p : Datalog.Program) (aliases : Aliases)
+    (limit : Option Nat) (emit : Json → IO Bool) (cancelled : IO Bool := pure false) : IO (Except String Unit) := do
+  let nv ← loadView store v visible extraNodes (cancelled := cancelled)
+  match ← runDatalog p aliases nv .execute limit with
+  | .error e => return .error e
+  | .ok j =>
+    let rows := (j.getObjValAs? (Array Json) "rows").toOption.getD #[]
+    for row in rows do
+      unless ← emit row do break
+    return .ok ()
 
 end Graphlang.NodeQuery

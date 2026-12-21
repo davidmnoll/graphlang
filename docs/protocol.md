@@ -130,6 +130,19 @@ A goal may receive no answer, one, or many. Answers to one goal form a stream or
 the answering writer's chain on that path, closed by `end` or `refuse`. A subscription is a
 goal that is not closed until the subscriber cancels it.
 
+Set `"stream": true` on a native `store/<scope>` type, SQL or Datalog query to receive
+one answer per row without credit. Type and unordered SQL queries walk the trie as
+they emit. Ordered SQL sorts first and Datalog solves first. Scopes with translation
+rules use the usual batched response. On `cap/eval`, the leading handlers supply one
+answer each. Each answer from the final handler resumes the continuation and emits
+its results. A linear continuation resumes at most once.
+
+Successful exhaustion sends `{"goal": "<hash>", "exhaustive": true, "marker": {}}`
+on `end/<goal path…>`. The empty object encodes the empty node (zero). This also
+closes an empty result. A refusal may follow earlier answers. To cancel, the asking
+connection sends an `end` proof with the goal hash. Cancellation and disconnect
+stop delivery without claiming exhaustion.
+
 Anything else an application needs is a capability under `cap/` that it declares itself.
 
 A node is fetched by a path of rows down from a root the asker was granted. An address on
