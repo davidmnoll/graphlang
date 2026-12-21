@@ -22,10 +22,10 @@ import os
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 import graphlang
+from station import StationRouter
 
 PORT = 55449
 
@@ -37,125 +37,6 @@ def wait_until(pred, timeout=6.0, interval=0.05, msg="condition timed out"):
             return
         time.sleep(interval)
     raise AssertionError(msg)
-
-
-class StationRouter:
-    """Simulated Robo1 routing handler backed by GraphLang rules + live capability subscriptions."""
-
-    def __init__(self, handle, station="station1"):
-        self.handle = handle
-        self.station = station
-        self._lock = threading.Lock()
-        self.rules = []
-        self.facts = {}           # tuple(path) -> fact dict
-        self.attachments = {}     # (role, login) -> True
-        self.uplinks = {}         # host_path -> set(viewer_logins)
-        self.cue_routes = set()   # (sender_login, host_cue_path)
-        self._subs = []
-
-    def start(self):
-        self.handle.start_heartbeat(interval=0.4)
-        # Load saved durable rules
-        self.rules = self.handle.step("cap").step(self.station).step("rules").get()
-        # Subscribe to live station capabilities AND role attachments
-        self._subs.append(
-            self.handle.step("cap").step(self.station).watch(self._on_station_event)
-        )
-        self._subs.append(
-            self.handle.step("cap").step("attach").step(self.station).watch(self._on_attach_event)
-        )
-
-    def stop(self):
-        for s in self._subs:
-            try:
-                s.cancel()
-            except Exception:
-                pass
-        self.handle.close()
-
-    def _on_station_event(self, ev):
-        with self._lock:
-            if "facts" in ev:
-                self.facts = {tuple(f["path"]): f for f in ev["facts"]}
-            else:
-                p = tuple(ev["path"])
-                if ev["fact"] is None:
-                    self.facts.pop(p, None)
-                else:
-                    self.facts[p] = ev["fact"]
-            self._reconcile_locked()
-
-    def _on_attach_event(self, ev):
-        with self._lock:
-            if "facts" in ev:
-                self.attachments.clear()
-                for f in ev["facts"]:
-                    p = f["path"]
-                    if len(p) == 5 and p[0] == "attach" and p[1] == self.station:
-                        self.attachments[(p[2], p[4])] = True
-            else:
-                p = ev["path"]
-                if len(p) == 5 and p[0] == "attach" and p[1] == self.station:
-                    key = (p[2], p[4])
-                    if ev["fact"] is None:
-                        self.attachments.pop(key, None)
-                    else:
-                        self.attachments[key] = True
-            self._reconcile_locked()
-
-    def _reconcile_locked(self):
-        # Update durable rules if they changed in facts
-        rules_fact = self.facts.get((self.station, "rules"))
-        if rules_fact and isinstance(rules_fact.get("value"), list):
-            self.rules = rules_fact["value"]
-
-        admitted_viewers = {login for (role, login) in self.attachments if role == "viewer"}
-        cue_senders = {login for (role, login) in self.attachments if role == "cue_sender"}
-
-        # Connected live streams advertised by active connections
-        video_sources = [
-            f for f in self.facts.values()
-            if (f.get("manifest") or {}).get("stream", {}).get("kind") == "video"
-            and (f.get("manifest") or {}).get("stream", {}).get("direction") == "send"
-            and f.get("online", False)
-            and f.get("ready", True)
-        ]
-        connected_viewers = {
-            f["owner"] for f in self.facts.values()
-            if (f.get("manifest") or {}).get("stream", {}).get("kind") == "video"
-            and (f.get("manifest") or {}).get("stream", {}).get("direction") == "recv"
-            and f.get("online", False)
-            and f["owner"] in admitted_viewers
-        }
-        cue_sinks = [
-            f for f in self.facts.values()
-            if (f.get("manifest") or {}).get("stream", {}).get("kind") == "cues"
-            and (f.get("manifest") or {}).get("stream", {}).get("direction") == "recv"
-            and f.get("online", False)
-            and f.get("ready", True)
-        ]
-
-        new_uplinks = {}
-        new_cues = set()
-        for rule in self.rules:
-            if rule["kind"] == "video":
-                for src in video_sources:
-                    if connected_viewers:
-                        # Exactly ONE uplink per host source, fanned out to all admitted connected viewers
-                        new_uplinks[tuple(src["path"])] = set(connected_viewers)
-            elif rule["kind"] == "cues":
-                for sink in cue_sinks:
-                    for sender in cue_senders:
-                        new_cues.add((sender, tuple(sink["path"])))
-        self.uplinks = new_uplinks
-        self.cue_routes = new_cues
-
-    def snapshot(self):
-        with self._lock:
-            return (
-                {k: set(v) for k, v in self.uplinks.items()},
-                set(self.cue_routes),
-            )
 
 
 def start_server(binary, root, env):
@@ -489,7 +370,7 @@ def main(binary):
                     router_key.public,
                     caveats=[
                         {"path": ["cap", "ping"], "verbs": ["goal"]},
-                        {"path": ["cap", "station1", "**"], "verbs": ["goal"]},
+                        {"path": ["cap", "station1", "rules"], "verbs": ["goal"]},
                         {"path": ["sub", "manifest", "station1", "**"], "verbs": ["goal"]},
                         {"path": ["sub", "manifest", "attach", "station1", "**"], "verbs": ["goal"]},
                         {"path": ["end", "sub", "manifest", "**"], "verbs": ["proof"]},

@@ -21,3 +21,21 @@ is needed.
 
 Version 0 limits: loopback TCP only, threads and blocking I/O (the fact table wraps it for
 asyncio), one `ssh-keygen` process per signed message.
+
+## Development station routing
+
+`station.StationRouter(handle, station, on_change)` watches the durable rules
+variable and live stream and role manifests. Start and stop it off the asyncio
+thread. Pass `routes.submit` as the callback for a `station.WebRTCRoutes` instance
+created on the media loop. Supply the shared StationFeed for a camera path,
+the viewer's WebSocket and peer connection, the negotiated cue peer and an async
+renegotiation callback. After stopping the router, await `routes.close()`.
+The adapter handles video senders and data-channel lifetime. Signaling, cue
+validation, reconnect policy and safety controls remain with the application.
+This is a development integration. It is not installed in a running Robo1 server.
+
+`test_station_routing.py` exercises the Graphlang node, including restart and
+withdrawal. To exercise the same route callbacks with synthetic video and a data
+channel using a neighboring Robo1 checkout, run from the Graphlang root
+
+    PYTHONPATH=../robo1/api ../robo1/api/.venv/bin/python drivers/python/test_station_media.py
