@@ -44,6 +44,22 @@ try {
   const [{ rows }] = await ada.step("store").step("public").read({ language: "type", spec: { shapes: ["any"], refined: false } });
   assert.ok(rows.includes("héllo\t😀") && rows.includes(7));
 
+  // A store import uses native store, sub and commit rights across transports.
+  const records = web.include("store", "public");
+  const changes: any[] = [];
+  const recordsWatch = await records.subscribe(event => changes.push(event));
+  const [before] = await records.query({language: "pointers"});
+  const [after] = await records.commit({base: before.id, message: "via module",
+    changes: [{scope: "public", add: ["module row"], remove: []}]});
+  assert.equal(changes.at(-1).commit, after.id);
+  await recordsWatch.cancel();
+  await web.include("cap", "ada", "browser", "inputs").serve("query", req => req.name);
+  const inputs = ada.include("cap", "ada", "browser", "inputs");
+  assert.deepEqual(await inputs.query({name: "tab"}), ["tab"]);
+  await refused(() => inputs.invoke({}), "not_exported");
+  await web.include("cap", "ada", "apply").serve("invoke", () => "done");
+  assert.deepEqual(await ada.include("cap", "ada", "apply").invoke({}), ["done"]);
+
   // Variables, unbound names, evaluation.
   const board = ada.step("cap").step("ada").step("board");
   await board.step("status").bind("idle");

@@ -123,7 +123,7 @@ def Client.serve (c : Client) (handlers : List (List String × Handler))
     else
       -- An answer to a subscription this client holds is passed on; anything else is an
       -- answer to something it sent.
-      if path.take 2 == ["answer", "sub"] then pushed frame
+      if path.take 2 == ["answer", "sub"] || path.take 3 == ["answer", "modules", "subscribe"] then pushed frame
       discard <| c.settle frame
 
 /-- Log in as an account, have it delegate to a new key, and connect under that chain. The

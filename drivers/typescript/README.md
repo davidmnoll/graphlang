@@ -14,3 +14,19 @@ following changes, a pool, and signed delegation with keys made in the driver.
 
 Not done: the browser path is exercised from Node's WebSocket client, not in a browser.
 Node runs the file directly by stripping its types; there is no build step or package.
+
+## Module imports
+
+```ts
+const records = node.include("store", "public");
+const [saved] = await records.query({language: "pointers", prefix: ""});
+const inputs = node.include("cap", "local", "browser", "inputs");
+await inputs.serve("query", request => tabStore.read(request));
+```
+
+Here `tabStore` is local to the provider. A separate authorized caller can
+query the same capability name with `inputs.query(request)`. Store modules also
+support `commit(transaction)` and `subscribe(callback, cursor?)`. A provider can
+publish a linear operation with `serve("invoke", handler)` and a caller can
+use `invoke(args)`. See the [protocol](../../docs/protocol.md#51-including-a-module)
+and the [browser implementation](../../tools/local/inputs.js).

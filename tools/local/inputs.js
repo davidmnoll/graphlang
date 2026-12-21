@@ -24,11 +24,11 @@ export async function attach(inputs, authorize, onQuery) {
   const key = await Key.generate();
   const {port, chain} = await authorize(key.public);
   const node = signed("ws://127.0.0.1:" + port, chain, key);
-  const local = node.step("cap").step("local").step("browser").step("inputs");
-  await local.serve((query, caller) => {
+  const local = node.include("cap", "local", "browser", "inputs");
+  await local.serve("query", (query, caller) => {
     const answer = inputs.read(query);
     onQuery(caller, answer);
     return answer;
-  }, {mode: "persistent"});
+  });
   return node;
 }

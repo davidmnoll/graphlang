@@ -95,16 +95,16 @@ def start(root, ports, web):
 
 def query(node, args):
     if args.action == "inputs":
-        store = node.step("cap").step("local").step("browser").step("inputs")
+        store = node.include("cap", "local", "browser", "inputs")
     else:
-        store = node.step("store").step("public")
-    snapshot = store.read({"language": "pointers", "prefix": args.key or ""}, timeout=10)[0]
+        store = node.include("store", "public")
+    snapshot = store.query({"language": "pointers", "prefix": args.key or ""}, timeout=10)[0]
     if args.action in ("put", "delete"):
         value = json.loads(args.value) if args.json else args.value
         target = None if args.action == "delete" else {"value": value}
         tx = {"base": snapshot["id"], "message": f"{args.action} {args.key}", "changes": [],
               "moves": [{"scope": "public", "name": args.key, "target": target}]}
-        return node.step("commit").step("public").read({"transaction": tx})[0]["id"]
+        return store.commit(tx)[0]["id"]
     rows = {p["name"]: p["target"]["value"] for p in snapshot["pointers"]}
     if args.action == "get":
         if args.key not in rows:

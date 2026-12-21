@@ -51,9 +51,10 @@ with tempfile.TemporaryDirectory() as tmp:
             assert.equal(r.status,200);
             return r.json();
           },()=>{});
-          const [snapshot] = await node.step('store').step('public').read({language:'pointers'});
+          const [snapshot] = await node.include('store','public').query({language:'pointers'});
           assert.equal(snapshot.pointers[0].target.value,'from server');
-          await assert.rejects(node.step('store').step('other').read({language:'pointers'}));
+          await assert.rejects(node.include('store','other').query({language:'pointers'}), e=>e.reason==='forbidden');
+          await assert.rejects(node.include('store','public').commit({}), e=>e.reason==='forbidden');
           inputs.put('message','from browser');
           console.log('attached');
           process.stdin.once('data',()=>{node.close(); process.exit(0)});

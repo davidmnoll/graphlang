@@ -57,7 +57,7 @@ try {
   $("status").textContent = "Connected · WebSocket";
   $("read").disabled = false;
   $("read").onclick = async () => {
-    try { $("remote").textContent = show((await node.step("store").step("public").read(query))[0]); }
+    try { $("remote").textContent = show((await node.include("store", "public").query(query))[0]); }
     catch (e) { $("remote").textContent = e.message; }
   };
   $("read").click();

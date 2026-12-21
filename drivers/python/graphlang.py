@@ -146,6 +146,16 @@ class _Flow:
             return True
 
 
+def _end_path(path):
+    # Cancellation uses the same native grant as the operation it closes.
+    path = list(path)
+    if path[:3] == ["modules", "subscribe", "store"]:
+        return ["end", "sub", *path[3:]]
+    if path[:2] == ["modules", "query"]:
+        return ["end", *path[2:]]
+    return ["end", *path]
+
+
 class Stream:
     """The answers to one invocation, query, or evaluation continuation, received over time
     as the node writes proofs to the querier, closing with an exhaustive `end` (`0`) marker."""
@@ -222,7 +232,7 @@ class Stream:
             return
         self._close()
         try:
-            self._connection.send(["end"] + self.path, "proof", {"goal": self.goal}, self._token)
+            self._connection.send(_end_path(self.path), "proof", {"goal": self.goal}, self._token)
         except Refused:
             pass
 
@@ -470,6 +480,7 @@ class Connection:
                     self.heads[key] = last["body"].get("head", goal)
                     if (repeatable
                             or path[0] in READS
+                            or list(path[:3]) in (["modules", "query", "store"], ["modules", "subscribe", "store"])
                             or (path[0] == "manifest" and verb == "goal")
                             or list(path) in REPEATABLE):
                         continue
@@ -505,7 +516,7 @@ class Connection:
             known = self._subs.pop(sub.goal, None)
         if known is not None:
             try:
-                self.send(["end"] + list(sub.path), "proof", {"goal": sub.goal}, sub._token)
+                self.send(_end_path(sub.path), "proof", {"goal": sub.goal}, sub._token)
             except Refused:
                 pass
 
@@ -691,6 +702,49 @@ class Transaction:
             self.abort()
 
 
+class Module:
+    """A native scope or opted-in provider reached with the importing handle's grant."""
+
+    def __init__(self, root, path):
+        if root.path or not all(isinstance(k, str) and k for k in path):
+            raise ValueError("include requires a root handle and nonempty path segments")
+        if not ((len(path) == 2 and path[0] == "store") or (len(path) >= 3 and path[0] == "cap")):
+            raise ValueError("expected store/<scope> or cap/<owner>/<resource...>")
+        self._root = root
+        self.path = tuple(path)
+
+    def _operation(self, op):
+        if op != "query" and (op == "invoke") != (self.path[0] == "cap"):
+            raise ValueError("unsupported module operation")
+        return Handle(self._root._connection, self._root._token, ("modules", op, *self.path))
+
+    def query(self, request=None, timeout=60):
+        return self._operation("query").read(request, timeout)
+
+    def stream(self, request):
+        if self.path[0] != "store":
+            raise ValueError("stream requires a store")
+        h = self._operation("query")
+        return Stream(h._connection, h.path, h._token, request, push_stream=True)
+
+    def commit(self, transaction):
+        return self._operation("commit").read({"transaction": transaction})
+
+    def subscribe(self, callback, cursor=None):
+        return self._operation("subscribe").subscribe(callback, cursor)
+
+    def invoke(self, request=None, timeout=60):
+        return self._operation("invoke").read(request, timeout)
+
+    def serve(self, operation, function, manifest=None):
+        """Opt in to repeatable queries or linear invocations at this capability."""
+        if self.path[0] != "cap" or operation not in ("query", "invoke"):
+            raise ValueError("expected a capability and query or invoke")
+        mode = "linear" if operation == "invoke" else "persistent"
+        cap = Handle(self._root._connection, self._root._token, self.path)
+        return cap.serve(function, dict(manifest or {}, module=operation, mode=mode))
+
+
 class Handle:
     """A position and the grant that reached it."""
 
@@ -698,6 +752,10 @@ class Handle:
         self._connection = connection
         self._token = token
         self.path = tuple(path)
+
+    def include(self, *path):
+        """Import one store or capability using this root's existing authority."""
+        return Module(self, path)
 
     def step(self, key):
         return Handle(self._connection, self._token, self.path + (str(key),))

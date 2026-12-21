@@ -325,7 +325,8 @@ export class Connection {
           }
           this.heads.set(key, goal);
           if (last.path[0] === "end" && last.body.duplicate) {
-            if (READS.includes(path[0]) || REPEATABLE.includes(path.join("/"))) continue;
+            if (READS.includes(path[0]) || REPEATABLE.includes(path.join("/")) ||
+                (path[0] === "modules" && path[2] === "store" && ["query", "subscribe"].includes(path[1]))) continue;
             throw new Duplicate(path.join("/"));
           }
           keep = firstOnly && last.path[0] === "answer";
@@ -359,7 +360,9 @@ export class Connection {
 
   async cancel(sub: Subscription) {
     if (!this.subs.delete(sub.goal)) return;
-    try { await this.send(["end", ...sub.path], "proof", { goal: sub.goal }, sub.auth); } catch (e) { if (!(e instanceof Refused)) throw e; }
+    const path = sub.path[0] === "modules" && sub.path[1] === "subscribe"
+      ? ["sub", ...sub.path.slice(3)] : sub.path;
+    try { await this.send(["end", ...path], "proof", { goal: sub.goal }, sub.auth); } catch (e) { if (!(e instanceof Refused)) throw e; }
   }
 
   async serve(path: string[], fn: Handler, stated: Json, auth: Auth) {
@@ -385,6 +388,35 @@ export class Connection {
   }
 }
 
+/** An included endpoint always sends with the caller's original grant. */
+export class Module {
+  private root: Handle;
+  readonly path: readonly string[];
+  constructor(root: Handle, ...path: string[]) {
+    if (root.path.length || !path.every(k => typeof k === "string" && k.length) ||
+        !(path[0] === "store" && path.length === 2 || path[0] === "cap" && path.length >= 3))
+      throw new Error("include store/<scope> or cap/<owner>/<resource...> at a root");
+    this.root = root;
+    this.path = Object.freeze(path);
+  }
+  private operation(op: string) {
+    if (op !== "query" && (op === "invoke") !== (this.path[0] === "cap"))
+      throw new Error("unsupported module operation");
+    return this.path.reduce((h, key) => h.step(key), this.root.step("modules").step(op));
+  }
+  query(request: Json = null) { return this.operation("query").read(request); }
+  commit(transaction: Json) { return this.operation("commit").read({transaction}); }
+  subscribe(callback: (event: any) => void, cursor?: string) {
+    return this.operation("subscribe").subscribe(callback, cursor);
+  }
+  invoke(request: Json = null) { return this.operation("invoke").read(request); }
+  serve(operation: "query" | "invoke", fn: Handler, manifest: Record<string, Json> = {}) {
+    if (this.path[0] !== "cap") throw new Error("only capabilities can serve");
+    const mode = operation === "invoke" ? "linear" : "persistent";
+    return this.path.reduce((h, key) => h.step(key), this.root).serve(fn, {...manifest, module: operation, mode});
+  }
+}
+
 /** A position and the grant that reached it. */
 export class Handle {
   private connection: Connection;
@@ -397,6 +429,7 @@ export class Handle {
     return this.at("manifest", ...this.path.slice(1));
   }
 
+  include(...path: string[]) { return new Module(this, ...path); }
   step(key: string | number) { return this.at(...this.path, String(key)); }
   /** Send a goal here. Returns the answers. */
   read(body: Json = null, timeout?: number) { return this.connection.send(this.path, "goal", body, this.auth, timeout); }

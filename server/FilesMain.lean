@@ -40,7 +40,7 @@ def Remote.pointers (r : Remote) (commit : Option String) :
     Async.Async (String × Std.HashMap String Repo.Target) := do
   let body := Lean.Json.mkObj ([("language", ("pointers" : Lean.Json)), ("prefix", "")] ++
     (commit.map fun c => [("commit", (c : Lean.Json))]).getD [])
-  let .ok answers ← r.client.call ["store", r.scope] "goal" body
+  let .ok answers ← r.client.call ["modules", "query", "store", r.scope] "goal" body
     | throw (IO.userError "the scope could not be read")
   let answer := answers[0]?.getD Lean.Json.null
   let .ok id := answer.getObjValAs? String "id" | throw (IO.userError "no commit id")
@@ -71,7 +71,7 @@ def syncOnce (r : Remote) (dir : System.FilePath) : Async.Async Files.Report := 
   let mut report : Files.Report := { skipped }
   if !moves.isEmpty then
     let tx : History.Transaction := { base := baseId, message := "Sync files", changes := #[], moves := some moves }
-    match ← r.client.call ["commit", r.scope] "goal" (Lean.Json.mkObj [("transaction", toJson tx)]) with
+    match ← r.client.call ["modules", "commit", "store", r.scope] "goal" (Lean.Json.mkObj [("transaction", toJson tx)]) with
     | .ok answers => report := { report with committed := ((answers[0]?.getD Lean.Json.null).getObjValAs? String "id").toOption }
     | .error ("conflict", _) =>
       -- Report each file changed both on disk and in the store, and change nothing.
@@ -120,7 +120,7 @@ def main : IO Unit := do
           let remote : Remote := ⟨← Client.module port login password [["store", scope], ["commit", scope],
             ["manifest", login, "report"]] [], scope⟩
           let _ ← remote.client.call ["manifest", login, "report"] "proof"
-            (Lean.Json.mkObj [("manifest", Lean.Json.mkObj [("variable", true), ("readOnly", true), ("grants", toJson ["*"])])])
+            (Lean.Json.mkObj [("manifest", Lean.Json.mkObj [("module", "query"), ("variable", true), ("readOnly", true), ("grants", toJson ["*"])])])
           let mut last := last
           repeat
             let (disk, _) ← Files.readTree dir
@@ -138,8 +138,8 @@ def main : IO Unit := do
     try
       Std.Async.Async.block do
         let client ← Client.module port login password [["sub", scope]] [["sync"]]
-        client.declare [login, "sync"] (Lean.Json.mkObj [("mode", "linear"), ("grants", toJson ["*"])])
-        discard <| client.post ["sub", scope] "goal" (Lean.Json.mkObj [])
+        client.declare [login, "sync"] (Lean.Json.mkObj [("module", "invoke"), ("mode", "linear"), ("grants", toJson ["*"])])
+        discard <| client.post ["modules", "subscribe", "store", scope] "goal" (Lean.Json.mkObj [])
         IO.println s!"files module keeping {dir} and the scope {scope} in step"
         (← IO.getStdout).flush
         client.serve

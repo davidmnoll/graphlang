@@ -101,6 +101,16 @@ def main(node_binary, module_binary):
             assert ada.step("cap").step("files").step("sync").read({}) == [{"scheduled": True}]
             until(lambda: ada.step("cap").step("files").step("report").get()["conflicts"] == [], "a report")
 
+            files = ada.include("store", "files")
+            assert files.query({"language": "pointers"})[0]["pointers"] == store.read({"language": "pointers"})[0]["pointers"]
+            assert ada.include("cap", "files", "sync").invoke({}) == [{"scheduled": True}]
+            report = ada.include("cap", "files", "report")
+            assert report.query()[0]["conflicts"] == []
+            try:
+                report.query({"set": {"forged": True}})
+                raise AssertionError("module query accepted set")
+            except graphlang.Refused as exc:
+                assert exc.reason == "invalid_query", exc
             sync = ada.step("cap").step("files").step("sync")
             assert sync.inspect()["manifest"]["mode"] == "linear"
             assert sync.read({}) == [{"scheduled": True}]

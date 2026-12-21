@@ -39,3 +39,31 @@ withdrawal. To exercise the same route callbacks with synthetic video and a data
 channel using a neighboring Robo1 checkout, run from the Graphlang root
 
     PYTHONPATH=../robo1/api ../robo1/api/.venv/bin/python drivers/python/test_station_media.py
+
+## Importing stores and handlers
+
+Use a root handle with the native rights for the operations you need.
+The same query can run against different providers.
+
+```python
+query = {"language": "pointers", "prefix": "draft"}
+records = node.include("store", "public")
+inputs = node.include("cap", "local", "browser", "inputs")
+stored = records.query(query)[0]["pointers"]
+live = inputs.query(query)[0]["pointers"]
+```
+
+With the files module running under its default login, use
+`node.include("store", "files").query(query)` for the synchronized pointers,
+`node.include("cap", "files", "sync").invoke({})` to schedule a sync, and
+`node.include("cap", "files", "report").query()` for its latest report.
+A sync acknowledgement means the request was scheduled. Read the report
+for conflicts. A separate invocation is a new request.
+
+Store imports also support `commit(transaction)`, `subscribe(callback, cursor=None)`
+and `stream(request)`. Publish a live handler with
+`node.include("cap", login, "example").serve("query", handler)` or use
+`"invoke"` for a linear answer. A handler runs on the provider's connection.
+Choose grants in the optional manifest. See the
+[wire protocol](../../docs/protocol.md#51-including-a-module) and
+`test_modules.py` for delegation and revocation examples.

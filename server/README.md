@@ -215,9 +215,11 @@ leaves its names unbound; when it or the instance comes back it states them agai
 `graphlang-files-module` (`FilesMain.lean`) makes a directory an ejected store: each file is
 a pointer in one scope, documents in a known format stored as the values they parse to with
 their layout beside them. It keeps the two in step by three-way merge, entirely through the
-protocol (`store/<scope>`, `commit/<scope>`, `sub/<scope>`): a change on disk is committed,
-a change in the store is written back with the file's spelling kept, and a file changed on
-both sides differently is reported as a conflict with neither side touched.
+[module imports](../docs/protocol.md#51-including-a-module). The worker imports
+the scope for queries and commits. The listener imports its subscription.
+The worker commits a change on disk and writes a change in the store back
+with the file's spelling kept. If both sides change differently, it reports a
+conflict and leaves both intact.
 `cap/<login>/sync` asks for a sync; `cap/<login>/report` holds what the last one did.
 `drivers/python/test_files.py` runs it against a real instance and directory. The listener can subscribe and answer
 `sync`. Each invocation is linear and acknowledges scheduling once. The worker
