@@ -153,6 +153,47 @@ its path, verb and body (`decode_encode`), so no two share a wire form
 (`encode_injective`); requests are exactly the goals (`isRequest_iff_goal`). The `goal`
 field inside reply bodies is not modelled.
 
+### 5.1 Including a module
+
+A root handle can import a store scope or a capability. The importer supplies a
+name and an operation. The node resolves the exact native goal **before**
+checking authority. The existing session limits, signed delegation steps,
+scope visibility and capability grants all apply to that goal.
+
+| Module goal | Required native goal | Body |
+|---|---|---|
+| `modules/query/store/<scope>` | `store/<scope>` | Query, optionally streamed |
+| `modules/subscribe/store/<scope>` | `sub/<scope>` | Optional replay cursor |
+| `modules/commit/store/<scope>` | `commit/<scope>` | Transaction restricted to that scope |
+| `modules/query/cap/<owner>/<resource…>` | `cap/<owner>/<resource…>` | Provider query, or null to read a cell |
+| `modules/invoke/cap/<owner>/<resource…>` | `cap/<owner>/<resource…>` | Linear invocation arguments |
+
+All five forms use the goal verb. A store import names one nonempty scope.
+The special manifest subscription and built-in system handlers are unavailable
+through these forms. A capability must explicitly export its operation in its
+manifest. The handler receives the original caller's identity on its native
+capability path. It receives no caller token. A module has no ambient right to
+call another module. Each outgoing call uses its own handle.
+
+A signature and retry chain cover the original module path. Answers use that
+path too. Retries must keep it. Switching between a direct and an imported
+operation creates a distinct request. Drivers cancel with the goal hash on
+`end/<native path…>`. Signed callers should include the corresponding proof
+right when they need cancellation. Store subscriptions check delegated expiry
+and revocation again before each new notification.
+
+A grant solely for `modules/**` gives no access. For example, grant a browser
+`store/public` goals to query persistent data. To have it answer live input
+queries as well, grant only the proofs for its own manifest and its
+`answer/cap/…`, `end/cap/…` and `refuse/cap/…` paths. This preserves
+the existing native endpoints. Withdrawing an export doesn't revoke a
+separate grant to a still-bound native endpoint.
+
+[Mesh/Inclusion](../formal/Graphlang/Mesh/Inclusion.lean) proves that delivery
+after relay requires the original native right, and that denial preserves
+receiver state. The proofs cover the resolver and authorization model.
+External handlers are responsible for the effects of their own code.
+
 ## 6. Manifests
 
 A manifest declares how a capability behaves:
@@ -160,6 +201,7 @@ A manifest declares how a capability behaves:
 | Field | Meaning |
 |---|---|
 | `mode` | `persistent` (a new proof replaces the old) or `linear` (discharged once) |
+| `module` | Optional. `query` for a persistent handler or a read-only variable, `invoke` for a linear handler. Pools cannot be exported. |
 | `inputs`, `outcomes` | contract: named fields with nominal types indexed by earlier fields |
 | `requires` | capabilities that must be ready for this one to be ready |
 | `evaluates` | present when the handler is a modality: the marker of the subtrees it evaluates |

@@ -8,6 +8,7 @@ import GraphlangServer.Persist
 import GraphlangEngine.Rows
 import GraphlangAccounts.Tokens
 import Graphlang.Mesh.Protocol
+import Graphlang.Mesh.Inclusion
 import Graphlang.Mesh.Goal
 import Graphlang.Mesh.Linear
 import Graphlang.Mesh.Ready
@@ -237,6 +238,7 @@ def Fact.says (f : Fact) : Read.Manifest := Read.Manifest.read f.manifest
 structure Pending where
   asker : Conn
   askerPath : List String
+  handlerPath : Option (List String) := none
   handler : Nat
   linear : Bool
   closed : Bool := false
@@ -271,6 +273,8 @@ structure Sub where
   token : String
   conn : Conn
   path : List String
+  chain : List String
+  expires : List Nat
 
 /-- A write an open transaction could not merge when it last tried to close: what it
 would write, and what is there now. -/
@@ -392,6 +396,7 @@ def seenLimit := 64
 /-- Reads and logins leave nothing that a resend could repeat or that is worth keeping. -/
 def durablePath : List String → Bool
   | "store" :: _ | "node" :: _ | "sub" :: _ => false
+  | "modules" :: "query" :: "store" :: _ | "modules" :: "subscribe" :: _ => false
   | ["cap", "login"] | ["cap", "register"] | ["cap", "session"] | ["cap", "ping"] | ["cap", "replicate"] => false
   | _ => true
 
@@ -612,7 +617,9 @@ def Instance.notify (inst : Instance) (id : String) (places : List Pudding.Auth.
     if !places.any (·.scope == sub.scope) then
       kept := kept.push sub
       continue
-    let allowed ← do
+    let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.toInt.toNat
+    let revoked ← inst.revoked.get
+    let allowed ← if sub.chain.any revoked.contains || sub.expires.any (· ≤ now) then pure false else do
       match ← Pudding.Auth.authenticate inst.root sub.token (database := true) with
       | none => pure false
       | some actor => Pudding.Auth.reading inst.root fun _ c => pure (c.visible actor.user.id actor.limits sub.scope)
@@ -750,7 +757,12 @@ def validManifest (m : FNode) : Bool :=
   let outcomeOk := absent "outcomeType" ||
     (Read.get m "outcomeType").any fun spec => (DepCheck.Spec.read spec).isOk
   let undoOk := absent "undo" || ((Read.get m "undo").bind Read.strs?).any (!·.isEmpty)
-  modeOk && streamOk && outcomeOk && undoOk && absent "owed"
+  let spec := Read.Manifest.read m
+  let exportOk := absent "module" || match text m "module" with
+    | some kind => Module.Import.validExport kind (if spec.linear then .linear else .persistent)
+        spec.var spec.readOnly spec.pool
+    | _ => false
+  modeOk && streamOk && outcomeOk && undoOk && exportOk && absent "owed"
 
 /-- Who may send a goal to a capability. -/
 def mayInvoke (groups : Groups) (facts : Std.HashMap String Fact) (admin : Bool) (id login : String)
@@ -1001,6 +1013,7 @@ structure Actor where
   admin : Bool
   /-- The ids of the delegation steps the message came under, if it was signed. -/
   chain : List String := []
+  expires : List Nat := []
   /-- Unified portable authority boundary (`Limits` ∩ delegation caveats, `Mesh/Judge`),
   used for local checks, evaluation variable filtering, and spatial box hops. -/
   auth : Judge.Authority
@@ -2295,9 +2308,8 @@ def Instance.transact (inst : Instance) (conn : Conn) (actor : Actor) (goalPath 
     inst.done goalPath goal (Lean.Json.mkObj [("commit", commit), ("squashed", t.commits)])
 
 def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : String) (e : Letter)
-    (cc : ChainCommit) : IO (Array Lean.Json) := do
+    (cc : ChainCommit) (goalPath : List String) : IO (Array Lean.Json) := do
   let root := inst.root
-  let goalPath := pathStrings e.path
   if let (.tag .manifest :: rest, .goal) := (e.path, e.verb) then
     -- Inspect one capability, or with `list` everything under a prefix.
     let facts ← inst.facts.get
@@ -2473,7 +2485,7 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
         if rest.isPrefixOf f.path && see f.path then some (factJson facts see f) else none
       return #[← inst.answer goalPath goal (Lean.Json.mkObj [("facts", Lean.Json.arr found.toArray)])]
     let head ← inst.store.head
-    inst.subs.modify (·.push ⟨goal, scope, token, conn, goalPath⟩)
+    inst.subs.modify (·.push ⟨goal, scope, token, conn, goalPath, actor.chain, actor.expires⟩)
     -- From a cursor: one answer for each commit since then that changed the scope, oldest
     -- first. If the cursor is not in this history, or is too far back, only `behind` says so.
     let mut replayed := #[]
@@ -2615,6 +2627,15 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
     let canInvoke := mayInvoke groups facts actor.admin actor.id actor.login path
     -- Nothing is bound here: a reference error, for whoever is allowed to know that.
     let some fact := facts[key]? | inst.refuse goalPath goal (if canInvoke then "unbound" else "forbidden")
+    if let some (.handler _ _ expected) := Module.Import.decode goalPath then
+      let kind := ((Read.get fact.manifest "module").bind Read.str?).getD ""
+      let actual := if fact.says.linear then Mode.linear else Mode.persistent
+      unless Module.Import.exported expected kind actual do
+        return ← inst.refuse goalPath goal "not_exported"
+      -- Variable reads have no arguments. Never interpret set, lease or settlement
+      -- operations as part of a query export.
+      if fact.variable && (!fact.says.readOnly || fact.says.pool || !args.isNull) then
+        return ← inst.refuse goalPath goal "invalid_query"
     let readOnly := fact.says.readOnly
     let some handler := fact.conn
       | if let some targetPeer := fact.remotePeer then
@@ -2728,7 +2749,7 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
       if let some p := (← inst.pending.get)[about]? then
         if p.asker.id == conn.id && p.handler == handler.id then
           inst.pending.modify (·.insert about { p with credit := p.credit.map (·.grant more) })
-          handler.push (← inst.envelope goalPath "goal" (Lean.Json.mkObj
+          handler.push (← inst.envelope (pathStrings e.path) "goal" (Lean.Json.mkObj
             [("goal", about), ("credit", more), ("more", true)]))
           return #[← inst.finish goalPath goal]
     if readOnly then return ← inst.refuse goalPath goal "read_only"
@@ -2756,11 +2777,12 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
     -- An asker that names a credit gets at most that many answers until it grants more.
     let credit := if linear then none else (args.getObjValAs? Nat "credit").toOption
     inst.pending.modify (·.insert goal
-      { asker := conn, askerPath := goalPath, handler := handler.id, linear, contract, depOutcome,
+      { asker := conn, askerPath := goalPath, handlerPath := some (pathStrings e.path),
+        handler := handler.id, linear, contract, depOutcome,
         credit := credit.map fun n => Graphlang.Mesh.Credit.grant n {}, handlerConn := some handler,
         tx := within.map (·.id) })
     -- The handler sees who is asking, and never the asker's token.
-    handler.push (← inst.envelope goalPath "goal" (Lean.Json.mkObj
+    handler.push (← inst.envelope (pathStrings e.path) "goal" (Lean.Json.mkObj
       ([("goal", (goal : Lean.Json)), ("from", Lean.Json.mkObj [("id", actor.id), ("login", actor.login)]),
         ("args", args)] ++ (credit.map fun n => [("credit", (n : Lean.Json))]).getD [])))
     return #[]
@@ -2824,7 +2846,7 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
         -- The asker has had enough. The handler is told, and nothing more is passed on.
         inst.pending.modify (·.erase about)
         inst.board.modify fun b => ⟨b.pending.filter (· != about), []⟩
-        if let some h := p.handlerConn then h.push (← inst.finish p.askerPath about)
+        if let some h := p.handlerConn then h.push (← inst.finish (p.handlerPath.getD p.askerPath) about)
         return #[← inst.finish goalPath goal]
       unless p.handler == conn.id do return ← inst.refuse goalPath goal "unknown_goal"
       inst.pending.modify (·.erase about)
@@ -2872,9 +2894,14 @@ def Instance.anonymous (inst : Instance) (path : List String) (goal : String) (b
 /-- Admit a message to its chain through the proved receiver. -/
 def Instance.admit (inst : Instance) (base : Right String → Bool) (writer : Nat)
     (caveats : List (Right String → Bool)) (path : List String) (verb : Verb) (body : Lean.Json)
-    (prev goal : String) (chain : List String := []) : IO (Result × Letter × String × ChainState String × Nat) := do
+    (prev goal : String) (chain : List String := []) (via : Option Module.Import := none) : IO (Result × Letter × String × ChainState String × Nat) := do
   let number := fun (id : String) => Merkle.sha256 id.toUTF8
   let e : Letter := ⟨parsePath path, verb, body, prev, ⟨writer, chain.map number, caveats⟩⟩
+  -- Keep signatures, retries and response chains on the original wire path.
+  -- Admission and execution both see the same resolved native right.
+  let e := match via with
+    | some i => i.route e
+    | none => e
   let key := chainKey writer path
   let dead := (← inst.revoked.get).map number
   let (result, st) ← inst.chains.modifyGet fun m =>
@@ -3109,6 +3136,12 @@ def Instance.handleFrame (inst : Instance) (conn : Conn) (j : Lean.Json) : IO (A
   let goal := messageHash path (verbName verb) body prev auth
   if path == ["cap", "replicate"] && verb == .goal then
     return ← inst.handleReplicate path goal body
+  let via := Module.Import.decode path
+  if path.head? == some "modules" then
+    let some i := via | return ← inst.refuse path goal "invalid_envelope"
+    unless verb == .goal do return ← inst.refuse path goal "invalid_envelope"
+    if let .handler owner _ _ := i then
+      if reservedCaps.contains owner then return ← inst.refuse path goal "forbidden"
   let settle (result : Result) (key : String) (st : ChainState String) (seq : Nat)
       (act : ChainCommit → IO (Array Lean.Json)) : IO (Array Lean.Json) := do
     match result with
@@ -3125,7 +3158,8 @@ def Instance.handleFrame (inst : Instance) (conn : Conn) (j : Lean.Json) : IO (A
         else
           ChainCommit.none
       -- Capability messages are acted on one at a time. Store commits have their own lock.
-      let out ← if path.head? == some "cap" || path.head? == some "manifest" then
+      let out ← if path.head? == some "cap" || path.head? == some "manifest" ||
+          via.any (fun i => i.target.head? == some (.tag .cap)) then
         inst.turn.atomically (m := IO) (act cc) else act cc
       if durablePath path && !(← cc.committed.get) then
         inst.kept.keep ("chain " ++ key) cc.writes
@@ -3166,6 +3200,8 @@ def Instance.handleFrame (inst : Instance) (conn : Conn) (j : Lean.Json) : IO (A
     limits := toJson principal.limits
     admin := admin
     chain := steps.map (·.1)
+    expires := ((auth.getObjValAs? (Array Lean.Json) "steps").toOption.getD #[]).toList.filterMap
+      fun step => (step.getObjValAs? Nat "expires").toOption
     auth := authority }
   -- The writer is the account. Its number is the hash of its id.
   let facts ← inst.facts.get
@@ -3175,8 +3211,8 @@ def Instance.handleFrame (inst : Instance) (conn : Conn) (j : Lean.Json) : IO (A
   let (result, e, key, st, seq) ← inst.admit
     (baseRight connect admin visible (mayInvoke groups facts admin id login)
       (mayDeclare groups facts admin id login) (maySee groups facts admin id login))
-    (Merkle.sha256 principal.user.id.toUTF8) caveats path verb body prev goal (steps.map (·.1))
-  settle result key st seq (inst.act conn actor token goal e)
+    (Merkle.sha256 principal.user.id.toUTF8) caveats path verb body prev goal (steps.map (·.1)) via
+  settle result key st seq (inst.act conn actor token goal e · path)
 
 /-- A connection has gone: its capabilities and subscriptions go with it, and whoever was
 waiting on it is told. -/
@@ -3201,7 +3237,7 @@ def Instance.closed (inst : Instance) (conn : Conn) : IO Unit := do
       p.asker.push (← inst.refusal p.askerPath goal "handler_gone")
     -- An asker that has gone has had enough: its handlers stop computing for it.
     if p.asker.id == conn.id && p.handler != conn.id then
-      if let some h := p.handlerConn then h.push (← inst.finish p.askerPath goal)
+      if let some h := p.handlerConn then h.push (← inst.finish (p.handlerPath.getD p.askerPath) goal)
     if p.handler == conn.id || p.asker.id == conn.id then
       inst.pending.modify (·.erase goal)
 
