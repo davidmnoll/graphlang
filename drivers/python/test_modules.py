@@ -182,7 +182,78 @@ def exercise(admin, provider, folder):
     assert public.query(dict(patterns, types={"d": document}))[0]["rows"] == []
     refused("invalid_query", lambda: public.query(dict(horn, types={"unknown": document})))
     refused("invalid_query", lambda: public.query(dict(sql, types={"d": dict(document, refined=True)})))
+    # Opening a module stream does not call any provider. Results may be
+    # suspended, cancelled, or exhausted. Only the last case proves completion.
+    for req in [sql, graph, typed, horn, patterns, local, search]:
+        expected = public.query(req)[0]["rows"]
+        before = len(calls)
+        with public.stream(req) as cursor:
+            assert cursor.take(0) == [] and len(calls) == before
+            assert sorted(cursor, key=repr) == sorted(expected, key=repr), req
+            assert cursor.exhaustive and cursor.end_marker == {}
+    with public.stream({"language": "lookup", "spec": live}) as cursor:
+        assert cursor.take() == [{"title": "hello"}]
+        assert not cursor.exhaustive
+    assert not cursor.exhaustive
+
+    # A source-free productive rule. Repeated pulls resume the same proof search.
+    successor = {"$ctor": "Nat.succ", "fields": {"pred": "$x"}}
+    generator = {"language": "datalog", "modules": {"d": ["store", "public"]}, "spec": {
+        "sources": [], "rules": [{"head": atom("nat", 0), "body": []},
+        {"head": atom("nat", successor), "body": [atom("nat", "$x")]}], "output": "nat"}}
+    refused("invalid_query", lambda: public.query(generator))
+    with public.stream(generator) as cursor:
+        value = 0
+        for row in cursor.take(1, 4) + cursor.take(3, 4):
+            assert row == [value], row
+            value = {"Nat.succ": {"pred": value}}
+        assert cursor.take(1, 4) == [[value]] and not cursor.exhaustive
+    # An unbounded branch must leave time for the other branch.
+    branching = dict(generator, spec=dict(generator["spec"], rules=generator["spec"]["rules"] + [
+        {"head": atom("nat", "also"), "body": [atom("nat", 0)]}]))
+    with public.stream(branching) as cursor:
+        assert ["also"] in cursor.take(5, 4)
+    # A guarded self-reference is observable to finite depth.
+    ones = {"$ctor": "Cons", "fields": {"head": 1, "tail": {"$self": True}}}
+    cyclic = dict(generator, spec={"sources": [], "rules": [{"head": atom("ones", ones), "body": []}],
+                                   "output": "ones"})
+    refused("invalid_query", lambda: public.stream(cyclic))
+    with public.stream(dict(cyclic, depth=2)) as cursor:
+        term = cursor.take()[0][0]
+        assert term["Cons"]["head"] == term["Cons"]["tail"]["Cons"]["head"] == 1
+        assert "$ref" in term["Cons"]["tail"]["Cons"]["tail"]
+        assert cursor.take() == [] and cursor.exhaustive
+
+    # An infinite remote relation, one page per demand. No speculative next page.
+    pages = []
+    def page(request, caller):
+        pages.append(request)
+        n = int(request.get("after", "0")) + 1
+        key = str(n).zfill(6)
+        return {"id": "p", "pointers": [{"name": key, "target": {"value": n}}], "next": key}
+    source.serve("query", page, {"grants": ["*"]})
+    stream_request = dict(sql, spec="SELECT i.value FROM i,d WHERE i.name STARTSWITH $pre AND d.name = $doc",
+                          params={"pre": "", "doc": "memo"})
+    with public.stream(stream_request) as cursor:
+        assert not pages
+        assert cursor.take(3, 5) == [{"i.value": i} for i in range(1,4)]
+        time.sleep(.1)
+        assert len(pages) == 3, pages
+    def changed(request, caller):
+        result = page(request, caller)
+        result["id"] = result["next"]
+        return result
+    source.serve("query", changed, {"grants": ["*"]})
+    with public.stream(stream_request) as cursor:
+        assert cursor.take(1) == [{"i.value": 1}]
+        refused("source_changed", lambda: cursor.take(1))
+        assert not cursor.exhaustive
+    source.serve("query", select, {"grants": ["*"]})
     calls.clear()
+    with public.stream(local) as cursor:
+        put("public", "memo", {"Document.mk": {"title": "changed"}})
+        assert cursor.take() == [{"d.value.title": "hello"}]
+    assert public.query(local)[0]["rows"] == [{"d.value.title": "changed"}]
 
     # Only the target right counts, never a wildcard on the alias namespace.
     key = graphlang.Key.generate(os.path.join(folder, "client"))

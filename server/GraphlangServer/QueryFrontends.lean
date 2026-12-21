@@ -104,7 +104,8 @@ private def relations (names : List String) (p : Datalog.Program) : Except Strin
     aliases := (tag, schema) :: aliases
     projections := (src.type, tag, fields) :: projections
     sources := sources.push {src with type := tag, fields := args.map fun a => "." ++ a.1}
-  unless names.all (fun a => p.sources.any (·.type == a)) do throw "Unused module"
+  unless names.all (fun a => p.sources.any (·.type == a)) ||
+      (p.sources.isEmpty && names.length == 1) do throw "Unused module"
   let program := {p with sources}
   discard <| NodeQuery.validateDatalog program aliases
   return .fixpoint ⟨program, aliases, projections⟩
@@ -234,6 +235,11 @@ private def checkedSchema (j : Json) : Except String Schema := do
 
 def plan (scope : String) (q : Json) : Except String Plan := do
   let p ← lower scope q
+  if let .fixpoint rel := p.output then
+    if (q.getObjValAs? Bool "stream").toOption != some true then
+      if rel.program.sources.isEmpty || rel.program.rules.any (fun r =>
+          r.head.terms.any fun j => (j.getObjVal? "$ctor").isOk) then
+        throw "Constructor and source-free rules require a stream"
   let lang ← q.getObjValAs? String "language"
   if ["sql","graphql","lookup"].contains lang && (q.getObjVal? "reads").isOk then
     throw "Use source predicates for this language"

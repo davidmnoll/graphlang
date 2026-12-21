@@ -8,11 +8,11 @@ export class Inputs {
   delete(name) { return this.#store.store({op:"delete", name}); }
   subscribe(fn) { return this.#store.subscribe(fn); }
 
-  read({language, name, prefix = ""} = {}) {
+  read({language, name, prefix = "", after, limit} = {}) {
     if (language === "pointer" && typeof name === "string" && name)
       return this.#store.store({op:"pointer", name});
     if (language === "pointers" && typeof prefix === "string")
-      return this.#store.store({op:"pointers", prefix});
+      return this.#store.store({op:"pointers", prefix, after, limit});
     throw new Refused("invalid_query");
   }
 }

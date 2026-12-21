@@ -14,7 +14,9 @@ The evaluator uses the same node encoding as the server. See
 ## Local pointers
 
 Each `load()` creates an independent, in-memory Lean index of canonical nodes.
-Exact names use a hash lookup. Prefix listings scan and sort matching names.
+A balanced tree indexes names. Prefix reads seek to the first matching key.
+Use `limit: 1` to read one pointer and `after: page.next` to resume when the
+response has a `next` field. Only the requested page is rendered.
 The JavaScript wrapper delivers local notifications after successful mutations.
 
 ```js

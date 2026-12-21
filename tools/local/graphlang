@@ -93,6 +93,18 @@ def start(root, ports, web):
         raise RuntimeError("a node exited unexpectedly")
 
 
+def run_query(store, request, take):
+    if take is None:
+        if request.get("stream"):
+            raise ValueError("use --take N to consume a stream")
+        return store.query(request)[0]
+    if take < 0:
+        raise ValueError("--take must be nonnegative")
+    with store.stream(request) as stream:
+        rows = stream.take(take)
+        return {"rows": rows, "commit": stream.commit, "exhaustive": stream.exhaustive}
+
+
 def query(node, args):
     if args.action == "query":
         request = json.load(sys.stdin) if args.key == "-" else json.loads(Path(args.key).read_text())
@@ -100,7 +112,7 @@ def query(node, args):
             raise ValueError("expected a JSON query with module bindings")
         for path in request["modules"].values():
             if isinstance(path, list) and len(path) == 2 and path[0] == "store":
-                return node.include(*path).query(request)[0]
+                return run_query(node.include(*path), request, args.take)
         raise ValueError("bind at least one store module")
     if args.action == "sql":
         modules = {}
@@ -114,7 +126,7 @@ def query(node, args):
             raise ValueError("bind at least one store module")
         request = {"language": "sql", "spec": args.key, "modules": modules,
                    "params": json.loads(args.params), "mode": args.mode}
-        return node.include(*store).query(request)[0]
+        return run_query(node.include(*store), request, args.take)
     if args.action == "selected":
         return node.lookup({"Lookup.mk": {"source": ["cap", "local", "browser", "inputs"],
                             "name": args.key or "selectedDocument", "scope": args.scope,
@@ -157,6 +169,8 @@ def main():
             sub.add_argument("key", nargs="?" if name in ("ls", "inputs", "selected") else None,
                              metavar={"sql": "SQL", "query": "FILE"}.get(name, "key"))
             sub.set_defaults(json=False, value=None)
+            if name in ("query", "sql"):
+                sub.add_argument("--take", type=int, help="pull at most N rows and cancel the cursor")
             if name == "sql":
                 sub.add_argument("--module", action="append", required=True, metavar="ALIAS=PATH")
                 sub.add_argument("--params", default="{}", help="JSON object of query parameters")

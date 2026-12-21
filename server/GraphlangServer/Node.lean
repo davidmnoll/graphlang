@@ -1,3 +1,4 @@
+import GraphlangServer.QueryStream
 import GraphlangServer.QueryFrontends
 import GraphlangServer.Service
 import GraphlangServer.Eval
@@ -332,6 +333,23 @@ def OpenTx.ofKept (n : FNode) : Option OpenTx := do
            commits := (count "commits").getD 0
            conflicts := (((Read.get n "conflicts").bind Read.items?).getD []).filterMap Conflict.ofKept }
 
+structure QueryDemand where
+  owner : Nat
+  path : List String
+  caller : String
+  credits : Std.Mutex Nat
+  wake : Std.Condvar
+
+private def QueryDemand.spend (d : QueryDemand) (cancel : IO.Ref Bool) : IO Bool := do
+  d.credits.atomicallyOnce d.wake (do return (← cancel.get) || (← get) != 0) do
+    if ← cancel.get then return false
+    modify (· - 1)
+    return true
+
+private def QueryDemand.grant (d : QueryDemand) (more : Nat) : IO Unit := do
+  d.credits.atomically (m := IO) (modify (· + more))
+  d.wake.notifyOne
+
 structure Instance where
   root : System.FilePath
   chains : Chains
@@ -381,6 +399,7 @@ structure Instance where
   lastRetry : IO.Ref (Std.HashMap String Nat)
   /-- Cancellation flags for active streaming store queries and streaming `cap/eval` continuations. -/
   streamCancels : IO.Ref (Std.HashMap String (Nat × IO.Ref Bool))
+  queryDemand : IO.Ref (Std.HashMap String QueryDemand)
 
 /-! ### What the instance keeps for itself
 
@@ -476,7 +495,7 @@ def Instance.new (root : System.FilePath) : IO Instance := do
     ← IO.mkRef (← loadTxs kept), cluster, ← IO.mkRef ⟨"127.0.0.1", 0⟩, ← IO.mkRef cluster.place, ← IO.mkRef {},
     ← IO.mkRef replSeen, ← IO.mkRef replEntries,
     ← IO.mkRef {}, ← Std.Mutex.new (),
-    ← IO.mkRef (← loadJournals kept), ← Std.Mutex.new (), ← IO.mkRef [], ← IO.mkRef {}, ← IO.mkRef {}⟩
+    ← IO.mkRef (← loadJournals kept), ← Std.Mutex.new (), ← IO.mkRef [], ← IO.mkRef {}, ← IO.mkRef {}, ← IO.mkRef {}⟩
 
 /-! ### Rights -/
 
@@ -2356,7 +2375,8 @@ private def Instance.readProvider (inst : Instance) (actor : Actor) (goal : Stri
   return .ok response
 
 private def Instance.runModuleQuery (inst : Instance) (actor : Actor) (token goal : String)
-    (plan : ModuleQuery.Plan) (cancel : IO.Ref Bool) : IO (Except String Lean.Json) := do
+    (plan : ModuleQuery.Plan) (cancel : IO.Ref Bool)
+    (stream : Option (Conn × QueryDemand × Option RuleStream.Table)) : IO (Except String Lean.Json) := do
   let sources := plan.steps.map (·.endpoint)
   let allowed := inst.modulesAllowed actor token sources
   unless ← allowed do return .error "forbidden"
@@ -2367,28 +2387,48 @@ private def Instance.runModuleQuery (inst : Instance) (actor : Actor) (token goa
       let some (_, handler) ← inst.lookupHandler path | return .error "unbound"
       providers := (step, path, handler.id) :: providers
   if plan.mode == .explain then return .ok (Lean.Json.mkObj [("plan", plan.explain)])
-  let mut ids := []
-  let mut live := []
-  for (step, path, id) in providers.reverse do
-    if ← cancel.get then return .error "cancelled"
-    unless ← allowed do return .error "forbidden"
-    let some (fact, handler) ← inst.lookupHandler path | return .error "unbound"
-    unless handler.id == id do return .error "handler_gone"
-    let response ← inst.readProvider actor (goal ++ "/" ++ step.alias) fact handler step.request cancel
-    let .ok answer := response | return response
-    let .ok revision := answer.getObjValAs? String "id" | return .error "invalid_answer"
-    let .ok entries := step.decode answer | return .error "invalid_answer"
-    ids := (step.alias, Lean.Json.str revision) :: ids
-    live := (step.alias, entries) :: live
-  unless ← allowed do return .error "forbidden"
+  let check : ModuleQuery.Flow Unit := do
+    if ← cancel.get then throw "cancelled"
+    unless ← allowed do throw "forbidden"
+    for (_,path,id) in providers do
+      let some (_,handler) ← inst.lookupHandler path | throw "unbound"
+      unless handler.id == id do throw "handler_gone"
   let version ← inst.store.head
-  let rows ← plan.run inst.store version live cancel.get
-  if let .error reason := rows then return .error reason
-  unless ← allowed do return .error "forbidden"
-  for (_, path, id) in providers do
-    let some (_, handler) ← inst.lookupHandler path | return .error "unbound"
-    unless handler.id == id do return .error "handler_gone"
-  let values := Lean.Json.arr (rows.toOption.getD #[])
+  let seq ← IO.mkRef 0
+  let revisions ← IO.mkRef ([] : List (String × Lean.Json))
+  let remote : ModuleQuery.Remote := fun step request => do
+    check
+    let some (_,path,id) := providers.find? (fun entry => entry.1.alias == step.alias)
+      | throw "unbound"
+    let some (fact,handler) ← inst.lookupHandler path | throw "unbound"
+    unless handler.id == id do throw "handler_gone"
+    let n ← seq.modifyGet fun n => (n,n+1)
+    let page ← ExceptT.mk (inst.readProvider actor (goal ++ "/" ++ toString n) fact handler request cancel)
+    check
+    let .ok id := page.getObjValAs? String "id" | throw "invalid_answer"
+    revisions.modify fun ids => if (ids.lookup step.alias).isSome then ids else (step.alias,.str id) :: ids
+    return page
+  let rows ← IO.mkRef (#[] : Array Lean.Json)
+  let emit : ModuleQuery.Emit := fun value => do
+    if let some (conn,demand,_) := stream then
+      check
+      conn.push (← inst.answer demand.path goal value)
+      unless ← demand.spend cancel do throw "cancelled"
+      check
+    else rows.modify (·.push value)
+  let run : ModuleQuery.Flow Unit := do
+    check
+    if let some (conn,demand,_) := stream then
+      -- The open acknowledgment pins the snapshot without forcing any source.
+      conn.push (← inst.answer demand.path goal (Lean.Json.mkObj [("ready",true),("commit",version.id)]))
+      unless ← demand.spend cancel do throw "cancelled"
+      check
+    plan.drive inst.store version remote cancel.get emit (stream.bind (·.2.2)) stream.isSome
+    check
+  if let .error reason ← run.run then return .error reason
+  if stream.isSome then return .ok .null
+  let ids ← revisions.get
+  let values := Lean.Json.arr (← rows.get)
   if let .lookup := plan.output then
     let revision := (ids.lookup "input").getD (.str version.id)
     return .ok (Lean.Json.mkObj [("rows",values), ("sourceId",revision), ("commit",version.id)])
@@ -2423,27 +2463,51 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
     let scopeKeys := keysOf scope
     let includeLive := (q.getObjValAs? Bool "includeLive").toOption == some true
     let lang := (q.getObjValAs? String "language").toOption
+    if let (.ok about, .ok more) := (q.getObjValAs? String "goal", q.getObjValAs? Nat "credit") then
+      let some demand := (← inst.queryDemand.get)[about]? | return ← inst.refuse goalPath goal "unknown_goal"
+      unless demand.owner == conn.id && demand.path == goalPath && demand.caller == actor.id do
+        return ← inst.refuse goalPath goal "forbidden"
+      demand.grant more
+      return #[← inst.finish goalPath goal]
     if lang == some "lookup" || (q.getObjVal? "modules").isOk then
       let [scopeName] := scopeKeys | return ← inst.refuse goalPath goal "invalid_query"
       unless branch.isEmpty && !(q.getObjVal? "commit").isOk && !(q.getObjVal? "branch").isOk &&
-          !includeLive && (q.getObjValAs? Bool "stream").toOption != some true do
+          !includeLive do
         return ← inst.refuse goalPath goal "invalid_query"
       let parsed := ModuleQuery.plan scopeName q
       if let .error msg := parsed then return ← inst.refuse goalPath goal "invalid_query" msg
       let .ok plan := parsed | return ← inst.refuse goalPath goal "invalid_query"
+      let streaming := (q.getObjValAs? Bool "stream").toOption == some true
+      let mut cursor := none
+      if streaming then
+        unless plan.mode == .execute && (q.getObjValAs? Nat "credit").toOption == some 0 do
+          return ← inst.refuse goalPath goal "invalid_query" "Open an execute stream with zero credit"
+        let mut rules := none
+        if let .fixpoint rel := plan.output then
+          let depth := (q.getObjValAs? Nat "depth").toOption
+          if (q.getObjVal? "depth").isOk && depth.isNone then return ← inst.refuse goalPath goal "invalid_query"
+          match RuleStream.start rel.program depth with
+          | .error reason => return ← inst.refuse goalPath goal "invalid_query" reason
+          | .ok t => rules := some t
+        let demand : QueryDemand := ⟨conn.id, goalPath, actor.id, ← Std.Mutex.new 0, ← Std.Condvar.new⟩
+        inst.queryDemand.modify (·.insert goal demand)
+        cursor := some (conn,demand,rules)
       -- The browser may answer on this same connection. Release its reader first.
       let cancel ← IO.mkRef false
       inst.streamCancels.modify (·.insert goal (conn.id, cancel))
       discard <| IO.asTask (prio := .dedicated) do
         try
-          let result ← inst.runModuleQuery actor token goal plan cancel
+          let result ← inst.runModuleQuery actor token goal plan cancel cursor
           unless ← cancel.get do
             match result with
-            | .ok value => for frame in ← inst.done goalPath goal value do conn.push frame
+            | .ok value =>
+              if streaming then conn.push (← inst.finishExhausted goalPath goal)
+              else for frame in ← inst.done goalPath goal value do conn.push frame
             | .error reason => conn.push (← inst.refusal goalPath goal reason)
         catch _ =>
-          unless ← cancel.get do conn.push (← inst.refusal goalPath goal "lookup_failed")
+          unless ← cancel.get do conn.push (← inst.refusal goalPath goal "query_failed")
         finally
+          if streaming then inst.queryDemand.modify (·.erase goal)
           inst.streamCancels.modify (·.erase goal)
       return #[]
     let visibleLiveFacts : IO (List (Fact × Lean.Json)) := do
@@ -2951,6 +3015,7 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
     if let some (ownerConn, cancelRef) := (← inst.streamCancels.get)[about]? then
       if ownerConn == conn.id then
         cancelRef.set true
+        if let some d := (← inst.queryDemand.get)[about]? then d.grant 0
         inst.streamCancels.modify (·.erase about)
         return #[← inst.finish goalPath goal]
     if let some p := (← inst.pending.get)[about]? then
@@ -3337,6 +3402,7 @@ def Instance.closed (inst : Instance) (conn : Conn) : IO Unit := do
   for (g, (ownerConn, cancelRef)) in activeStreams.toList do
     if ownerConn == conn.id then
       cancelRef.set true
+      if let some d := (← inst.queryDemand.get)[g]? then d.grant 0
       inst.streamCancels.modify (·.erase g)
   unless mine.isEmpty do
     let selfAddr ← inst.selfAddr.get

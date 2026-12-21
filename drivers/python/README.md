@@ -67,3 +67,19 @@ and `stream(request)`. Publish a live handler with
 Choose grants in the optional manifest. See the
 [wire protocol](../../docs/protocol.md#51-including-a-module) and
 `test_modules.py` for delegation and revocation examples.
+
+## Demand-driven module queries
+
+For a [module query](../../docs/protocol.md#pulling-module-queries), opening the
+cursor pins a store commit. Each call requests only the remaining answer count.
+Use a context manager so leaving the block cancels a suspended search.
+
+```python
+with node.include("store", "public").stream(request) as cursor:
+    first = cursor.take(1)
+    more = cursor.take(3)
+    print(cursor.commit, cursor.exhaustive)
+```
+
+A short prefix does not require solving the rest of a recursive query.
+Only an exhaustive end marker sets `cursor.exhaustive` to true.

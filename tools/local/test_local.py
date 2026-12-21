@@ -35,6 +35,14 @@ with tempfile.TemporaryDirectory() as tmp:
     with running():
         command("put", "message", "from server")
         assert command("get", "message") == "from server"
+        program = {"language": "datalog", "modules": {"d": ["store", "public"]},
+                   "spec": {"sources": [], "output": "nat", "rules": [
+                       {"head": {"relation": "nat", "terms": [0]}, "body": []},
+                       {"head": {"relation": "nat", "terms": [{"$ctor": "Succ", "fields": {"n": "$x"}}]},
+                        "body": [{"relation": "nat", "terms": ["$x"]}]}]}}
+        result = json.loads(subprocess.check_output([CLI, "query", "-", "--take", "2"],
+                                                    input=json.dumps(program), text=True, timeout=10))
+        assert result["rows"] == [[0], [{"Succ": {"n": 0}}]] and not result["exhaustive"]
     with running("--web") as url:
         assert command("ls") == {"message": "from server"}
         script = """
@@ -51,12 +59,13 @@ with tempfile.TemporaryDirectory() as tmp:
           const {load} = await import(pathToFileURL(process.env.DIST+'/graphlang-wasm.mjs'));
           const inputs = new Inputs(await load());
           assert.throws(()=>inputs.read({language:"put",name:"x",value:"y"}));
+          const pageReads = [];
           const node = await attach(inputs, async key => {
             const r = await fetch(new URL('/delegate',url),{method:'POST',body:key,
               headers:{Origin:url.origin,Authorization:'Bearer '+url.hash.slice(1)}});
             assert.equal(r.status,200);
             return r.json();
-          },()=>{});
+          },(_,answer)=>pageReads.push(answer));
           const [snapshot] = await node.include('store','public').query({language:'pointers'});
           assert.equal(snapshot.pointers[0].target.value,'from server');
           await assert.rejects(node.include('store','other').query({language:'pointers'}), e=>e.reason==='forbidden');
@@ -93,6 +102,20 @@ with tempfile.TemporaryDirectory() as tmp:
           const sql = {language:'sql', modules:{d:['store','public'],i:plan['Lookup.mk'].source},
             spec:'SELECT d.value FROM d,i WHERE i.name = $name AND d.name = i.value',
             params:{name:'selectedDocument'}};
+          inputs.put('second','another');
+          const all = {language:'type', modules:sql.modules, reads:{i:{prefix:''}, d:{name:'missing'}},
+            spec:{shapes:['str'],refined:false}};
+          const store = node.include('store','public');
+          for await (const row of store.stream(all)) {
+            assert.equal(row.name,'message');
+            break;
+          }
+          assert.equal(pageReads.length,1);
+          assert.equal(pageReads[0].pointers.length,1);
+          const names = [];
+          for await (const row of store.stream(all)) names.push(row.name);
+          assert.deepEqual(names,['message','second']);
+          inputs.delete('second');
           const stop = await watchQuery(node,inputs,sql,({rows})=>{
             if (!rows.length) setTimeout(()=>inputs.put('selectedDocument','message'),0);
             else if (rows[0]['d.value']==='from server') console.log('attached');

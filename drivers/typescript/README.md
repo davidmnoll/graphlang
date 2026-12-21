@@ -30,3 +30,17 @@ support `commit(transaction)` and `subscribe(callback, cursor?)`. A provider can
 publish a linear operation with `serve("invoke", handler)` and a caller can
 use `invoke(args)`. See the [protocol](../../docs/protocol.md#51-including-a-module)
 and the [browser implementation](../../tools/local/inputs.js).
+
+## Demand-driven module queries
+
+The included store exposes an async generator for
+[module queries](../../docs/protocol.md#pulling-module-queries). Each iteration
+grants credit for one more row. Breaking out of the loop cancels the search.
+
+```ts
+const rows = [];
+for await (const row of node.include("store", "public").stream(request)) {
+  rows.push(row);
+  if (rows.length === 4) break;
+}
+```

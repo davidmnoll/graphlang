@@ -130,7 +130,7 @@ A goal may receive no answer, one, or many. Answers to one goal form a stream or
 the answering writer's chain on that path, closed by `end` or `refuse`. A subscription is a
 goal that is not closed until the subscriber cancels it.
 
-Set `"stream": true` on a native `store/<scope>` type, SQL or Datalog query to receive
+For requests without module bindings or lookup plans, set `"stream": true` on a native `store/<scope>` type, SQL or Datalog query to receive
 one answer per row without credit. Type and unordered SQL queries walk the trie as
 they emit. Ordered SQL sorts first and Datalog solves first. Scopes with translation
 rules use the usual batched response. On `cap/eval`, the leading handlers supply one
@@ -242,10 +242,10 @@ inference or proof search.
 project columns from that module into a relation. Use `.name`, `.value`,
 `.value.field` or `.` for the entire value. Each source declaration can
 project a different relation. The node feeds the projections into the
-existing checked positive Horn clause solver. The example derives every
+existing checked positive Horn clause solver for complete answers. The example derives every
 node reachable from the browser selection, including the selection itself.
-Cycles terminate under set semantics. The coordinator limits solver work
-to five million steps and returns an error on exhaustion.
+Cycles terminate under set semantics. For complete requests the coordinator limits
+solver work to five million steps and returns an error on exhaustion.
 
 ```json
 {
@@ -307,6 +307,81 @@ in execute mode. Rules run on the coordinating node after the requested
 provider data arrives. A provider query currently reads a pointer or prefix,
 so a large remote value can cross the socket before field projection.
 
+### Pulling module queries
+
+Use `store.stream(request)` on an included store to ask for answers on demand.
+In Python, use a context manager so leaving a loop also cancels unfinished work.
+
+```python
+store = node.include("store", "public")
+with store.stream(request) as cursor:
+    first = cursor.take(1)
+    following = cursor.take(3)
+    print(cursor.exhaustive)
+```
+
+In TypeScript, `for await (const row of store.stream(request))` asks for one
+row at a time. Leaving the loop with `break` cancels the cursor. With the CLI,
+use `graphlang query request.json --take 4` or add `--take` to `graphlang sql`.
+
+Module streams use execute mode. Open with `"stream":true,"credit":0`. The
+first answer is a control message `{"ready":true,"commit":"…"}`. Opening
+pins a store snapshot and checks rights without reading provider data.
+Send another goal on the same path and connection with
+`{"goal":"<opening goal hash>","credit":4}`. This grant is acknowledged
+separately. Row answers belong to the opening goal. Zero remaining credit
+suspends the cursor before the next unit of search. An extra pull can be
+needed to discover exhaustion after the last row. A timeout, cancellation
+or refusal never certifies exhaustion. To cancel, send a proof naming the
+opening goal on `end/store/<scope>`. Signed clients need this proof right.
+Disconnecting also wakes and cancels the cursor.
+
+Exact reads use the existing pointer operation. For prefix reads the node
+requests `limit: 1` and resumes with `after` set to the previous page's
+`next`. A paged provider returns ascending names and uses the last emitted
+name as `next`, omitting it on the final page. All pages of an alias must
+agree on revision or the query stops with `source_changed`. A legacy provider
+may still return its entire listing in one response. Filtering may require
+reading several inputs to yield one result. Live providers are observed
+on demand, independently of the pinned native store commit.
+
+Independent input cursors advance in turn. Joins retain prefixes needed to
+match later rows. Final counts and global ordering need complete inputs
+and can wait forever on unbounded sources. Streaming rules use a FIFO
+agenda, shared term references and memoized facts. A repeated fact does
+not restart its derivations. Each branch gets turns assuming individual
+reads and steps make progress. Memory can grow with distinct facts and
+join prefixes. Complete finite Datalog requests retain the checked solver.
+The incremental solver reuses its unifier and has separate integration
+tests. It does not inherit the batch solver's completeness proof. Use
+projected source fields instead of dotted path atoms in streaming rules.
+
+#### Constructor rules and finite observations
+
+A streaming Datalog program may have no sources when bound to one native
+store. A head term `{"$ctor":"Succ","fields":{"pred":"$x"}}` introduces a
+constructor whose arguments are literals or variables bound in the body.
+One rule may produce an unbounded sequence of distinct facts. A guarded
+`{"$self":true}` argument instead points back to that constructor. For
+example, this defines a single cyclic value and requests two layers.
+
+```json
+{
+  "language":"datalog","modules":{"d":["store","public"]},"depth":2,
+  "spec":{"sources":[],"output":"ones","rules":[
+    {"head":{"relation":"ones","terms":[
+      {"$ctor":"Cons","fields":{"head":1,"tail":{"$self":true}}}
+    ]},"body":[]}
+  ]}
+}
+```
+
+`depth` bounds constructor layers per answer and is required for self
+references. At the frontier `{"$ref":N}` identifies a shared node within
+this cursor. It is not a durable store key. To observe more layers, run the
+query with a larger depth. Row credit separately bounds how many answers
+to request. Neither bound guarantees that the next answer exists.
+
 ### SQL over modules
 
 A store query with `language: "sql"` can bind FROM aliases directly to module
@@ -350,15 +425,14 @@ the same handler. Neither observation locks the other participants.
   identity. A live provider must export a persistent query on this node.
   Restrict each live alias by `i.name = $key` or `i.name STARTSWITH $prefix`.
   An empty prefix explicitly requests all inputs. Only the literal name or
-  prefix goes to that provider. Values from other rows never choose a remote
+  prefix and paging parameters go to that provider. Values from other rows never choose a remote
   request. Providers return a pointer or pointer listing with a revision.
 - `mode: "explain"` returns the read order, access strategy, remote requests
   and filter counts without calling handlers. `"analyze"` includes the plan
   with the rows. The server prefers exact key probes, then scans, applying
   each predicate as soon as its inputs are bound. Non-key joins can require
-  nested loops. This implementation accepts up to 16 sources and one million
-  candidate pairs across the query. It rejects streaming and historical
-  reads. Results are buffered.
+  nested loops. Queries accept up to 16 sources. Batch requests limit the
+  candidate pairs to one million. Historical reads are unsupported.
 - The local demo's `watchQuery` subscribes to each distinct store and listens
   for changes to matching inputs in this tab. It coalesces reruns and
   discards superseded responses. Independent remote handlers need a separate
@@ -396,7 +470,7 @@ document yields zero rows. Otherwise there is one row with the requested
 field paths as keys. Empty `fields` returns the entire value. An absent
 projected field fails with `missing_field`. A live revision and a server
 commit describe two observations without a cross-process transaction.
-Only current-head, non-streaming lookups are supported. The local demo
+Lookups pin the current head at open. The local demo
 reissues this query on local selection changes or store notifications.
 
 [Mesh/Lookup](../formal/Graphlang/Mesh/Lookup.lean) proves locality and

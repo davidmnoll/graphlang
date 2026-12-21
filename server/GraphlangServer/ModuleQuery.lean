@@ -143,21 +143,7 @@ def pointerValue (store : Persist.Handler) (v : Persist.Version) (scope key : St
   let some ptr ← store.cursorOf v ⟨scope, Read.ofStr key⟩ | return none
   pointer store ptr
 
-private def scan (store : Persist.Handler) (v : Persist.Version) (scope : String) (pre : Option String)
-    (cancel : IO Bool) : IO Entries := do
-  let some root ← store.scopeRoot v scope | return #[]
-  let entries ← IO.mkRef (#[] : Entries)
-  discard <| store.scanTrie root cancel fun k ptr => do
-    if let some key ← NodeQuery.readStr? store (.disk k) then
-      if key.startsWith (pre.getD "") then
-        if let some cur ← pointer store ptr then entries.modify (·.push (some key, .disk cur))
-    else if pre.isNone then
-      if let some (.node [(tag, _)]) ← store.readAt k then
-        if tag.hash == Cid.cid (Data.kind 9) then entries.modify (·.push (none, .disk ptr))
-    return true
-  entries.get
-
-private def read (store : Persist.Handler) (r : Row) (c : Column) : IO (Option Json) := do
+def read (store : Persist.Handler) (r : Row) (c : Column) : IO (Option Json) := do
   let some (name, item) := r.lookup c.alias | return none
   if c.path == ["name"] then return name.map Json.str
   let fields := c.path.drop 1
@@ -178,7 +164,7 @@ private def read (store : Persist.Handler) (r : Row) (c : Column) : IO (Option J
         value := child
     return some value
 
-private def eval (store : Persist.Handler) (r : Row) : Expr → IO (Option Json)
+def eval (store : Persist.Handler) (r : Row) : Expr → IO (Option Json)
   | .lit j => pure (some j)
   | .col c => read store r c
 
@@ -190,7 +176,7 @@ private def cmp (a b : Json) : Option Ordering := do
   let y ← (fromJson? b : Except String Int).toOption
   return compare x y
 
-private def accepts (store : Persist.Handler) (r : Row) (t : Test) : IO Bool := do
+def accepts (store : Persist.Handler) (r : Row) (t : Test) : IO Bool := do
   let some a ← read store r t.left | return false
   let some b ← eval store r t.right | return false
   if t.op == "=" then return a == b
@@ -215,7 +201,7 @@ private def project (store : Persist.Handler) (fields : List Column) (r : Row) :
 
 /-- Structural membership is a unary constraint available to every query.
 A disk cursor can be checked without rendering the complete record. -/
-private def satisfiesTypes (store : Persist.Handler) (constraints : List Schema) (item : Item) : IO Bool := do
+def satisfiesTypes (store : Persist.Handler) (constraints : List Schema) (item : Item) : IO Bool := do
   if constraints.isEmpty then return true
   let ref ← match item with
     | .disk cur => pure (NodeQuery.NodeRef.disk cur)
@@ -224,38 +210,7 @@ private def satisfiesTypes (store : Persist.Handler) (constraints : List Schema)
       pure (.ofFNode (Persist.ofValue value))
   constraints.allM fun schema => NodeQuery.matchesSchema store schema 0 ref
 
-/-- All native sources share one version. Scan each unbound source once and
-apply predicates as soon as both operands are available. -/
-private def Plan.joinRows (p : Plan) (store : Persist.Handler) (v : Persist.Version)
-    (live : List (String × Entries)) (cancel : IO Bool) : IO (Except String (Array Row)) := do
-  let mut rows : Array Row := #[[]]
-  let mut budget := 1000000
-  for s in p.steps do
-    if rows.isEmpty then break
-    let base ← match s.endpoint with
-      | .query scope => if s.probe.isSome then pure #[] else scan store v scope s.pre cancel
-      | _ => pure ((live.lookup s.alias).getD #[])
-    let mut next := #[]
-    for r in rows do
-      if ← cancel then return .error "cancelled"
-      let mut entries := base
-      if let .query scope := s.endpoint then
-        if let some expr := s.probe then
-          let some (.str key) ← eval store r expr
-            | if let .lookup := p.output then return .error "invalid_selection" else continue
-          let some cur ← pointerValue store v scope key | continue
-          entries := #[(some key, .disk cur)]
-      for entry in entries do
-        if budget == 0 then return .error "query_limit"
-        budget := budget - 1
-        if budget % 256 == 0 && (← cancel) then return .error "cancelled"
-        unless ← satisfiesTypes store s.constraints entry.2 do continue
-        let row := (s.alias, entry) :: r
-        if ← s.tests.allM (accepts store row) then next := next.push row
-    rows := next
-  return .ok rows
-
-private def Plan.render (p : Plan) (store : Persist.Handler) (rows : Array Row)
+def Plan.render (p : Plan) (store : Persist.Handler) (rows : Array Row)
     (cancel : IO Bool) : IO (Except String (Array Json)) := do
   let mut result := #[]
   let mut groups : Std.HashMap String (Json × Nat) := {}
@@ -290,7 +245,7 @@ private def Plan.render (p : Plan) (store : Persist.Handler) (rows : Array Row)
     result := result.qsort fun a b => cmp (get a) (get b) == some (if desc then .gt else .lt)
   return .ok result
 
-private def nested (obj : Json) (value : Json) : List String → Json
+def nested (obj : Json) (value : Json) : List String → Json
   | [] => value
   | key :: rest =>
     let child := (obj.getObjVal? key).toOption.getD (Json.mkObj [])
@@ -298,7 +253,7 @@ private def nested (obj : Json) (value : Json) : List String → Json
 
 /-- Project only the fields a rule source declares, then use the existing
 native edge index and checked fixpoint solver. -/
-private def relationRow (store : Persist.Handler) (row : Row) (tag : String)
+def relationRow (store : Persist.Handler) (row : Row) (tag : String)
     (fields : List Column) : IO (Except String (Option NodeQuery.NodeRef)) := do
   let mut args := #[]
   for c in fields do
@@ -306,40 +261,5 @@ private def relationRow (store : Persist.Handler) (row : Row) (tag : String)
     let .ok value := Value.fromJson? j | return .error "invalid_value"
     args := args.push ("f" ++ toString args.size, value)
   return .ok (some (.ofFNode (Persist.ofValue (.ctor tag args))))
-
-def Plan.run (p : Plan) (store : Persist.Handler) (v : Persist.Version)
-    (live : List (String × Entries)) (cancel : IO Bool) : IO (Except String (Array Json)) := do
-  let branches := match p.output with
-    | .unionAll | .fixpoint _ => p.steps.map (fun step => [step])
-    | _ => [p.steps]
-  let mut roots := #[]
-  let mut results := #[]
-  for steps in branches do
-    match ← Plan.joinRows {p with steps} store v live cancel with
-    | .error e => return .error e
-    | .ok rows =>
-      if let .fixpoint rel := p.output then
-        for row in rows do
-          if ← cancel then return .error "cancelled"
-          for (a, tag, fields) in rel.projections do
-            if !(row.lookup a).isSome then continue
-            match ← relationRow store row tag fields with
-            | .error e => return .error e
-            | .ok (some r) => roots := roots.push r
-            | .ok none => pure ()
-      else
-        match ← p.render store rows cancel with
-        | .error e => return .error e
-        | .ok batch => results := results ++ batch
-  if let .fixpoint rel := p.output then
-    let view ← NodeQuery.viewOfRoots store roots cancel
-    if ← cancel then return .error "cancelled"
-    let result ← NodeQuery.runDatalog rel.program rel.aliases view .execute (some 5000000)
-    return result >>= fun j => j.getObjValAs? (Array Json) "rows"
-  if let .nested := p.output then
-    results := results.map fun row =>
-      p.fields.foldl (fun acc c => nested acc ((row.getObjVal? c.label).toOption.getD .null)
-        (c.alias :: c.path)) (Json.mkObj [])
-  return .ok results
 
 end Graphlang.ModuleQuery

@@ -11,6 +11,7 @@ import graphlang
 HERE = Path(__file__).resolve().parent
 INPUTS = ["local", "browser", "inputs"]
 RIGHTS = [{"path": ["store", "public"], "verbs": ["goal"]},
+          {"path": ["end", "store", "public"], "verbs": ["proof"]},
           {"path": ["sub", "public"], "verbs": ["goal"]},
           {"path": ["end", "sub", "public"], "verbs": ["proof"]},
           {"path": ["cap", *INPUTS], "verbs": ["goal"]},

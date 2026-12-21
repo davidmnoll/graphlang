@@ -165,7 +165,11 @@ class Stream:
         self.path = list(path)
         self._token = token
         body = dict(body or {})
-        self._use_credit = not push_stream
+        module_pull = push_stream and (self.path[0] == "store" or self.path[:3] == ["modules", "query", "store"]) and (
+            "modules" in body or body.get("language") == "lookup")
+        self._use_credit = module_pull or not push_stream
+        if module_pull:
+            body["credit"] = 0
         if push_stream:
             body["stream"] = True
             self._granted = 0
@@ -177,7 +181,8 @@ class Stream:
         self.goal, replies = connection._deliver(self.path, "goal", body, token, first_only=True)
         with connection._state:
             self._q = connection._waiting.get(self.goal)
-        self._first = [replies[0]]
+        self._first = [] if module_pull else [replies[0]]
+        self.commit = replies[0]["body"]["value"]["commit"] if module_pull else None
         self.ended = False
         self.exhaustive = False
         self.end_marker = None
@@ -209,7 +214,11 @@ class Stream:
             if self._use_credit:
                 short = (n - len(out)) - self._granted
                 if short > 0 and not self._first:
-                    self._connection.send(self.path, "goal", {"goal": self.goal, "credit": short}, self._token)
+                    try:
+                        self._connection.send(self.path, "goal", {"goal": self.goal, "credit": short}, self._token)
+                    except Refused:
+                        self.cancel()
+                        raise
                     self._granted += short
             env = self._next(timeout)
             kind = env["path"][0]

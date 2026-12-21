@@ -345,6 +345,36 @@ export class Connection {
     return replies.filter((r) => r.path[0] === "answer").map((r) => r.body.value);
   }
 
+  async *stream(path: string[], request: Record<string, Json>, auth: Auth): AsyncGenerator<Json> {
+    if (!request.modules && request.language !== "lookup") throw new Error("Expected a module query");
+    const {goal, replies, rest} = await this.deliver(path, "goal", {...request, stream:true, credit:0}, auth, true);
+    if (!replies[0]?.body?.value?.ready) throw new Error("Expected a query cursor");
+    const queue: (Envelope | null)[] = rest;
+    let wake: (() => void) | undefined;
+    let ended = false;
+    this.waiting.set(goal, {push: e => {queue.push(e); wake?.();}});
+    try {
+      for (;;) {
+        await this.send(path, "goal", {goal, credit:1}, auth);
+        if (!queue.length) await new Promise<void>(resolve => {wake = resolve;});
+        wake = undefined;
+        const env = queue.shift();
+        if (!env) throw new Error("Connection lost during query");
+        if (env.path[0] === "answer") { yield env.body.value; continue; }
+        ended = true;
+        if (env.path[0] === "refuse") throw new Refused(env.body.reason, env.body.detail);
+        if (!env.body.exhaustive) throw new Error("Query stopped before exhaustion");
+        return;
+      }
+    } finally {
+      this.waiting.delete(goal);
+      if (!ended) {
+        try { await this.send(["end", ...path.slice(2)], "proof", {goal}, auth); }
+        catch (e) { if (!(e instanceof Refused)) throw e; }
+      }
+    }
+  }
+
   async subscribe(sub: Subscription): Promise<Subscription> {
     const body = sub.cursor === undefined ? {} : { cursor: sub.cursor };
     const { goal, replies, rest } = await this.deliver(sub.path, "goal", body, sub.auth, true);
@@ -405,6 +435,10 @@ export class Module {
     return this.path.reduce((h, key) => h.step(key), this.root.step("modules").step(op));
   }
   query(request: Json = null) { return this.operation("query").read(request); }
+  stream(request: Record<string, Json>) {
+    if (this.path[0] !== "store") throw new Error("Expected a store");
+    return this.operation("query").stream(request);
+  }
   commit(transaction: Json) { return this.operation("commit").read({transaction}); }
   subscribe(callback: (event: any) => void, cursor?: string) {
     return this.operation("subscribe").subscribe(callback, cursor);
@@ -435,6 +469,10 @@ export class Handle {
     return (await store.query({language: "lookup", spec: plan}))[0];
   }
   step(key: string | number) { return this.at(...this.path, String(key)); }
+  stream(request: Record<string, Json>) {
+    if (this.path.slice(0,3).join("/") !== "modules/query/store") throw new Error("Use an included store");
+    return this.connection.stream(this.path, request, this.auth);
+  }
   /** Send a goal here. Returns the answers. */
   read(body: Json = null, timeout?: number) { return this.connection.send(this.path, "goal", body, this.auth, timeout); }
   /** Send a proof here. Returns the answers. */

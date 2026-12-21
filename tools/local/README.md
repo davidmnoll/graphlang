@@ -103,6 +103,30 @@ JSON
 The rows include `["A","C"]`. See [the shared plan and examples](../../docs/protocol.md#one-module-query-plan)
 for type constraints, recursion and nested selections.
 
+## Pull a finite prefix
+
+With `graphlang start` running, ask for four answers from an unbounded rule.
+The store supplies the scope for the query. There is no need to insert
+any records first.
+
+```sh
+graphlang query - --take 4 <<'JSON'
+{
+  "language":"datalog","modules":{"d":["store","public"]},
+  "spec":{"sources":[],"output":"nat","rules":[
+    {"head":{"relation":"nat","terms":[0]},"body":[]},
+    {"head":{"relation":"nat","terms":[{"$ctor":"Succ","fields":{"pred":"$x"}}]},
+     "body":[{"relation":"nat","terms":["$x"]}]}
+  ]}
+}
+JSON
+```
+
+The result starts at zero, adds one successor per row and reports
+`exhaustive: false`. The CLI cancels the remaining search. Use the
+[streaming API](../../docs/protocol.md#pulling-module-queries) to take
+another prefix from the same cursor or observe a cyclic object.
+
 ## Three replicas
 
 ```sh

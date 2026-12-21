@@ -1,3 +1,4 @@
+import Std.Data.TreeMap.Basic
 import GraphlangServer.Eval
 
 /-!
@@ -92,7 +93,7 @@ open Lean Graphlang.Mesh Fos.Core.Finite
 /-- Private to one instantiated WASM module. Keys name canonical graph nodes.
 The version is local to this tab, never a server commit. -/
 structure LocalStore where
-  entries : Std.HashMap String FNode := {}
+  entries : Std.TreeMap String FNode := {}
   version : Nat := 0
 
 @[export graphlang_store_empty]
@@ -105,9 +106,22 @@ private def localStep (s : LocalStore) (request : Json) : Except String (LocalSt
     (store, Json.mkObj (("id", Json.str (toString store.version)) :: fields))
   if op == "pointers" then
     let pre ← if (request.getObjVal? "prefix").isOk then request.getObjValAs? String "prefix" else pure ""
-    let names := (s.entries.keys.filter (·.startsWith pre)).mergeSort
-    let rows := names.map fun k => Json.mkObj [("name", .str k), ("target", target (s.entries.get! k))]
-    return response s [("pointers", .arr rows.toArray)]
+    let limit ← if (request.getObjVal? "limit").isOk then request.getObjValAs? Nat "limit" else pure s.entries.size
+    let mut key := s.entries.getKeyGE? pre
+    if (request.getObjVal? "after").isOk then
+      let after ← request.getObjValAs? String "after"
+      unless after.startsWith pre do throw "invalid continuation"
+      key := s.entries.getKeyGT? after
+    let mut rows := #[]
+    let mut last := ""
+    for _ in [:limit] do
+      let some k := key | break
+      unless k.startsWith pre do break
+      rows := rows.push (Json.mkObj [("name", .str k), ("target", target (s.entries.get! k))])
+      last := k
+      key := s.entries.getKeyGT? k
+    let next := if !rows.isEmpty && key.any (·.startsWith pre) then [("next", Json.str last)] else []
+    return response s (("pointers", .arr rows) :: next)
   let key ← request.getObjValAs? String "name"
   if key.isEmpty then throw "empty pointer name"
   if op == "pointer" then
