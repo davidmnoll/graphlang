@@ -1,5 +1,5 @@
 """Serve only the local demo assets and authorize a browser-generated key."""
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import secrets
@@ -58,7 +58,7 @@ def serve(stack, port, password):
             except (ValueError, graphlang.Refused):
                 self.send_error(400)
 
-    server = stack.enter_context(HTTPServer(("127.0.0.1", 0), Page))
+    server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Page))
     host = f"127.0.0.1:{server.server_port}"
     threading.Thread(target=server.serve_forever, daemon=True).start()
     stack.callback(server.shutdown)
