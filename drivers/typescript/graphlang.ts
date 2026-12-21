@@ -430,6 +430,10 @@ export class Handle {
   }
 
   include(...path: string[]) { return new Module(this, ...path); }
+  async lookup(plan: {"Lookup.mk": {source: string[], name: string, scope: string, fields: string[]}}) {
+    const store = this.include("store", plan["Lookup.mk"].scope);
+    return (await store.query({language: "lookup", spec: plan}))[0];
+  }
   step(key: string | number) { return this.at(...this.path, String(key)); }
   /** Send a goal here. Returns the answers. */
   read(body: Json = null, timeout?: number) { return this.connection.send(this.path, "goal", body, this.auth, timeout); }

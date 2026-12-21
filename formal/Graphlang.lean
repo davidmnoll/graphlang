@@ -57,6 +57,7 @@ import Graphlang.Mesh.Handler
 import Graphlang.Mesh.Modality
 import Graphlang.Mesh.Module
 import Graphlang.Mesh.Inclusion
+import Graphlang.Mesh.Lookup
 import Graphlang.Mesh.Network
 import Graphlang.Mesh.Protocol
 import Graphlang.Mesh.Query

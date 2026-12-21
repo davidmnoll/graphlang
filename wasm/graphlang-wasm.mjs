@@ -9,15 +9,30 @@ import create from './dist/graphlang.mjs'
 export async function load(options = {}) {
   const module = await create(options)
   if (module._graphlang_start() !== 0) throw new Error('graphlang: the evaluator did not start')
-  const call = (text) => {
+  const invoke = (fn, text) => {
     const input = module.stringToNewUTF8(text)
-    const output = module._graphlang_call(input)
+    const output = fn(input)
     module._free(input)
     const answer = module.UTF8ToString(output)
     module._free(output)
     return answer
   }
+  const call = text => invoke(module._graphlang_call, text)
+  const listeners = new Set()
+  function store(request) {
+    const answer = JSON.parse(invoke(module._graphlang_store, JSON.stringify(request)))
+    if (answer.error !== undefined) throw new Error(answer.error)
+    if (request.op === 'put' || request.op === 'delete') {
+      for (const listener of [...listeners]) listener(answer)
+    }
+    return answer
+  }
   return {
+    store,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
     /** Takes and returns JSON text. */
     call,
     /** `{term, bound?, fuel?}` → `{values, unbound}`; throws on a malformed request. */

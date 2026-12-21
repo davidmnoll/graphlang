@@ -194,6 +194,41 @@ after relay requires the original native right, and that denial preserves
 receiver state. The proofs cover the resolver and authorization model.
 External handlers are responsible for the effects of their own code.
 
+### Named lookups across modules
+
+Send a store query to `modules/query/store/public` with this body. The Python
+and TypeScript drivers also accept the value of `spec` as `node.lookup(plan)`.
+
+```json
+{"language":"lookup","spec":{"Lookup.mk":{
+  "source":["cap","local","browser","inputs"],
+  "name":"selectedDocument","scope":"public","fields":["title","body"]
+}}}
+```
+
+The plan is ordinary storable data. The target scope must match the endpoint.
+The caller needs both native goal rights and access to both sources.
+A persistent query handler on this node receives only
+`{"language":"pointer","name":"selectedDocument"}` and the caller identity.
+It must return exactly one answer like `{"id":"7","target":{"value":"memo"}}`
+or use a null target. The server checks access again after the callback.
+The selected string is a literal pointer name, never a module path.
+Alternatively use `["store","choices"]` as the source to read a named
+pointer from another visible scope at the same commit.
+
+The result contains `rows`, `sourceId` and `commit`. A missing selection or
+document yields zero rows. Otherwise there is one row with the requested
+field paths as keys. Empty `fields` returns the entire value. An absent
+projected field fails with `missing_field`. A live revision and a server
+commit describe two observations without a cross-process transaction.
+Only current-head, non-streaming lookups are supported. The local demo
+reissues this query on local selection changes or store notifications.
+
+[Mesh/Lookup](../formal/Graphlang/Mesh/Lookup.lean) proves locality and
+equivalence to a relational join for partial maps and a total projection,
+plus the two-right requirement and preservation under delegation. These
+proofs concern the model. The transport and storage paths have integration tests.
+
 ## 6. Manifests
 
 A manifest declares how a capability behaves:

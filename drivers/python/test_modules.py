@@ -51,6 +51,29 @@ def exercise(admin, provider, folder):
     stream = public.stream(ANY)
     assert list(stream) == ["first"] and stream.exhaustive
 
+    def put(scope, name, value):
+        base = public.query({"language": "pointers"})[0]["id"]
+        admin.include("store", scope).commit({"base": base, "message": name, "changes": [],
+            "moves": [{"scope": scope, "name": name, "target": {"value": value}}]})
+
+    spec = {"source": ["store", "choices"], "name": "selected", "scope": "public", "fields": ["title"]}
+    plan = {"Lookup.mk": spec}
+    put("choices", "selected", "memo")
+    assert admin.lookup(plan)["rows"] == []
+    put("public", "memo", {"Document.mk": {"title": "hello", "body": "private to projection"}})
+    put("public", "plan", plan)
+    saved = public.query({"language": "pointers", "prefix": "plan"})[0]["pointers"][0]["target"]["value"]
+    assert saved == plan
+    result = admin.lookup(saved)
+    assert result["sourceId"] == result["commit"] and result["rows"] == [{"title": "hello"}]
+    for allowed in ["public", "choices"]:
+        limited = admin.narrow(read=[allowed])
+        refused("forbidden", lambda: limited.lookup(plan))
+    refused("invalid_query", lambda: public.query({"language": "lookup", "spec": {
+        "Lookup.mk": dict(spec, scope="choices")}}))
+    refused("missing_field", lambda: admin.lookup({"Lookup.mk": dict(spec, fields=["unknown"])}))
+    refused("invalid_query", lambda: admin.lookup({"Lookup.mk": dict(spec, fields=["title", "title"])}))
+
     # Opt-in is required, and the handler sees the original caller.
     path = ("cap", "alice", "inputs")
     source = provider.include(*path)
@@ -73,17 +96,47 @@ def exercise(admin, provider, folder):
     refused("not_exported", lambda: inputs.query({}))
     assert inputs.invoke({}) == ["accepted"]
 
+    live = {"Lookup.mk": dict(spec, source=list(path))}
+    refused("unbound", lambda: admin.lookup(live))
+    def duplicates(*_):
+        yield {"id": "1", "target": None}
+        yield {"id": "2", "target": None}
+    source.serve("query", duplicates, {"grants": ["*"]})
+    refused("invalid_answer", lambda: admin.lookup(live))
+    source.serve("query", lambda *_: {"id": "3", "target": {"value": 42}}, {"grants": ["*"]})
+    refused("invalid_selection", lambda: admin.lookup(live))
+    calls = []
+    def select(request, caller):
+        calls.append((request, caller["login"]))
+        return {"id": "tab-1", "target": {"value": "memo"}}
+    source.serve("query", select, {"grants": ["*"]})
+    assert admin.lookup(live)["rows"] == [{"title": "hello"}]
+    assert calls == [({"language": "pointer", "name": "selected"}, "ada")]
+
     # Only the target right counts, never a wildcard on the alias namespace.
     key = graphlang.Key.generate(os.path.join(folder, "client"))
     alias = admin.delegate(key.public, [{"path": ["modules", "**"]}], 60)
     with graphlang.signed(PORT, alias, key) as guest:
         refused("forbidden", lambda: guest.include("store", "public").query(ANY))
 
+    # Revoke while the provider is answering. The original request was admitted.
+    chain = admin.delegate(key.public, [{"path": ["store", "public"], "verbs": ["goal"]},
+                                        {"path": list(path), "verbs": ["goal"]}], 60)
+    def revoke_during_read(*_):
+        admin.revoke_step(chain["steps"][0]["id"])
+        return {"id": "tab-2", "target": {"value": "memo"}}
+    source.serve("query", revoke_during_read, {"grants": ["*"]})
+    with graphlang.signed(PORT, chain, key) as guest:
+        refused("forbidden", lambda: guest.lookup(live))
+    source.serve("query", select, {"grants": ["*"]})
+
     for expire in (False, True):
         chain = admin.delegate(key.public, [{"path": ["store", "public"], "verbs": ["goal"]},
                                             {"path": ["sub", "public"], "verbs": ["goal"]}], 3 if expire else 60)
         with graphlang.signed(PORT, chain, key) as guest:
             imported = guest.include("store", "public")
+            refused("forbidden", lambda: guest.lookup(live))
+            assert len(calls) == 1
             assert "first" in imported.query(ANY)[0]["rows"]
             refused("forbidden", lambda: imported.commit({}))
             refused("forbidden", lambda: guest.include("store", "other").query(ANY))

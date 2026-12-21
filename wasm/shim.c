@@ -30,3 +30,21 @@ char * graphlang_call(const char * input) {
   lean_dec(out);
   return copy;
 }
+
+/* Each WASM instance owns one index. Lean consumes the old reference and returns
+   (new index, JSON). Keep the first field alive when releasing the pair. */
+lean_object * graphlang_store_empty(lean_object *);
+lean_object * graphlang_store_step(lean_object *, lean_object *);
+char * graphlang_store(const char * input) {
+  static lean_object * state;
+  if (!state) state = graphlang_store_empty(lean_mk_string(""));
+  lean_object * pair = graphlang_store_step(state, lean_mk_string(input));
+  state = lean_ctor_get(pair, 0);
+  lean_inc(state);
+  lean_object * out = lean_ctor_get(pair, 1);
+  size_t n = lean_string_size(out);
+  char * copy = malloc(n);
+  memcpy(copy, lean_string_cstr(out), n);
+  lean_dec(pair);
+  return copy;
+}

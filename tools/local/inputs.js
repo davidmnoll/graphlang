@@ -2,22 +2,56 @@ import {Key, Refused, signed} from "./driver.js";
 
 // This store belongs to the page. Only an incoming query crosses the socket.
 export class Inputs {
-  #entries = new Map();
-  #id = crypto.randomUUID();
+  #store;
+  constructor(store) { this.#store = store; }
+  put(name, value) { return this.#store.store({op:"put", name, value}); }
+  delete(name) { return this.#store.store({op:"delete", name}); }
+  subscribe(fn) { return this.#store.subscribe(fn); }
 
-  put(name, value) {
-    if (!name) throw new Error("Enter a name");
-    this.#entries.set(name, value);
-    this.#id = crypto.randomUUID();
+  read({language, name, prefix = ""} = {}) {
+    if (language === "pointer" && typeof name === "string" && name)
+      return this.#store.store({op:"pointer", name});
+    if (language === "pointers" && typeof prefix === "string")
+      return this.#store.store({op:"pointers", prefix});
+    throw new Refused("invalid_query");
   }
+}
 
-  read({language, prefix = ""} = {}) {
-    if (language !== "pointers" || typeof prefix !== "string")
-      throw new Refused("invalid_query");
-    const pointers = [...this.#entries].filter(([name]) => name.startsWith(prefix))
-      .map(([name, value]) => ({name, target: {value, layout: null}}));
-    return {id: this.#id, pointers};
+// Subscribe first. Collapse changes during a read and discard superseded replies.
+export async function watchLookup(node, inputs, plan, onResult, onError) {
+  const {scope, name} = plan["Lookup.mk"];
+  let revision = 0, running = false, closed = false;
+  async function refresh() {
+    if (closed) return;
+    revision++;
+    if (running) return;
+    running = true;
+    try {
+      while (!closed) {
+        const current = revision;
+        let result;
+        try { result = await node.lookup(plan); }
+        catch (error) {
+          if (current !== revision) continue;
+          if (!closed) onError(error);
+          break;
+        }
+        if (current !== revision) continue;
+        if (!closed) onResult(result);
+        if (current === revision) break;
+      }
+    } finally { running = false; }
   }
+  const remote = await node.include("store", scope).subscribe(event => {
+    if (event?.names?.length) {
+      const key = inputs.read({language:"pointer", name}).target?.value;
+      if (!event.names.includes(key)) return;
+    }
+    refresh();
+  });
+  const stop = inputs.subscribe(event => { if (event.name === name) refresh(); });
+  if (!revision) refresh();
+  return () => { closed = true; stop(); return remote.cancel(); };
 }
 
 export async function attach(inputs, authorize, onQuery) {

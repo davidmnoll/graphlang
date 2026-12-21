@@ -11,6 +11,9 @@ import graphlang
 HERE = Path(__file__).resolve().parent
 INPUTS = ["local", "browser", "inputs"]
 RIGHTS = [{"path": ["store", "public"], "verbs": ["goal"]},
+          {"path": ["sub", "public"], "verbs": ["goal"]},
+          {"path": ["end", "sub", "public"], "verbs": ["proof"]},
+          {"path": ["cap", *INPUTS], "verbs": ["goal"]},
           {"path": ["manifest", *INPUTS], "verbs": ["proof"]},
           *({"path": [verb, "cap", *INPUTS], "verbs": ["proof"]}
             for verb in ("answer", "end", "refuse"))]
@@ -25,12 +28,18 @@ def serve(stack, port, password):
     assets = {"/": ("text/html", (HERE / "index.html").read_bytes()),
               "/driver.js": ("text/javascript", driver),
               "/inputs.js": ("text/javascript", (HERE / "inputs.js").read_bytes())}
+    wasm = HERE.parents[1] / "wasm"
+    for asset in ("graphlang-wasm.mjs", "dist/graphlang.mjs", "dist/graphlang.wasm"):
+        mime = "application/wasm" if asset.endswith(".wasm") else "text/javascript"
+        if not (wasm / asset).is_file():
+            raise SystemExit("Build the browser module first with wasm/build.sh")
+        assets["/" + asset] = (mime, (wasm / asset).read_bytes())
     ticket = secrets.token_urlsafe(32)
 
     class Page(BaseHTTPRequestHandler):
         def respond(self, mime, data):
             self.send_response(200)
-            self.send_header("Content-Type", mime + "; charset=utf-8")
+            self.send_header("Content-Type", mime if mime == "application/wasm" else mime + "; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Frame-Options", "DENY")

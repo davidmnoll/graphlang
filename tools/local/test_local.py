@@ -40,11 +40,17 @@ with tempfile.TemporaryDirectory() as tmp:
         script = """
           import assert from 'node:assert/strict';
           const url = new URL(process.env.DEMO);
-          const source = async path => (await fetch(new URL(path,url))).text();
-          const data = text => 'data:text/javascript;base64,'+Buffer.from(text).toString('base64');
-          const driver = data(await source('/driver.js'));
-          const {Inputs,attach} = await import(data((await source('/inputs.js')).replace('./driver.js',driver)));
-          const inputs = new Inputs();
+          import {writeFile} from 'node:fs/promises';
+          import {pathToFileURL} from 'node:url';
+          for (const asset of ['driver.js','inputs.js','graphlang-wasm.mjs','dist/graphlang.mjs','dist/graphlang.wasm']) {
+            const response = await fetch(new URL('/'+asset,url));
+            assert.equal(response.status,200);
+            await writeFile(process.env.DIST+'/'+asset,new Uint8Array(await response.arrayBuffer()));
+          }
+          const {Inputs,attach,watchLookup} = await import(pathToFileURL(process.env.DIST+'/inputs.js'));
+          const {load} = await import(pathToFileURL(process.env.DIST+'/graphlang-wasm.mjs'));
+          const inputs = new Inputs(await load());
+          assert.throws(()=>inputs.read({language:"put",name:"x",value:"y"}));
           const node = await attach(inputs, async key => {
             const r = await fetch(new URL('/delegate',url),{method:'POST',body:key,
               headers:{Origin:url.origin,Authorization:'Bearer '+url.hash.slice(1)}});
@@ -56,17 +62,57 @@ with tempfile.TemporaryDirectory() as tmp:
           await assert.rejects(node.include('store','other').query({language:'pointers'}), e=>e.reason==='forbidden');
           await assert.rejects(node.include('store','public').commit({}), e=>e.reason==='forbidden');
           inputs.put('message','from browser');
-          console.log('attached');
-          process.stdin.once('data',()=>{node.close(); process.exit(0)});
+          const plan = {'Lookup.mk':{source:['cap','local','browser','inputs'],
+            name:'selectedDocument',scope:'public',fields:[]}};
+          // Delay two replies while selection changes, then stop with a third in flight.
+          const pending = [], seen = [];
+          let notify, cancelled = false;
+          const mock = {
+            lookup:()=>new Promise(resolve=>pending.push(resolve)),
+            include:()=>({subscribe:async fn=>{notify=fn;return {cancel:()=>{cancelled=true}}}})
+          };
+          const testInputs = new Inputs(await load());
+          const cancel = await watchLookup(mock,testInputs,plan,x=>seen.push(x),assert.fail);
+          testInputs.put('selectedDocument','one');
+          testInputs.put('selectedDocument','two');
+          pending.shift()('old');
+          await Promise.resolve();
+          assert.deepEqual(seen,[]);
+          pending.shift()('new');
+          await Promise.resolve();
+          testInputs.put('other','three');
+          notify({names:['one']});
+          assert.equal(pending.length,0);
+          notify({names:['two']});
+          await cancel();
+          assert(cancelled);
+          pending.shift()('late');
+          await Promise.resolve();
+          assert.deepEqual(seen,['new']);
+          const timer = setTimeout(()=>process.exit(2),15000);
+          const stop = await watchLookup(node,inputs,plan,({rows})=>{
+            if (!rows.length) setTimeout(()=>inputs.put('selectedDocument','message'),0);
+            else if (rows[0]==='from server') console.log('attached');
+            else if (rows[0]==='edited') console.log('updated');
+          },e=>{console.error(e.message);process.exit(1)});
+          process.stdin.once('data',async ()=>{await stop(); clearTimeout(timer); node.close(); process.exit(0)});
         """
+        Path(tmp, "dist").mkdir()
         web = subprocess.Popen(["node", "--input-type=module", "-e", script],
-                               env=dict(os.environ, DEMO=url), stdin=subprocess.PIPE,
+                               env=dict(os.environ, DEMO=url, DIST=tmp), stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, text=True)
         try:
             assert web.stdout.readline().strip() == "attached"
-            assert command("inputs") == {"message": "from browser"}
+            assert command("inputs") == {"message": "from browser", "selectedDocument": "message"}
+            assert command("selected")["rows"] == ["from server"]
             assert command("ls") == {"message": "from server"}
+            command("put", "message", "edited")
+            assert web.stdout.readline().strip() == "updated"
+            command("put", "message", '{"Document.mk":{"title":"Hello","body":"World","extra":"skip"}}', "--json")
+            assert command("selected", "--field", "title", "--field", "body")["rows"] == [
+                {"title": "Hello", "body": "World"}]
             web.communicate("done\n", timeout=5)
+            assert web.returncode == 0
         finally:
             web.terminate()
             web.wait()

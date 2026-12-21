@@ -94,6 +94,10 @@ def start(root, ports, web):
 
 
 def query(node, args):
+    if args.action == "selected":
+        return node.lookup({"Lookup.mk": {"source": ["cap", "local", "browser", "inputs"],
+                            "name": args.key or "selectedDocument", "scope": args.scope,
+                            "fields": args.field}}, timeout=10)
     if args.action == "inputs":
         store = node.include("cap", "local", "browser", "inputs")
     else:
@@ -119,6 +123,7 @@ def main():
     subs = parser.add_subparsers(dest="action", required=True)
     for name, help_text in [("start", "run nodes in the foreground"), ("put", "store a value"),
                             ("get", "read a value"), ("delete", "remove a key"),
+                            ("selected", "look up the document selected in the browser"),
                             ("ls", "list stored values"), ("inputs", "query the connected browser")]:
         sub = subs.add_parser(name, help=help_text)
         sub.add_argument("--cluster", action="store_true", help="use three replicas on ports 55451–55453")
@@ -126,8 +131,11 @@ def main():
             sub.add_argument("--web", action="store_true", help="serve the browser module on loopback")
         else:
             sub.add_argument("--node", type=int, choices=[1, 2, 3], default=1)
-            sub.add_argument("key", nargs="?" if name in ("ls", "inputs") else None)
+            sub.add_argument("key", nargs="?" if name in ("ls", "inputs", "selected") else None)
             sub.set_defaults(json=False, value=None)
+            if name == "selected":
+                sub.add_argument("--scope", default="public")
+                sub.add_argument("--field", action="append", default=[])
             if name == "put":
                 sub.add_argument("value")
                 sub.add_argument("--json", action="store_true", help="parse the value as Graphlang wire JSON")

@@ -85,3 +85,45 @@ def eval (input : String) : String :=
   | .error e => (Json.mkObj [("error", Json.str e)]).compress
 
 end Graphlang.Wasm
+
+namespace Graphlang.Wasm
+open Lean Graphlang.Mesh Fos.Core.Finite
+
+/-- Private to one instantiated WASM module. Keys name canonical graph nodes.
+The version is local to this tab, never a server commit. -/
+structure LocalStore where
+  entries : Std.HashMap String FNode := {}
+  version : Nat := 0
+
+@[export graphlang_store_empty]
+def emptyStore (_ : String) : LocalStore := {}
+
+private def localStep (s : LocalStore) (request : Json) : Except String (LocalStore × Json) := do
+  let op ← request.getObjValAs? String "op"
+  let target := fun n => Json.mkObj [("value", Eval.dataJson n), ("layout", .null)]
+  let response := fun (store : LocalStore) fields =>
+    (store, Json.mkObj (("id", Json.str (toString store.version)) :: fields))
+  if op == "pointers" then
+    let pre ← if (request.getObjVal? "prefix").isOk then request.getObjValAs? String "prefix" else pure ""
+    let names := (s.entries.keys.filter (·.startsWith pre)).mergeSort
+    let rows := names.map fun k => Json.mkObj [("name", .str k), ("target", target (s.entries.get! k))]
+    return response s [("pointers", .arr rows.toArray)]
+  let key ← request.getObjValAs? String "name"
+  if key.isEmpty then throw "empty pointer name"
+  if op == "pointer" then
+    return response s [("target", (s.entries[key]?.map target).getD .null)]
+  let entries ← match op with
+    | "put" => do
+      let value ← Eval.dataNode (← request.getObjVal? "value")
+      pure (s.entries.insert key value)
+    | "delete" => pure (s.entries.erase key)
+    | _ => throw "unknown store operation"
+  return response ⟨entries, s.version + 1⟩ [("name", .str key)]
+
+@[export graphlang_store_step]
+def storeStep (s : LocalStore) (input : String) : LocalStore × String :=
+  match Json.parse input >>= localStep s with
+  | .ok (next, output) => (next, output.compress)
+  | .error reason => (s, (Json.mkObj [("error", .str reason)]).compress)
+
+end Graphlang.Wasm

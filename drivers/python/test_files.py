@@ -67,9 +67,16 @@ def main(node_binary, module_binary):
             assert stored["list.md"]["value"] != "# Shopping\n\n- [ ] milk\n- [x] bread\n"      # parsed, not text
             assert "milk" in str(stored["list.md"]["value"]) and stored["list.md"].get("layout") is not None
 
+            ada.include("cap", "ada", "inputs").serve("query", lambda *_: {
+                "id": "1", "target": {"value": "plain.txt"}})
+            plan = {"Lookup.mk": {"source": ["cap", "ada", "inputs"], "scope": "files",
+                                  "name": "selection", "fields": []}}
+            assert ada.lookup(plan)["rows"] == ["just text\n"]
+
             # A change on disk reaches the store.
             write("plain.txt", "changed on disk\n")
             until(lambda: pointers()["plain.txt"]["value"] == "changed on disk\n", "the disk edit to be stored")
+            assert ada.lookup(plan)["rows"] == ["changed on disk\n"]
             write("new.txt", "a new file\n")
             until(lambda: "new.txt" in pointers(), "the new file to be stored")
             os.remove(os.path.join(folder, "new.txt"))

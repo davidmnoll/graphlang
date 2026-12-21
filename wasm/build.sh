@@ -100,6 +100,6 @@ em++ $FLAGS "$B/o/shim.o" "$B"/o/lean/*.o "$B"/o/rt/*.o "$B"/o/uv/*.o \
   -o "$HERE/dist/graphlang.mjs" \
   -s MODULARIZE=1 -s EXPORT_ES6=1 -s ALLOW_MEMORY_GROWTH=1 -s STACK_SIZE=8MB \
   -s ENVIRONMENT=web,worker,node \
-  -s EXPORTED_FUNCTIONS=_graphlang_start,_graphlang_call,_malloc,_free \
+  -s EXPORTED_FUNCTIONS=_graphlang_start,_graphlang_call,_graphlang_store,_malloc,_free \
   -s EXPORTED_RUNTIME_METHODS=stringToNewUTF8,UTF8ToString
 ls -l "$HERE/dist"

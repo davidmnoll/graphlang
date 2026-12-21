@@ -23,3 +23,22 @@ const answer = graphlang.eval({ term: { ref: ['x'] }, bound: [{ path: ['x'], val
 if (JSON.stringify(answer) !== '{"unbound":[],"values":[3]}') { failed++; console.error('eval:', JSON.stringify(answer)) }
 if (failed) { console.error(`${failed} failed`); process.exit(1) }
 console.log(`wasm tests passed (${cases.length} cases match the native evaluator)`)
+
+import assert from 'node:assert/strict'
+const events = []
+const stop = graphlang.subscribe(event => events.push(event))
+const pointer = {op:'pointer', name:'doc'}
+const value = {'Document.mk':{title:'Hello', body:['a', 3]}}
+graphlang.store({...pointer, op:'put', value})
+assert.deepEqual(graphlang.store(pointer), {id:'1', target:{value, layout:null}})
+assert.equal((await load()).store(pointer).target, null)
+assert.throws(() => graphlang.store({...pointer, op:'put'}))
+assert.equal(graphlang.store(pointer).id, '1')
+assert.deepEqual(events, [{id:'1',name:'doc'}])
+stop()
+for (let i=0; i<2000; i++) graphlang.store({op:'put',name:'other',value:i})
+assert.deepEqual(graphlang.store({op:'pointers',prefix:'do'}).pointers, [{name:'doc',target:{value,layout:null}}])
+graphlang.store({...pointer, op:'delete'})
+assert.equal(graphlang.store(pointer).target, null)
+assert.equal(events.length, 1)
+console.log('wasm pointer store tests passed')

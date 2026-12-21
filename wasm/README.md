@@ -8,14 +8,28 @@
     graphlang.eval({ term: { a: { ref: ['x'] } }, bound: [{ path: ['x'], value: 3 }] })
     // → { values: [{ a: 3 }], unbound: [] }
 
-The request and the answer are described at the top of `server/GraphlangWasm.lean`, which is the
-whole Lean side: one exported function from JSON text to JSON text. It is the same code the
-instance runs, so it is fos's evaluation over the same encoding of JSON as nodes.
+The evaluator uses the same node encoding as the server. See
+[GraphlangWasm.lean](../server/GraphlangWasm.lean) for the Lean entry points.
 
-## What is in it
+## Local pointers
 
-Only evaluation. There is no store, no protocol and no server in the WebAssembly file: a page
-that wants those talks to an instance with the TypeScript driver. The file is about 1.5 MB.
+Each `load()` creates an independent, in-memory Lean index of canonical nodes.
+Exact names use a hash lookup. Prefix listings scan and sort matching names.
+The JavaScript wrapper delivers local notifications after successful mutations.
+
+```js
+const stop = graphlang.subscribe(({name, id}) => console.log(name, id))
+graphlang.store({op:"put", name:"selectedDocument", value:"memo"})
+graphlang.store({op:"pointer", name:"selectedDocument"})
+// {id:"1", target:{value:"memo", layout:null}}
+graphlang.store({op:"pointers", prefix:"sel"})
+graphlang.store({op:"delete", name:"selectedDocument"})
+stop()
+```
+
+Local revision strings are meaningful only within that instance. The
+[web demo](../tools/local/README.md) uses the TypeScript driver for network
+requests and exposes only the two read operations.
 
 ## Building
 

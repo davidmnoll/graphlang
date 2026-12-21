@@ -757,6 +757,11 @@ class Handle:
         """Import one store or capability using this root's existing authority."""
         return Module(self, path)
 
+    def lookup(self, plan, timeout=60):
+        """Join one selection to its named target at the current head."""
+        store = self.include("store", plan["Lookup.mk"]["scope"])
+        return store.query({"language": "lookup", "spec": plan}, timeout=timeout)[0]
+
     def step(self, key):
         return Handle(self._connection, self._token, self.path + (str(key),))
 
