@@ -179,7 +179,8 @@ def main : IO Unit := IO.FS.withTempDir fun dir => do
     checks.modify (· + 1)
     return (← checks.get) >= 10
   let missing : PuddingDB.Schema := { shapes := #[.sum #[("Missing.mk", #[])]], refined := false }
-  Graphlang.NodeQuery.streamType hq vq (· == "qscope") #[] missing
+  let fallback := { hq with postings := fun _ _ _ => pure none }
+  Graphlang.NodeQuery.streamType fallback vq (· == "qscope") #[] missing
     (fun _ => throw (IO.userError "unexpected match")) cancel
   chk ((← checks.get) == 10) "sparse stream stops walking on cancellation"
   let tNq0 ← IO.monoMsNow
@@ -196,6 +197,27 @@ def main : IO Unit := IO.FS.withTempDir fun dir => do
     output := "out" }
   let .ok dlOut ← Graphlang.NodeQuery.runDatalog dlProg [("Item", itemSchema)] nv .execute
     | throw (IO.userError "nq datalog run")
+  let noScan := { hq with scopeRoot := fun _ _ => throw (IO.userError "unexpected full scan") }
+  let byType ← Graphlang.NodeQuery.loadView noScan vq (· == "qscope")
+    (terms := Graphlang.NodeQuery.typeTerms itemSchema)
+  chk (byType.objects.size < 20 && (← Graphlang.NodeQuery.selectJson byType itemSchema).size == 3)
+    "constructor postings omit unrelated records"
+  let .ok eqPlan := PuddingDB.Query.plan "SELECT .name FROM Item WHERE .score = 20" .null [("Item", itemSchema)]
+    | throw (IO.userError "equality plan")
+  let terms := Graphlang.NodeQuery.sqlTerms eqPlan
+  let byField ← Graphlang.NodeQuery.loadView noScan vq (· == "qscope") (terms := terms)
+  chk ((← Graphlang.NodeQuery.selectJson byField itemSchema).size == 1) "field posting"
+  let some gamma := itemWrites[2]?.bind (·.node) | throw (IO.userError "gamma")
+  let container := Read.obj [("Outer.mk", Read.obj [("child", gamma)])]
+  let .ok changed ← hq.commit "ada" { base := vq.id, message := "nested", writes :=
+    [remove "qscope" gamma, put "qscope" "nested" (Read.obj [("value", container)])] } none [] false
+    | throw (IO.userError "nested commit")
+  let .ok replaced ← hq.commit "ada" { base := changed.id, message := "replace", writes :=
+    [put "qscope" "nested" (Read.obj [("value", Read.ofStr "gone")])] } none [] false
+    | throw (IO.userError "replace commit")
+  for (version, size) in [(vq, 1), (changed, 1), (replaced, 0)] do
+    let view ← Graphlang.NodeQuery.loadView noScan version (· == "qscope") (terms := terms)
+    chk ((← Graphlang.NodeQuery.selectJson view itemSchema).size == size) "snapshot posting update"
   let tNq1 ← IO.monoMsNow
   chk (matched.size == 3) s!"nq type match count: {matched.size}"
   chk ((sqlOut.getObjValAs? (Array Lean.Json) "rows").toOption.map (·.size) == some 2) s!"nq sql rows: {sqlOut.compress}"

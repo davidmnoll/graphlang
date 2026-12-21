@@ -252,32 +252,71 @@ private partial def visitNode (store : Persist.Handler) (r : NodeRef) :
     return true
   return false
 
-/-- Collect visible record roots directly as disk `Persist.Cursor` handles (zero value
-materialization) plus any live `FNode`s. -/
-def loadView (store : Persist.Handler) (v : Persist.Version) (visible : String → Bool)
-    (extraNodes : Array FNode := #[]) (cancelled : IO Bool := pure false) : IO NativeView := do
-  let mut roots : Array NodeRef := #[]
+/-- A posting is a set of candidate roots. Recheck the actual schema and filters
+after walking those roots. Primitive schemas and unrestricted edge relations need
+the complete view. -/
+def typeTerms (schema : Schema) : List Merkle.Hash :=
+  match schema.shapes[(0 : Nat)]? with
+  | some (.sum ctors) => ctors.toList.map fun (name, _) => Cid.cidStr name
+  | _ => []
+
+def sqlTerms (p : Query.Plan) : List Merkle.Hash := Id.run do
+  -- Restrict only on the first predicate so earlier comparison errors remain observable.
+  if let f :: _ := p.filters then
+    let name := (f.path.drop 1).toString
+    if f.op == "=" && !name.contains '.' && Query.hasPath p.schema f.path then
+      return [Merkle.nodeHash [(Cid.cidStr name, Cid.cid (Persist.ofValue f.value))]]
+  return typeTerms p.schema
+
+def datalogTerms (p : Datalog.Program) (aliases : Aliases) : List Merkle.Hash := Id.run do
+  if p.rules.any (fun r => r.body.any (fun a => a.relation.startsWith ".")) then return []
+  let mut keys := []
+  for src in p.sources do
+    let .ok schema := Query.resolveType aliases src.type | return []
+    let ks := typeTerms schema
+    if ks.isEmpty then return []
+    keys := ks ++ keys
+  return keys.eraseDups
+
+private def scanRoots (store : Persist.Handler) (v : Persist.Version) (visible : String → Bool)
+    (extraNodes : Array FNode) (terms : List Merkle.Hash) (cancelled : IO Bool)
+    (visit : NodeRef → IO Bool) : IO Unit := do
+  let mut keepGoing := true
   for scope in (← store.scopes v).filter visible do
-    for (kCur, vCur) in ← store.scopeCursors v scope do
-      if ← cancelled then return { store, objects := #[] }
-      match ← store.readAt kCur with
-      | some (.node [(tagCur, _)]) =>
-        if tagCur.hash == cidMemberTag then
-          roots := roots.push (.disk vCur)
-      | some (.atom .str _ _) =>
-        match ← store.readAt vCur with
-        | some (.node edges) =>
-          if edges.all (fun (ek, _) => ek.hash == cidValueKey || ek.hash == cidLayoutKey) then
-            if let some (_, targetVal) := edges.find? (fun (ek, _) => ek.hash == cidValueKey) then
-              roots := roots.push (.disk targetVal)
-        | _ => pure ()
-      | _ => pure ()
+    if !keepGoing then break
+    let candidates ← if terms.isEmpty then pure none else store.postings v scope terms
+    let roots ← match candidates with
+      | some hits => pure hits
+      | none => pure (← store.scopeRoot v scope).toList
+    for root in roots do
+      if !keepGoing then break
+      keepGoing ← store.scanTrie root cancelled fun kCur vCur => do
+        let root? : Option NodeRef ← match ← store.readAt kCur with
+          | some (.node [(tagCur, _)]) =>
+            pure (if tagCur.hash == cidMemberTag then some (.disk vCur) else none)
+          | some (.atom .str _ _) =>
+            match ← store.readAt vCur with
+            | some (.node edges) =>
+              if edges.all (fun (ek, _) => ek.hash == cidValueKey || ek.hash == cidLayoutKey) then
+                pure ((edges.find? (fun (ek, _) => ek.hash == cidValueKey)).map fun (_, tv) => .disk tv)
+              else pure none
+            | _ => pure none
+          | _ => pure none
+        if let some r := root? then return ← visit r
+        return true
   for n in extraNodes do
-    roots := roots.push (NodeRef.ofFNode n)
-  let (_, (objs, byCid, triples)) ← (do
-    for r in roots do
-      if ← liftM (m := IO) cancelled then break
-      discard <| visitNode store r).run (#[], {}, [])
+    if !keepGoing || (← cancelled) then break
+    keepGoing ← visit (NodeRef.ofFNode n)
+
+def loadView (store : Persist.Handler) (v : Persist.Version) (visible : String → Bool)
+    (extraNodes : Array FNode := #[]) (cancelled : IO Bool := pure false)
+    (terms : List Merkle.Hash := []) : IO NativeView := do
+  let state ← IO.mkRef (#[], ({} : Std.HashMap Merkle.Hash NodeRef), ([] : List Graph.Triple))
+  scanRoots store v visible extraNodes terms cancelled fun r => do
+    let (_, next) ← (visitNode store r).run (← state.swap (#[], {}, []))
+    state.set next
+    return true
+  let (objs, byCid, triples) ← state.get
   return { store, objects := objs, byCid, triples }
 
 /-- Native `type` query: select matching `NodeRef`s directly using `matchesSchema`. -/
@@ -612,37 +651,16 @@ private partial def streamVisitNode (store : Persist.Handler) (seenRef : IO.Ref 
 /-- Stream reachable `NodeRef`s across visible scopes (and optional live `FNode`s) one by one
 without buffering the whole scope; stops early as soon as `onNode` returns `false`. -/
 def streamNodes (store : Persist.Handler) (v : Persist.Version) (visible : String → Bool)
-    (extraNodes : Array FNode) (onNode : NodeRef → IO Bool) (cancelled : IO Bool := pure false) : IO Unit := do
+    (extraNodes : Array FNode) (onNode : NodeRef → IO Bool) (cancelled : IO Bool := pure false)
+    (terms : List Merkle.Hash := []) : IO Unit := do
   let seenRef ← IO.mkRef (∅ : Std.HashSet Merkle.Hash)
-  let mut keepGoing := true
-  for scope in (← store.scopes v).filter visible do
-    if !keepGoing then break
-    let some root ← store.scopeRoot v scope | continue
-    keepGoing ← store.scanTrie root cancelled fun kCur vCur => do
-      let root? : Option NodeRef ← match ← store.readAt kCur with
-        | some (.node [(tagCur, _)]) =>
-          pure (if tagCur.hash == cidMemberTag then some (.disk vCur) else none)
-        | some (.atom .str _ _) =>
-          match ← store.readAt vCur with
-          | some (.node edges) =>
-            if edges.all (fun (ek, _) => ek.hash == cidValueKey || ek.hash == cidLayoutKey) then
-              pure ((edges.find? (fun (ek, _) => ek.hash == cidValueKey)).map fun (_, tv) => .disk tv)
-            else pure none
-          | _ => pure none
-        | _ => pure none
-      if let some r := root? then
-        let (_, cont) ← streamVisitNode store seenRef cancelled onNode r
-        return cont
-      return true
-  for n in extraNodes do
-    if !keepGoing then break
-    let (_, cont) ← streamVisitNode store seenRef cancelled onNode (NodeRef.ofFNode n)
-    keepGoing := cont
+  scanRoots store v visible extraNodes terms cancelled fun r => do
+    return (← streamVisitNode store seenRef cancelled onNode r).2
 
 /-- Stream `type` query matches directly as each matching disk cursor is discovered. -/
 def streamType (store : Persist.Handler) (v : Persist.Version) (visible : String → Bool)
     (extraNodes : Array FNode) (schema : Schema) (emit : Json → IO Bool) (cancelled : IO Bool := pure false) : IO Unit :=
-  streamNodes store v visible extraNodes (cancelled := cancelled) fun r => do
+  streamNodes store v visible extraNodes (terms := typeTerms schema) (cancelled := cancelled) fun r => do
     if ← matchesSchema store schema 0 r then
       emit (← toWireJson store r)
     else
@@ -653,7 +671,7 @@ as matches are found; ordered queries sort first and stream each projected row o
 def streamSql (store : Persist.Handler) (v : Persist.Version) (visible : String → Bool)
     (extraNodes : Array FNode) (p : Query.Plan) (emit : Json → IO Bool) (cancelled : IO Bool := pure false) : IO (Except String Unit) := do
   if p.order.isSome then
-    let nv ← loadView store v visible extraNodes (cancelled := cancelled)
+    let nv ← loadView store v visible extraNodes cancelled (sqlTerms p)
     match ← runSql p nv .execute with
     | .error e => return .error e
     | .ok j =>
@@ -662,7 +680,7 @@ def streamSql (store : Persist.Handler) (v : Persist.Version) (visible : String 
         unless ← emit row do break
       return .ok ()
   let errRef ← IO.mkRef (none : Option String)
-  streamNodes store v visible extraNodes (cancelled := cancelled) fun r => do
+  streamNodes store v visible extraNodes (terms := sqlTerms p) (cancelled := cancelled) fun r => do
     unless ← matchesSchema store p.schema 0 r do return true
     for f in p.filters do
       match ← matchesFilter store r f with
@@ -687,7 +705,7 @@ def streamSql (store : Persist.Handler) (v : Persist.Version) (visible : String 
 def streamDatalog (store : Persist.Handler) (v : Persist.Version) (visible : String → Bool)
     (extraNodes : Array FNode) (p : Datalog.Program) (aliases : Aliases)
     (limit : Option Nat) (emit : Json → IO Bool) (cancelled : IO Bool := pure false) : IO (Except String Unit) := do
-  let nv ← loadView store v visible extraNodes (cancelled := cancelled)
+  let nv ← loadView store v visible extraNodes cancelled (datalogTerms p aliases)
   match ← runDatalog p aliases nv .execute limit with
   | .error e => return .error e
   | .ok j =>

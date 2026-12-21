@@ -162,6 +162,9 @@ structure Handler where
   scopeCursors : Version → String → IO (List (Cursor × Cursor)) := fun _ _ => pure []
   /-- Start a lazy scan without enumerating all leaves. -/
   scopeRoot : Version → String → IO (Option Cursor) := fun _ _ => pure none
+  /-- Candidate posting tries. None means this version needs a full scan. -/
+  postings : Version → String → List Merkle.Hash → IO (Option (List Cursor)) :=
+    fun _ _ _ => pure none
   /-- Materialize a single cursor on demand. -/
   materialize : Cursor → IO FNode := fun _ => pure fZero
   /-- Evaluate a term directly over disk cursors (`Graph.asNodes` + `Unfold.evalModal`),
@@ -496,27 +499,111 @@ def find? (g : Graph) (id : String) : GM (Option Version) := do
   if (← g.stateOf ⟨offset, id⟩).isNone then return none
   return some ⟨offset, id⟩
 
+/-! Secondary indexes are derived commit metadata. Each scope has a trie keyed by
+constructor names and singleton field/value nodes. Each posting is itself a trie of
+the original places and values. Indexing roots preserves shared descendants on deletion.
+The normal query checks every candidate, including nested and live records. -/
+
+private def rawEdges (g : Graph) (s : Stored) : GM (List (Stored × Stored)) := do
+  let .at off := s.link | return []
+  if (← g.log.atomHeader? off).isSome then return []
+  g.edges (some s)
+
+private def stringKey (g : Graph) (s : Stored) : GM Bool := do
+  match s.link with
+  | .atom a => return a.kind == .str
+  | .at off => return (← g.log.atomHeader? off).any (·.1 == .str)
+
+private def indexKeys (g : Graph) (key value : Stored) : GM (List Stored) := do
+  let root ← if ← g.stringKey key then do
+      let some (_, target) := (← g.rawEdges value).find? (·.1.hash == Cid.cidStr "value")
+        | return []
+      pure target
+    else do
+      let [(tag, _)] ← g.rawEdges key | return []
+      unless tag.hash == Cid.cid (Data.kind 9) do return []
+      pure value
+  let mut seen : Std.HashSet Merkle.Hash := {}
+  let mut keys : Std.HashMap Merkle.Hash Stored := {}
+  let mut todo := [root]
+  repeat
+    let n :: rest := todo | break
+    todo := rest
+    if seen.contains n.hash then continue
+    seen := seen.insert n.hash
+    if n.hash == Cid.cid (Read.ofBool true) || n.hash == Cid.cid (Read.ofBool false) then
+      let name ← g.name (if n.hash == Cid.cid (Read.ofBool true) then "Bool.true" else "Bool.false")
+      keys := keys.insert name.hash name
+      continue
+    let es ← g.rawEdges n
+    if let [(name, fields)] := es then
+      if ← g.stringKey name then
+        keys := keys.insert name.hash name
+        for (field, child) in ← g.rawEdges fields do
+          let pair ← g.log.putNode [(field, child)]
+          keys := keys.insert pair.hash pair
+          todo := child :: todo
+        continue
+    for (_, child) in es do todo := child :: todo
+  return keys.toList.map Prod.snd
+
+private def indexPlace (g : Graph) (index : Option Stored) (key value : Stored)
+    (adding : Bool) : GM (Option Stored) := do
+  let mut result := index
+  for term in ← g.indexKeys key value do
+    let posting ← g.trieGet result term.hash
+    let changed ← g.trieSet posting key (if adding then some value else none)
+    result ← g.trieSet result term changed
+  return result
+
+private def indexOf (g : Graph) (v : Version) : GM (Option Stored) := do
+  g.field (← g.commitOf v) (← g.nameId "queryIndexV1")
+
+def postingRoots (g : Graph) (v : Version) (scope : String) (terms : List Merkle.Hash) :
+    GM (Option (List Cursor)) := do
+  let some index ← g.field (← g.indexOf v) (← g.nameId scope) | return none
+  let roots ← terms.filterMapM fun term => g.trieGet (some index) term
+  return some (roots.map fun n => ⟨n.link, n.hash⟩)
+
 /-- The version after `writes` are made on `on`, stored but not yet current. None if they
 change nothing. -/
 def build (g : Graph) (on : Version) (author message : String) (writes : List Write) :
     GM (Option Stored) := do
   let state ← g.stateOf on
   let mut scopes ← g.edges state
+  let mut indexes ← g.edges (← g.indexOf on)
   for scope in (writes.map (·.place.scope)).eraseDups do
     let key ← g.name scope
     let mut cur := (scopes.find? (·.1.hash == key.hash)).map (·.2)
+    let indexed := !isOwnScope scope
+    let mut index := (indexes.find? (·.1.hash == key.hash)).map (·.2)
+    -- Backfill an older scope once, on its first change after upgrade.
+    if indexed && index.isNone then
+      for (k, v) in ← g.trieEntries cur do index ← g.indexPlace index k v true
     for w in writes do
       if w.place.scope == scope then
         let k ← g.put w.place.key
         let v ← w.node.mapM g.put
+        if indexed then
+          if let some old ← g.trieGet cur k.hash then index ← g.indexPlace index k old false
+          if let some next := v then index ← g.indexPlace index k next true
         cur ← g.trieSet cur k v
+    if indexed then
+      indexes := indexes.filter (·.1.hash != key.hash)
+      if cur.isSome then
+        let complete ← match index with
+          | some i => pure i
+          | none => g.log.putNode []
+        indexes := (key, complete) :: indexes
     scopes := scopes.filter (·.1.hash != key.hash)
     if let some updated := cur then
       scopes := (key, updated) :: scopes
   if scopes.isEmpty && state.isNone then return none
   let next ← g.log.putNode scopes
   if state.map (·.hash) == some next.hash then return none
-  let fields := [(← g.name "state", next), (← g.name "author", ← g.name author),
+  let metadata ← if indexes.isEmpty then pure [] else
+    pure [(← g.name "queryIndexV1", ← g.log.putNode indexes)]
+  let fields := metadata ++ [(← g.name "state", next), (← g.name "author", ← g.name author),
     (← g.name "message", ← g.name message)]
   let previous ← match ← g.commitOf on with
     | some c => pure [(← g.name "previous", c)]
@@ -800,6 +887,7 @@ def graph (path : System.FilePath) (writable : Bool := true) : IO Handler := do
     lookupAt := fun c kh => runAt c none fun g => g.lookupAtCursor c kh
     scopeCursors := fun v scope => run [] fun g => do
       return (← g.trieEntries (← g.scopeOf v scope)).map fun (k, n) => (⟨k.link, k.hash⟩, ⟨n.link, n.hash⟩)
+    postings := fun v scope terms => run none fun g => g.postingRoots v scope terms
     scopeRoot := fun v scope => run none fun g => do
       return (← g.scopeOf v scope).map fun s => ⟨s.link, s.hash⟩
     materialize := fun c => runAt c fZero fun g => g.get c.link

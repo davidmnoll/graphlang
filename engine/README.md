@@ -26,3 +26,20 @@ The store is optional. It is what a graphlang instance serves under `store/`, `c
 
 The socket service and its executable are in [`../server`](../server/README.md), because
 they need [`../accounts`](../accounts/README.md).
+
+## Native query indexes
+
+New commits keep a derived `queryIndexV1` node alongside `state`. For each changed
+application scope a radix-16 trie maps constructor CIDs and singleton field/value
+CIDs to tries of source places. The engine indexes all constructor fields because
+schemas are supplied at query time. This adds write and storage costs. A lookup
+visits candidate roots, then checks their descendants against the original query.
+Multiple places can therefore contain the same matching node without losing it
+when one place is removed. Results are deduplicated by CID.
+
+Type queries with sum schemas, SQL with a leading direct field equality or a
+constructor schema, and Datalog with known constructor sources can use the index.
+Other queries, unrestricted Datalog edge relations and unindexed snapshots scan
+the scope. Existing scopes get indexed on their next write. Internal scopes stay
+unindexed. Live nodes are considered independently. Unordered result order can
+change. Commit IDs include the new metadata, so use the same build on every peer.

@@ -14,7 +14,7 @@ private def datalogLimit (role : Pudding.Auth.Role) : Option Nat :=
   if role == .admin then none else some 5000000
 
 private def queryNative (role : Pudding.Auth.Role) (args : Lean.Json)
-    (nv : Graphlang.NodeQuery.NativeView) : IO (Except String Lean.Json) := do
+    (load : List Merkle.Hash → IO Graphlang.NodeQuery.NativeView) : IO (Except String Lean.Json) := do
   let input : Except String (String × Lean.Json × Query.Mode × Query.Aliases) := do
     let mode ← match args.getObjVal? "mode" with
       | .ok value => fromJson? value
@@ -29,16 +29,16 @@ private def queryNative (role : Pudding.Auth.Role) (args : Lean.Json)
     match language with
     | "type" =>
       match (fromJson? spec : Except String Schema) with
-      | .ok schema => return .ok (Lean.Json.mkObj [("rows", toJson (← Graphlang.NodeQuery.selectJson nv schema))])
+      | .ok schema => return .ok (Lean.Json.mkObj [("rows", toJson (← Graphlang.NodeQuery.selectJson (← load (Graphlang.NodeQuery.typeTerms schema)) schema))])
       | .error e => return .error e
     | "sql" =>
       let plan := spec.getStr? >>= fun sql => Query.plan sql ((args.getObjVal? "params").toOption.getD .null) aliases
       match plan with
-      | .ok p => Graphlang.NodeQuery.runSql p nv mode
+      | .ok p => Graphlang.NodeQuery.runSql p (← load (Graphlang.NodeQuery.sqlTerms p)) mode
       | .error e => return .error e
     | "datalog" =>
       match fromJson? spec with
-      | .ok p => Graphlang.NodeQuery.runDatalog p aliases nv mode (datalogLimit role)
+      | .ok p => Graphlang.NodeQuery.runDatalog p aliases (← load (Graphlang.NodeQuery.datalogTerms p aliases)) mode (datalogLimit role)
       | .error e => return .error e
     | _ => return .error "Unknown query language"
 
@@ -233,8 +233,8 @@ def handle (store : Graphlang.Persist.Handler) (root : System.FilePath) (args : 
         -- Native node query path: runs directly against lazy disk `Persist.Cursor` handles
         -- and live `FNode`s without converting scopes into `PuddingDB.Value` records.
         let allExtraNodes := extraNodes ++ extraValues.map Graphlang.Persist.ofValue
-        let nv ← Graphlang.NodeQuery.loadView store version visible allExtraNodes
-        queryNative actor.user.role args nv
+        queryNative actor.user.role args fun terms =>
+          Graphlang.NodeQuery.loadView store version visible allExtraNodes (terms := terms)
       else
         let baseView := Translate.translated (← viewOf store version visible) (rules.map (·.2))
         let extraAll := extraValues ++ extraNodes.filterMap Graphlang.Persist.toValue?
