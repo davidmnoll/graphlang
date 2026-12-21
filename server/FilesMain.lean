@@ -48,7 +48,8 @@ def Remote.pointers (r : Remote) (commit : Option String) :
   return (id, Std.HashMap.ofList (named.toList.map fun n => (n.name, n.target)))
 
 /-- One sync. -/
-def syncOnce (r : Remote) (dir : System.FilePath) : Async.Async Files.Report := do
+def syncOnce (r : Remote) (dir : System.FilePath) :
+    Async.Async (Files.Report × Array (String × String)) := do
   let baseId ← (do
     if ← (recordFile dir).pathExists then return (← IO.FS.readFile (recordFile dir)).trimAscii.toString
     else return History.emptyId : IO String)
@@ -80,7 +81,7 @@ def syncOnce (r : Remote) (dir : System.FilePath) : Async.Async Files.Report := 
         let was := before.get? m.name
         let there := now.get? m.name
         if there != was && there != m.target then some m.name else none
-      return { report with conflicts }
+      return ({ report with conflicts }, disk)
     | .error (reason, _) => throw (IO.userError s!"the files could not be committed: {reason}")
   -- Write the store's changes to disk.
   let (head, after) ← r.pointers none
@@ -97,7 +98,7 @@ def syncOnce (r : Remote) (dir : System.FilePath) : Async.Async Files.Report := 
       IO.FS.removeFile (dir / path)
       report := { report with removed := report.removed.push path }
   IO.FS.writeFile (recordFile dir) (head ++ "\n")
-  return report
+  return (report, disk)
 
 def reportJson (r : Files.Report) : Lean.Json :=
   Lean.Json.mkObj [("committed", toJson r.committed), ("written", toJson r.written), ("removed", toJson r.removed),
@@ -126,8 +127,10 @@ def main : IO Unit := do
             let (disk, _) ← Files.readTree dir
             if (← wanted.get) || disk != last then
               wanted.set false
-              let report ← syncOnce remote dir
-              last := (← Files.readTree dir).1
+              let (report, scanned) ← syncOnce remote dir
+              -- A fresh read here could swallow an edit made during the network round trip.
+              -- Only mark the input actually processed by this pass as seen.
+              last := scanned
               let _ ← remote.client.call ["manifest", login, "report"] "proof"
                 (Lean.Json.mkObj [("value", reportJson report)])
             IO.sleep 500

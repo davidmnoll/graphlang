@@ -91,6 +91,9 @@ def main(node_binary, module_binary):
             until(lambda: pointers()["plain.txt"]["value"] == "changed on disk\n", "the disk edit to be stored")
             assert ada.lookup(plan)["rows"] == ["changed on disk\n"]
             assert public.query(joined)[0]["rows"][0]["f.value"] == "changed on disk\n"
+            with public.stream(joined) as stream:
+                assert stream.take(2) == [{"d.value.title": "Notes", "f.value": "changed on disk\n"}]
+                assert stream.exhaustive
             write("new.txt", "a new file\n")
             until(lambda: "new.txt" in pointers(), "the new file to be stored")
             os.remove(os.path.join(folder, "new.txt"))
