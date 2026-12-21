@@ -129,7 +129,8 @@ def Client.serve (c : Client) (handlers : List (List String × Handler))
 /-- Log in as an account, have it delegate to a new key, and connect under that chain. The
 chain lets the module state and answer for capabilities under the account's login, and
 whatever other paths `also` lists. -/
-def module (port : UInt16) (login password : String) (also : List (List String) := []) : Async Client := do
+def module (port : UInt16) (login password : String) (also : List (List String) := [])
+    (exports : List (List String) := [["**"]]) : Async Client := do
   let first ← Client.connect port Lean.Json.null
   let .ok answers ← first.call ["cap", "login"] "goal" (Lean.Json.mkObj [("login", login), ("password", password)])
     | throw (IO.userError s!"could not log in as {login}")
@@ -137,8 +138,10 @@ def module (port : UInt16) (login password : String) (also : List (List String) 
   let session ← Client.connect port token
   let secret ← Pudding.Signing.Secret.new
   let caveat := fun (path : List String) => Lean.Json.mkObj [("path", toJson path)]
-  let caveats := Lean.Json.arr (#[caveat ["manifest", login, "**"], caveat ["answer", "cap", login, "**"],
-    caveat ["end", "cap", login, "**"], caveat ["refuse", "cap", login, "**"]] ++ (also.map caveat).toArray)
+  let paths := exports.flatMap fun suffix =>
+    [["manifest", login] ++ suffix, ["answer", "cap", login] ++ suffix,
+     ["end", "cap", login] ++ suffix, ["refuse", "cap", login] ++ suffix]
+  let caveats := Lean.Json.arr ((paths ++ also).map caveat).toArray
   let .ok chains ← session.call ["cap", "delegate"] "goal"
       (Lean.Json.mkObj [("to", (← secret.publicText : String)), ("caveats", caveats)])
     | throw (IO.userError "could not delegate to the module's key")

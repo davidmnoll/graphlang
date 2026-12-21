@@ -109,7 +109,6 @@ def main : IO Unit := do
   let scope := (← IO.getEnv "GRAPHLANG_SCOPE").getD "files"
   let some password ← IO.getEnv "GRAPHLANG_PASSWORD" | throw (IO.userError "Set GRAPHLANG_PASSWORD")
   let dir : System.FilePath := (← IO.getEnv "GRAPHLANG_DIR").getD "."
-  let also := [["store", scope], ["commit", scope], ["sub", scope]]
   -- Set when the scope has changed, or a sync was asked for.
   let wanted ← IO.mkRef true
   -- One task syncs. It has its own connection, so that it never waits on the other.
@@ -118,9 +117,10 @@ def main : IO Unit := do
     repeat
       try
         Std.Async.Async.block do
-          let remote : Remote := ⟨← Client.module port login password also, scope⟩
+          let remote : Remote := ⟨← Client.module port login password [["store", scope], ["commit", scope],
+            ["manifest", login, "report"]] [], scope⟩
           let _ ← remote.client.call ["manifest", login, "report"] "proof"
-            (Lean.Json.mkObj [("manifest", Lean.Json.mkObj [("variable", true), ("grants", toJson ["*"])])])
+            (Lean.Json.mkObj [("manifest", Lean.Json.mkObj [("variable", true), ("readOnly", true), ("grants", toJson ["*"])])])
           let mut last := last
           repeat
             let (disk, _) ← Files.readTree dir
@@ -137,8 +137,8 @@ def main : IO Unit := do
   repeat
     try
       Std.Async.Async.block do
-        let client ← Client.module port login password also
-        client.declare [login, "sync"] (Lean.Json.mkObj [("grants", toJson ["*"])])
+        let client ← Client.module port login password [["sub", scope]] [["sync"]]
+        client.declare [login, "sync"] (Lean.Json.mkObj [("mode", "linear"), ("grants", toJson ["*"])])
         discard <| client.post ["sub", scope] "goal" (Lean.Json.mkObj [])
         IO.println s!"files module keeping {dir} and the scope {scope} in step"
         (← IO.getStdout).flush

@@ -219,7 +219,12 @@ protocol (`store/<scope>`, `commit/<scope>`, `sub/<scope>`): a change on disk is
 a change in the store is written back with the file's spelling kept, and a file changed on
 both sides differently is reported as a conflict with neither side touched.
 `cap/<login>/sync` asks for a sync; `cap/<login>/report` holds what the last one did.
-`drivers/python/test_files.py` runs it against a real instance and directory. It rereads
+`drivers/python/test_files.py` runs it against a real instance and directory. The listener can subscribe and answer
+`sync`. Each invocation is linear and acknowledges scheduling once. The worker
+can read and commit in the configured scope and publish the persistent report.
+Consumers can read the report but cannot use `set` on it. Both capabilities
+still grant access to all connected users. Disk access itself uses the process's
+filesystem permissions. The module rereads
 the directory twice a second, which is fine for small directories only. Lean files are
 kept as text.
 

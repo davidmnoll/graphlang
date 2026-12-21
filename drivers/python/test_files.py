@@ -101,6 +101,15 @@ def main(node_binary, module_binary):
             assert ada.step("cap").step("files").step("sync").read({}) == [{"scheduled": True}]
             until(lambda: ada.step("cap").step("files").step("report").get()["conflicts"] == [], "a report")
 
+            sync = ada.step("cap").step("files").step("sync")
+            assert sync.inspect()["manifest"]["mode"] == "linear"
+            assert sync.read({}) == [{"scheduled": True}]
+            try:
+                ada.step("cap").step("files").step("report").set({"forged": True})
+                raise AssertionError("the report accepted an external write")
+            except graphlang.Refused as exc:
+                assert exc.reason == "read_only", exc
+
             # Changed on both sides while the module was away: a conflict, and neither side is touched.
             module.terminate()
             module.wait()
