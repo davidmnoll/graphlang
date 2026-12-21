@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert.equal(response.status,200);
             await writeFile(process.env.DIST+'/'+asset,new Uint8Array(await response.arrayBuffer()));
           }
-          const {Inputs,attach,watchLookup} = await import(pathToFileURL(process.env.DIST+'/inputs.js'));
+          const {Inputs,attach,watchLookup,watchQuery} = await import(pathToFileURL(process.env.DIST+'/inputs.js'));
           const {load} = await import(pathToFileURL(process.env.DIST+'/graphlang-wasm.mjs'));
           const inputs = new Inputs(await load());
           assert.throws(()=>inputs.read({language:"put",name:"x",value:"y"}));
@@ -90,10 +90,13 @@ with tempfile.TemporaryDirectory() as tmp:
           await Promise.resolve();
           assert.deepEqual(seen,['new']);
           const timer = setTimeout(()=>process.exit(2),15000);
-          const stop = await watchLookup(node,inputs,plan,({rows})=>{
+          const sql = {language:'sql', modules:{d:['store','public'],i:plan['Lookup.mk'].source},
+            spec:'SELECT d.value FROM d,i WHERE i.name = $name AND d.name = i.value',
+            params:{name:'selectedDocument'}};
+          const stop = await watchQuery(node,inputs,sql,({rows})=>{
             if (!rows.length) setTimeout(()=>inputs.put('selectedDocument','message'),0);
-            else if (rows[0]==='from server') console.log('attached');
-            else if (rows[0]==='edited') console.log('updated');
+            else if (rows[0]['d.value']==='from server') console.log('attached');
+            else if (rows[0]['d.value']==='edited') console.log('updated');
           },e=>{console.error(e.message);process.exit(1)});
           process.stdin.once('data',async ()=>{await stop(); clearTimeout(timer); node.close(); process.exit(0)});
         """
@@ -111,6 +114,16 @@ with tempfile.TemporaryDirectory() as tmp:
             command("put", "message", '{"Document.mk":{"title":"Hello","body":"World","extra":"skip"}}', "--json")
             assert command("selected", "--field", "title", "--field", "body")["rows"] == [
                 {"title": "Hello", "body": "World"}]
+            result = command("sql", "SELECT d.value.title FROM i,d WHERE i.name startsWith $pre "
+                             "AND d.name = i.value", "--module", "d=store/public",
+                             "--module", "i=cap/local/browser/inputs", "--params", '{"pre":"selected"}')
+            assert result["rows"] == [{"d.value.title": "Hello"}]
+            request = {"language": "type", "spec": {"shapes": ["str"], "refined": False},
+                       "reads": {"i": {"name": "selectedDocument"}},
+                       "modules": {"i": ["cap", "local", "browser", "inputs"], "d": ["store", "public"]}}
+            result = json.loads(subprocess.check_output([CLI, "query", "-"], input=json.dumps(request),
+                                                        text=True, timeout=10))
+            assert result["rows"] == [{"module": "i", "name": "selectedDocument", "value": "message"}]
             web.communicate("done\n", timeout=5)
             assert web.returncode == 0
         finally:

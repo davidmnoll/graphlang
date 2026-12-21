@@ -27,6 +27,29 @@ def decode (n : FNode) : Option Plan := do
          projection.eraseDups == projection)
   return ⟨source, name, scope, projection⟩
 
+/-- The module SQL planner fixes the complete source list before any reads. -/
+def permittedAll (sources : List Module.Import) (allows : Path String → Bool) : Bool :=
+  sources.all fun source => allows source.target
+
+theorem every_source {sources : List Module.Import} {allows : Path String → Bool}
+    (h : permittedAll sources allows = true) {s : Module.Import} (hs : s ∈ sources) :
+    allows s.target = true := List.all_eq_true.mp h s hs
+
+theorem relay_all (sources : List Module.Import) (base : Nat → Right String → Bool)
+    (dead : Nat → Bool) (t : Token (Right String)) (steps : List (Nat × (Right String → Bool)))
+    (h : permittedAll sources (fun path => Token.authorized base dead (t.relay steps) (path, .goal)) = true) :
+    permittedAll sources (fun path => Token.authorized base dead t (path, .goal)) = true :=
+  List.all_eq_true.mpr fun _ hs => Token.relay_le steps t (every_source h hs)
+
+/-- An indexed probe for a bound name preserves the result of a scan filtered
+by the same equality, stated in terms of result membership. -/
+theorem probe_eq_filter {A B : Type} (left : List A) (right : String → Option B)
+    (key : A → String) (a : A) (b : B) :
+    (a, b) ∈ left.flatMap (fun x => (right (key x)).toList.map fun y => (x, y)) ↔
+    a ∈ left ∧ ∃ k, right k = some b ∧ k = key a := by
+  simp [List.mem_flatMap, List.mem_map]
+  <;> grind
+
 def Plan.permitted (p : Plan) (allows : Path String → Bool) : Bool :=
   allows p.source.target && allows (Module.Import.query p.scope).target
 

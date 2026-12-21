@@ -18,8 +18,7 @@ export class Inputs {
 }
 
 // Subscribe first. Collapse changes during a read and discard superseded replies.
-export async function watchLookup(node, inputs, plan, onResult, onError) {
-  const {scope, name} = plan["Lookup.mk"];
+async function watch(node, scopes, inputs, run, localChange, remoteChange, onResult, onError) {
   let revision = 0, running = false, closed = false;
   async function refresh() {
     if (closed) return;
@@ -30,7 +29,7 @@ export async function watchLookup(node, inputs, plan, onResult, onError) {
       while (!closed) {
         const current = revision;
         let result;
-        try { result = await node.lookup(plan); }
+        try { result = await run(); }
         catch (error) {
           if (current !== revision) continue;
           if (!closed) onError(error);
@@ -42,16 +41,47 @@ export async function watchLookup(node, inputs, plan, onResult, onError) {
       }
     } finally { running = false; }
   }
-  const remote = await node.include("store", scope).subscribe(event => {
-    if (event?.names?.length) {
-      const key = inputs.read({language:"pointer", name}).target?.value;
-      if (!event.names.includes(key)) return;
+  const subscriptions = [];
+  let ready = false;
+  const stop = inputs.subscribe(event => { if (ready && localChange(event)) refresh(); });
+  async function close() {
+    closed = true;
+    stop();
+    await Promise.all(subscriptions.map(s => s.cancel()));
+  }
+  try {
+    for (const scope of new Set(scopes)) {
+      subscriptions.push(await node.include("store", scope).subscribe(event => {
+        if (ready && remoteChange(event)) refresh();
+      }));
     }
+    ready = true;
     refresh();
-  });
-  const stop = inputs.subscribe(event => { if (event.name === name) refresh(); });
-  if (!revision) refresh();
-  return () => { closed = true; stop(); return remote.cancel(); };
+    return close;
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+export function watchLookup(node, inputs, plan, onResult, onError) {
+  const {scope, name} = plan["Lookup.mk"];
+  return watch(node, [scope], inputs, () => node.lookup(plan), event => event.name === name,
+    event => !event?.names?.length || event.names.includes(inputs.read({language:"pointer", name}).target?.value),
+    onResult, onError);
+}
+
+// All native stores supply notifications. This tab supplies local input changes.
+export async function watchQuery(node, inputs, request, onResult, onError) {
+  const paths = Object.values(request.modules);
+  const scopes = paths.filter(p => p[0] === "store").map(p => p[1]);
+  const store = node.include("store", scopes[0]);
+  const [{plan}] = await store.query({...request, mode:"explain"});
+  const reads = plan.filter(s => s.request).map(s => s.request);
+  const affectsInput = ({name}) => reads.some(r => r.language === "pointer"
+    ? name === r.name : name.startsWith(r.prefix));
+  return watch(node, scopes, inputs, async () => (await store.query(request))[0],
+    affectsInput, () => true, onResult, onError);
 }
 
 export async function attach(inputs, authorize, onQuery) {

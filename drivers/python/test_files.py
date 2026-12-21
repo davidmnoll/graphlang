@@ -73,10 +73,24 @@ def main(node_binary, module_binary):
                                   "name": "selection", "fields": []}}
             assert ada.lookup(plan)["rows"] == ["just text\n"]
 
+            public = ada.include("store", "public")
+            public.commit({"base": head(), "message": "catalog", "changes": [], "moves": [
+                {"scope": "public", "name": "doc", "target": {"value": {
+                    "Document.mk": {"path": "plain.txt", "title": "Notes"}}}}]})
+            joined = {"language": "sql", "modules": {"d": ["store", "public"], "f": ["store", "files"],
+                      "i": ["cap", "ada", "inputs"]}, "params": {"key": "selection"},
+                      "spec": "SELECT d.value.title, f.value FROM f,d,i WHERE i.name = $key "
+                              "AND d.value.path = i.value AND f.name = d.value.path"}
+            steps = public.query(dict(joined, mode="explain"))[0]["plan"]
+            assert [(s["alias"], s["access"]) for s in steps] == [
+                ("i", "pointer"), ("d", "scan"), ("f", "pointer")]
+            assert public.query(joined)[0]["rows"] == [{"d.value.title": "Notes", "f.value": "just text\n"}]
+
             # A change on disk reaches the store.
             write("plain.txt", "changed on disk\n")
             until(lambda: pointers()["plain.txt"]["value"] == "changed on disk\n", "the disk edit to be stored")
             assert ada.lookup(plan)["rows"] == ["changed on disk\n"]
+            assert public.query(joined)[0]["rows"][0]["f.value"] == "changed on disk\n"
             write("new.txt", "a new file\n")
             until(lambda: "new.txt" in pointers(), "the new file to be stored")
             os.remove(os.path.join(folder, "new.txt"))

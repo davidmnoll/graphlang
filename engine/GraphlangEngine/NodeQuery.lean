@@ -53,7 +53,7 @@ private def isStr (store : Persist.Handler) (r : NodeRef) : IO Bool := do
     | some (.atom .str _ _) => return true
     | _ => return false
 
-private def readStr? (store : Persist.Handler) (r : NodeRef) : IO (Option String) := do
+def readStr? (store : Persist.Handler) (r : NodeRef) : IO (Option String) := do
   match r with
   | .mem n _ => return Read.str? n
   | .disk c =>
@@ -319,6 +319,17 @@ def loadView (store : Persist.Handler) (v : Persist.Version) (visible : String �
   let (objs, byCid, triples) ← state.get
   return { store, objects := objs, byCid, triples }
 
+/-- Only the supplied roots can be source records. Nested user values contribute
+edges, but cannot impersonate a row of another relation by constructor name. -/
+def viewOfRoots (store : Persist.Handler) (roots : Array NodeRef) (cancelled : IO Bool) :
+    IO NativeView := do
+  let mut state := (#[], ({} : Std.HashMap Merkle.Hash NodeRef), ([] : List Graph.Triple))
+  for r in roots do
+    if ← cancelled then break
+    let (_, next) ← (visitNode store r).run state
+    state := next
+  return { store, objects := roots, byCid := state.2.1, triples := state.2.2 }
+
 /-- Native `type` query: select matching `NodeRef`s directly using `matchesSchema`. -/
 def selectNodes (nv : NativeView) (schema : Schema) : IO (Array NodeRef) := do
   let mut out : Array NodeRef := #[]
@@ -462,7 +473,7 @@ private def parseDTerm (term : Json) : Except String DTerm :=
     let (h, j) ← constCidJson term
     return .const h j
 
-private def validateDatalog (p : Datalog.Program) (aliases : Aliases) :
+def validateDatalog (p : Datalog.Program) (aliases : Aliases) :
     Except String (Std.HashMap String Nat) := do
   let mut arities : Std.HashMap String Nat := {}
   for s in p.sources do

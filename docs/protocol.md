@@ -194,6 +194,181 @@ after relay requires the original native right, and that denial preserves
 receiver state. The proofs cover the resolver and authorization model.
 External handlers are responsible for the effects of their own code.
 
+### One module query plan
+
+The node compiles module queries in
+[QueryFrontends.lean](../server/GraphlangServer/QueryFrontends.lean) and executes
+[one shared plan](../server/GraphlangServer/ModuleQuery.lean). Each frontend
+chooses operations such as join, union, projection, grouping or recursive
+closure. The same planner schedules reads, checks type constraints and passes
+the projected bindings to the requested operations. The node enforces module
+rights independently of the language. Existing requests without `modules`
+keep their local query semantics. `Lookup.mk` supplies its own module bindings.
+
+Use `graphlang query file.json` or `graphlang query -` to submit a request.
+The first store in the JSON object is the addressed store. Each alias names
+a store or a live query capability. An unrestricted store read includes
+named pointers and unnamed members. Only named pointers have a `.name`.
+For type, Datalog and triple queries, use `reads` to restrict an alias to one
+name or prefix. A live alias requires such a restriction. SQL and GraphQL
+express it directly in their source predicates. An empty prefix requests
+every named pointer.
+
+**Type constraints.** The optional `types` object maps any source alias to
+a structural schema in any frontend. For example, adding this property
+filters `d` to documents with a string title before joins or rule evaluation.
+
+```json
+{"types":{"d":{"shapes":[{"sum":{"ctors":[["Document.mk",[["title",1]]]]}},"str"],"refined":false}}}
+```
+
+The structural predicate checks one candidate at a time using the existing
+native type checker. A standalone type query applies a common constraint
+to all sources and unions the results. Each row contains `module`, `name`
+(null for an unnamed member) and `value`. The server rejects proof-refined
+schemas. This is structural membership over stored values, without type
+inference or proof search.
+
+```json
+{
+  "language":"type",
+  "modules":{"i":["cap","local","browser","inputs"],"d":["store","public"]},
+  "reads":{"i":{"name":"selectedDocument"}},
+  "spec":{"shapes":["str"],"refined":false}
+}
+```
+
+**Datalog.** A source's `type` identifies the module alias. Its fields
+project columns from that module into a relation. Use `.name`, `.value`,
+`.value.field` or `.` for the entire value. Each source declaration can
+project a different relation. The node feeds the projections into the
+existing checked positive Horn clause solver. The example derives every
+node reachable from the browser selection, including the selection itself.
+Cycles terminate under set semantics. The coordinator limits solver work
+to five million steps and returns an error on exhaustion.
+
+```json
+{
+  "language":"datalog",
+  "modules":{"i":["cap","local","browser","inputs"],"d":["store","public"]},
+  "reads":{"i":{"name":"selectedDocument"}},
+  "spec":{
+    "sources":[
+      {"relation":"seed","type":"i","fields":[".value"]},
+      {"relation":"edge","type":"d","fields":[".value.subject",".value.predicate",".value.object"]}
+    ],
+    "rules":[
+      {"head":{"relation":"reach","terms":["$x"]},
+       "body":[{"relation":"seed","terms":["$x"]}]},
+      {"head":{"relation":"reach","terms":["$y"]},
+       "body":[{"relation":"reach","terms":["$x"]},{"relation":"edge","terms":["$x","links","$y"]}]}
+    ],
+    "output":"reach"
+  }
+}
+```
+
+**Semantic triples.** Store constructors with `subject`, `predicate` and
+`object` fields. Each pattern is a module alias followed by those three
+terms. Repeated variables specify joins. The frontend compiles the patterns
+to one Datalog rule and returns tuples in selection order. A string starting
+with `$` denotes a variable. Use `$$` for a literal leading dollar sign.
+There is no implicit RDF entailment.
+
+```json
+{
+  "language":"triples",
+  "modules":{"d":["store","public"]},
+  "spec":{"select":["$x","$z"],"where":[
+    ["d","$x","links","$y"],["d","$y","links","$z"]
+  ]}
+}
+```
+
+**GraphQL selections.** This read-only subset accepts an anonymous selection
+or `query` with a single `join` root. List each module once. The optional
+string argument `name` or `prefix` restricts a module. `by` joins a store
+pointer name to another column. Select nested fields under `value`, or
+select `name`. Rows use nested objects in the standard Graphlang result
+envelope. Fragments, directives, variables, mutations, introspection and
+the GraphQL HTTP protocol are outside this subset.
+
+```json
+{
+  "language":"graphql",
+  "modules":{"i":["cap","local","browser","inputs"],"d":["store","public"]},
+  "spec":"{ join { i(name: \"selectedDocument\") { value } d(by: \"i.value\") { value { title } } } }"
+}
+```
+
+All module requests support `mode: "explain"` and `mode: "analyze"` for
+source access plans. The browser helper `watchQuery` can watch these requests
+in execute mode. Rules run on the coordinating node after the requested
+provider data arrives. A provider query currently reads a pointer or prefix,
+so a large remote value can cross the socket before field projection.
+
+### SQL over modules
+
+A store query with `language: "sql"` can bind FROM aliases directly to module
+paths using `modules`. Without this property SQL retains its existing typed
+single-source semantics. For example, send the following request through
+`node.include("store", "public").query(request)` in either driver.
+
+```json
+{
+  "language": "sql",
+  "modules": {
+    "i": ["cap", "local", "browser", "inputs"],
+    "d": ["store", "public"],
+    "f": ["store", "files"]
+  },
+  "spec": "SELECT d.value.title, f.value FROM f, d, i WHERE i.name = $key AND d.value.author = i.value AND f.name = d.value.path",
+  "params": {"key": "author"}
+}
+```
+
+Given an input `author` set to `Ada`, a matching document with title `Hello`
+and path `hello.txt`, and file contents `Hi`, the result contains
+`{"rows":[{"d.value.title":"Hello","f.value":"Hi"}]}`, a store `commit`
+and a `sourceIds` object keyed by live alias. All native reads use that one
+commit. Each live alias has its own observation, even when two aliases use
+the same handler. Neither observation locks the other participants.
+
+- Each source is a relation of named pointers and unnamed members. Columns are `alias.name`,
+  `alias.value` and nested fields such as `d.value.author`. A missing field
+  excludes the row. Use explicit projections. A comma-separated FROM and
+  AND predicates express inner joins. Comparisons support `=`, `!=`, `<`,
+  `<=`, `>`, `>=`, case-sensitive `CONTAINS` and `STARTSWITH`. Put a column on
+  the left and a column, JSON scalar or `$parameter` on the right. Use
+  parameters for text with spaces, punctuation or user input.
+- Use `COUNT(*)` alone or last after the grouping columns. In the latter
+  case repeat those columns in GROUP BY. ORDER BY accepts one projected
+  string or integer column, including `count`, with optional ASC or DESC.
+- Bind each FROM alias once and include the addressed scope. The coordinator
+  checks native goal rights for **all** modules before asking any provider,
+  rechecks access between calls and before returning rows, and checks handler
+  identity. A live provider must export a persistent query on this node.
+  Restrict each live alias by `i.name = $key` or `i.name STARTSWITH $prefix`.
+  An empty prefix explicitly requests all inputs. Only the literal name or
+  prefix goes to that provider. Values from other rows never choose a remote
+  request. Providers return a pointer or pointer listing with a revision.
+- `mode: "explain"` returns the read order, access strategy, remote requests
+  and filter counts without calling handlers. `"analyze"` includes the plan
+  with the rows. The server prefers exact key probes, then scans, applying
+  each predicate as soon as its inputs are bound. Non-key joins can require
+  nested loops. This implementation accepts up to 16 sources and one million
+  candidate pairs across the query. It rejects streaming and historical
+  reads. Results are buffered.
+- The local demo's `watchQuery` subscribes to each distinct store and listens
+  for changes to matching inputs in this tab. It coalesces reruns and
+  discards superseded responses. Independent remote handlers need a separate
+  change signal to trigger a refresh. Watchers also need subscription and
+  cancellation rights for each store.
+
+[Mesh/Lookup](../formal/Graphlang/Mesh/Lookup.lean) models authorization
+for the full source list and result membership for an indexed equality
+probe. The proofs do not cover the complete SQL parser or executor.
+
 ### Named lookups across modules
 
 Send a store query to `modules/query/store/public` with this body. The Python

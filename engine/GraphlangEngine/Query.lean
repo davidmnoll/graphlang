@@ -55,7 +55,7 @@ structure Plan where
   filters : List Filter
   order : Option (String × Bool)
 
-private def tokens (s : String) : List String := Id.run do
+def tokens (s : String) : List String := Id.run do
   let mut result := #[]
   let mut word := ""
   let mut operator := false

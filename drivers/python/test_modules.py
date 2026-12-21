@@ -113,6 +113,77 @@ def exercise(admin, provider, folder):
     assert admin.lookup(live)["rows"] == [{"title": "hello"}]
     assert calls == [({"language": "pointer", "name": "selected"}, "ada")]
 
+    sql = {"language": "sql", "modules": {"d": ["store", "public"], "i": list(path)},
+           "params": {"key": "selected"},
+           "spec": "SELECT d.value.title FROM d, i WHERE i.name = $key AND i.value = d.name"}
+    steps = public.query(dict(sql, mode="explain"))[0]["plan"]
+    assert [(x["alias"], x["access"]) for x in steps] == [("i", "pointer"), ("d", "pointer")]
+    refused("invalid_query", lambda: public.query(dict(sql, spec="SELECT d.name FROM i, d WHERE i.name = d.name")))
+    denied = admin.narrow(read=["public"]).include("store", "public")
+    refused("forbidden", lambda: denied.query(dict(sql, modules={**sql["modules"], "f": ["store", "files"]},
+        spec="SELECT f.value FROM d,i,f WHERE i.name = $key AND d.name = i.value AND f.name = d.value.path")))
+    refused("invalid_query", lambda: public.query(dict(sql, params={"key": 1})))
+    assert len(calls) == 1
+    result = public.query(sql)[0]
+    assert result["rows"] == [{"d.value.title": "hello"}] and result["sourceIds"] == {"i": "tab-1"}
+    assert calls.pop() == ({"language": "pointer", "name": "selected"}, "ada")
+    for key, author, score in [("one", "Ada", 3), ("two", "Ada", 5), ("three", "Bob", 4)]:
+        put("public", key, {"Document.mk": {"author": author, "score": score, "title": "memo " + key}})
+    search = dict(sql, spec="SELECT d.value.author, COUNT(*) FROM i, d WHERE i.name = $key "
+                  "AND d.value.title CONTAINS i.value AND d.value.score >= 3 "
+                  "GROUP BY d.value.author ORDER BY count DESC")
+    assert public.query(search)[0]["rows"] == [{"d.value.author": "Ada", "count": 2},
+                                               {"d.value.author": "Bob", "count": 1}]
+    calls.pop()
+    local = dict(sql, modules={"d": ["store", "public"], "i": ["store", "choices"]})
+    assert public.query(local)[0]["rows"] == result["rows"]
+    assert public.query(dict(local, params={"key": "absent"}, spec="SELECT count(*) FROM d,i "
+        "WHERE i.name = $key AND d.name = i.value"))[0]["rows"] == [{"count": 0}]
+
+    # One provider and one database, read through each frontend.
+    common = {"modules": sql["modules"], "reads": {"i": {"name": "selected"}}}
+    graph = {"language": "graphql", "modules": sql["modules"],
+             "spec": '{ join { d(by: "i.value") { value { title } } i(name: "selected") { value } } }'}
+    assert public.query(graph)[0]["rows"] == [{"d": {"value": {"title": "hello"}}, "i": {"value": "memo"}}]
+    typed = dict(common, language="type", spec={"shapes": ["str"], "refined": False})
+    assert sorted((r["module"], r["name"], r["value"]) for r in public.query(typed)[0]["rows"]) == [
+        ("d", None, "first"), ("i", "selected", "memo")]
+    for n, left, right in [("a", "memo", "next"), ("b", "next", "end"), ("c", "end", "next")]:
+        put("public", n, {"Triple.mk": {"subject": left, "predicate": "links", "object": right}})
+    def atom(relation, *terms):
+        return {"relation": relation, "terms": terms}
+    rules = {"sources": [{"relation": "seed", "type": "i", "fields": [".value"]},
+                         {"relation": "edge", "type": "d", "fields": [".value.subject", ".value.object"]}],
+             "rules": [{"head": atom("reach", "$x"), "body": [atom("seed", "$x")]},
+                       {"head": atom("reach", "$y"), "body": [atom("reach", "$x"), atom("edge", "$x", "$y")]}],
+             "output": "reach"}
+    horn = dict(common, language="datalog", spec=rules)
+    assert sorted(public.query(horn)[0]["rows"]) == [["end"], ["memo"], ["next"]]
+    # Triple patterns across two different modules with a repeated join variable.
+    put("choices", "origin", {"Triple.mk": {"subject": "user", "predicate": "picked", "object": "memo"}})
+    patterns = {"language": "triples", "modules": local["modules"], "spec": {
+        "select": ["$doc", "$dest"], "where": [
+            ["i", "user", "picked", "$doc"], ["d", "$doc", "links", "$dest"]]}}
+    assert public.query(patterns)[0]["rows"] == [["memo", "next"]]
+    assert len(calls) == 4
+    for req in [graph, typed, horn]:
+        refused("forbidden", lambda: admin.narrow(read=[]).include("store", "public").query(req))
+    bad = dict(rules, rules=[{"head": atom("reach", "$unknown"), "body": [atom("seed", "$x")]}])
+    refused("invalid_query", lambda: public.query(dict(horn, spec=bad)))
+    refused("invalid_query", lambda: public.query(dict(typed, reads={})))
+    refused("invalid_query", lambda: public.query(dict(graph, spec="mutation { delete }")))
+    assert len(calls) == 4
+    document = {"shapes": [{"sum": {"ctors": [["Document.mk", [["title", 1]]]]}}, "str"], "refined": False}
+    for req in (sql, graph):
+        assert public.query(dict(req, types={"d": document}))[0]["rows"]
+        assert public.query(dict(req, types={"d": typed["spec"]}))[0]["rows"] == []
+    # The same predicate removes every edge before the recursive step.
+    assert public.query(dict(horn, types={"d": document}))[0]["rows"] == [["memo"]]
+    assert public.query(dict(patterns, types={"d": document}))[0]["rows"] == []
+    refused("invalid_query", lambda: public.query(dict(horn, types={"unknown": document})))
+    refused("invalid_query", lambda: public.query(dict(sql, types={"d": dict(document, refined=True)})))
+    calls.clear()
+
     # Only the target right counts, never a wildcard on the alias namespace.
     key = graphlang.Key.generate(os.path.join(folder, "client"))
     alias = admin.delegate(key.public, [{"path": ["modules", "**"]}], 60)
@@ -135,8 +206,9 @@ def exercise(admin, provider, folder):
                                             {"path": ["sub", "public"], "verbs": ["goal"]}], 3 if expire else 60)
         with graphlang.signed(PORT, chain, key) as guest:
             imported = guest.include("store", "public")
+            refused("forbidden", lambda: imported.query(sql))
             refused("forbidden", lambda: guest.lookup(live))
-            assert len(calls) == 1
+            assert not calls
             assert "first" in imported.query(ANY)[0]["rows"]
             refused("forbidden", lambda: imported.commit({}))
             refused("forbidden", lambda: guest.include("store", "other").query(ANY))

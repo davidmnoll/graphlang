@@ -1,3 +1,4 @@
+import GraphlangServer.QueryFrontends
 import GraphlangServer.Service
 import GraphlangServer.Eval
 import GraphlangServer.DepCheck
@@ -2308,11 +2309,11 @@ def Instance.transact (inst : Instance) (conn : Conn) (actor : Actor) (goalPath 
     unless places.isEmpty do inst.notify commit places
     inst.done goalPath goal (Lean.Json.mkObj [("commit", commit), ("squashed", t.commits)])
 
-/-- A remote selection is data only. Both module destinations are fixed by
-the plan, and both must be visible to the caller at each boundary. -/
-private def Instance.lookupAllowed (inst : Instance) (actor : Actor) (token : String)
-    (plan : Lookup.Plan) : IO Bool := do
-  unless plan.permitted (fun path => actor.auth.admits opName (path, .goal)) do return false
+/-- All module destinations are fixed by the plan and must remain visible
+to the caller at each boundary. -/
+private def Instance.modulesAllowed (inst : Instance) (actor : Actor) (token : String)
+    (sources : List Module.Import) : IO Bool := do
+  unless Lookup.permittedAll sources (fun path => actor.auth.admits opName (path, .goal)) do return false
   let revoked ← inst.revoked.get
   let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.toInt.toNat
   if actor.chain.any revoked.contains || actor.expires.any (· ≤ now) then return false
@@ -2323,7 +2324,7 @@ private def Instance.lookupAllowed (inst : Instance) (actor : Actor) (token : St
   let canAsk := mayInvoke groups facts (user.user.role == .admin) actor.id actor.login
   Pudding.Auth.reading inst.root fun _ c => do
     let visible := fun scope => !Persist.isOwnScope scope && c.visible actor.id user.limits scope
-    return c.mayConnect actor.id && visible plan.scope && match plan.source with
+    return c.mayConnect actor.id && sources.all fun source => match source with
       | .query scope => visible scope
       | .handler owner rest .persistent => !reservedCaps.contains owner && canAsk (owner :: rest)
       | _ => false
@@ -2337,68 +2338,63 @@ private def Instance.lookupHandler (inst : Instance) (path : List String) : IO (
     return none
   return some (f, handler)
 
-/-- Probe the value edge of a named pointer. Never load the layout or adjacent records. -/
-private def pointerValue (store : Persist.Handler) (v : Persist.Version) (scope key : String) :
-    IO (Option Persist.Cursor) := do
-  let some ptr ← store.cursorOf v ⟨scope, Read.ofStr key⟩ | return none
-  let some (.node edges) ← store.readAt ptr | return none
-  let value := Cid.cidStr "value"
-  let layout := Cid.cidStr "layout"
-  unless edges.all (fun (k, _) => k.hash == value || k.hash == layout) do return none
-  return (edges.find? (fun (k, _) => k.hash == value)).map Prod.snd
+private def Instance.readProvider (inst : Instance) (actor : Actor) (goal : String)
+    (fact : Fact) (handler : Conn) (request : Lean.Json) (cancel : IO.Ref Bool) :
+    IO (Except String Lean.Json) := do
+  let answer ← IO.mkRef (none : Option Lean.Json)
+  let duplicate ← IO.mkRef false
+  let result ← inst.askStream actor.id actor.login goal fact handler false [] request none (some cancel)
+    fun value => do
+      if (← answer.get).isSome then
+        duplicate.set true
+        return false
+      answer.set (some value)
+      return true
+  if let .error reason := result then return .error reason
+  if (← cancel.get) || (← duplicate.get) then return .error "invalid_answer"
+  let some response ← answer.get | return .error "invalid_answer"
+  return .ok response
 
-private def Instance.runLookup (inst : Instance) (actor : Actor) (token goal : String)
-    (plan : Lookup.Plan) (cancel : IO.Ref Bool) : IO (Except String Lean.Json) := do
-  unless ← inst.lookupAllowed actor token plan do return .error "forbidden"
-  let mut version ← inst.store.head
-  let mut selected : Option String := none
-  let mut sourceId := version.id
-  match plan.source with
-  | .query scope =>
-    if let some cur ← pointerValue inst.store version scope plan.name then
-      let some key := Read.str? (← inst.store.materialize cur) | return .error "invalid_selection"
-      selected := some key
-  | .handler owner rest .persistent =>
-    let path := owner :: rest
+private def Instance.runModuleQuery (inst : Instance) (actor : Actor) (token goal : String)
+    (plan : ModuleQuery.Plan) (cancel : IO.Ref Bool) : IO (Except String Lean.Json) := do
+  let sources := plan.steps.map (·.endpoint)
+  let allowed := inst.modulesAllowed actor token sources
+  unless ← allowed do return .error "forbidden"
+  let mut providers := []
+  for step in plan.steps do
+    if let .handler owner rest .persistent := step.endpoint then
+      let path := owner :: rest
+      let some (_, handler) ← inst.lookupHandler path | return .error "unbound"
+      providers := (step, path, handler.id) :: providers
+  if plan.mode == .explain then return .ok (Lean.Json.mkObj [("plan", plan.explain)])
+  let mut ids := []
+  let mut live := []
+  for (step, path, id) in providers.reverse do
+    if ← cancel.get then return .error "cancelled"
+    unless ← allowed do return .error "forbidden"
     let some (fact, handler) ← inst.lookupHandler path | return .error "unbound"
-    let request := Lean.Json.mkObj [("language", "pointer"), ("name", plan.name)]
-    let answer ← IO.mkRef (none : Option Lean.Json)
-    let duplicate ← IO.mkRef false
-    let result ← inst.askStream actor.id actor.login goal fact handler false [] request none (some cancel)
-      fun value => do
-        if (← answer.get).isSome then
-          duplicate.set true
-          return false
-        answer.set (some value)
-        return true
-    if let .error reason := result then return .error reason
-    if (← cancel.get) || (← duplicate.get) then return .error "invalid_answer"
-    let some response ← answer.get | return .error "invalid_answer"
-    let .ok revision := response.getObjValAs? String "id" | return .error "invalid_answer"
-    let .ok target := response.getObjVal? "target" | return .error "invalid_answer"
-    if !target.isNull then
-      let .ok key := target.getObjValAs? String "value" | return .error "invalid_selection"
-      selected := some key
-    sourceId := revision
-    unless ← inst.lookupAllowed actor token plan do return .error "forbidden"
-    let some (_, current) ← inst.lookupHandler path | return .error "unbound"
-    unless current.id == handler.id do return .error "handler_gone"
-    version ← inst.store.head
-  | _ => return .error "invalid_query"
-  let mut rows := #[]
-  if let some key := selected then
-    if let some cur ← pointerValue inst.store version plan.scope key then
-      let row := Graphlang.NodeQuery.NodeRef.disk cur
-      if plan.fields.isEmpty then
-        rows := #[← Graphlang.NodeQuery.toWireJson inst.store row]
-      else
-        let mut pairs := []
-        for field in plan.fields do
-          let .ok value ← Graphlang.NodeQuery.followFieldPath inst.store row ("." ++ field)
-            | return .error "missing_field"
-          pairs := (field, ← Graphlang.NodeQuery.toWireJson inst.store value) :: pairs
-        rows := #[Lean.Json.mkObj pairs]
-  return .ok (Lean.Json.mkObj [("rows", .arr rows), ("sourceId", sourceId), ("commit", version.id)])
+    unless handler.id == id do return .error "handler_gone"
+    let response ← inst.readProvider actor (goal ++ "/" ++ step.alias) fact handler step.request cancel
+    let .ok answer := response | return response
+    let .ok revision := answer.getObjValAs? String "id" | return .error "invalid_answer"
+    let .ok entries := step.decode answer | return .error "invalid_answer"
+    ids := (step.alias, Lean.Json.str revision) :: ids
+    live := (step.alias, entries) :: live
+  unless ← allowed do return .error "forbidden"
+  let version ← inst.store.head
+  let rows ← plan.run inst.store version live cancel.get
+  if let .error reason := rows then return .error reason
+  unless ← allowed do return .error "forbidden"
+  for (_, path, id) in providers do
+    let some (_, handler) ← inst.lookupHandler path | return .error "unbound"
+    unless handler.id == id do return .error "handler_gone"
+  let values := Lean.Json.arr (rows.toOption.getD #[])
+  if let .lookup := plan.output then
+    let revision := (ids.lookup "input").getD (.str version.id)
+    return .ok (Lean.Json.mkObj [("rows",values), ("sourceId",revision), ("commit",version.id)])
+  let analysis := if plan.mode == .analyze then [("plan", plan.explain)] else []
+  return .ok (Lean.Json.mkObj ([("rows", values), ("commit", Lean.Json.str version.id),
+    ("sourceIds", Lean.Json.mkObj ids)] ++ analysis))
 
 def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : String) (e : Letter)
     (cc : ChainCommit) (goalPath : List String) : IO (Array Lean.Json) := do
@@ -2427,19 +2423,20 @@ def Instance.act (inst : Instance) (conn : Conn) (actor : Actor) (token goal : S
     let scopeKeys := keysOf scope
     let includeLive := (q.getObjValAs? Bool "includeLive").toOption == some true
     let lang := (q.getObjValAs? String "language").toOption
-    if lang == some "lookup" then
-      let .ok spec := q.getObjVal? "spec" | return ← inst.refuse goalPath goal "invalid_query"
-      let some plan := Lookup.decode (Eval.data spec) | return ← inst.refuse goalPath goal "invalid_query"
-      unless scopeKeys == [plan.scope] && branch.isEmpty && !(q.getObjVal? "commit").isOk &&
-          !includeLive && (q.getObjValAs? Bool "stream").toOption != some true &&
-          plan.fields.all (fun field => Query.validField ("." ++ field)) do
+    if lang == some "lookup" || (q.getObjVal? "modules").isOk then
+      let [scopeName] := scopeKeys | return ← inst.refuse goalPath goal "invalid_query"
+      unless branch.isEmpty && !(q.getObjVal? "commit").isOk && !(q.getObjVal? "branch").isOk &&
+          !includeLive && (q.getObjValAs? Bool "stream").toOption != some true do
         return ← inst.refuse goalPath goal "invalid_query"
+      let parsed := ModuleQuery.plan scopeName q
+      if let .error msg := parsed then return ← inst.refuse goalPath goal "invalid_query" msg
+      let .ok plan := parsed | return ← inst.refuse goalPath goal "invalid_query"
       -- The browser may answer on this same connection. Release its reader first.
       let cancel ← IO.mkRef false
       inst.streamCancels.modify (·.insert goal (conn.id, cancel))
       discard <| IO.asTask (prio := .dedicated) do
         try
-          let result ← inst.runLookup actor token goal plan cancel
+          let result ← inst.runModuleQuery actor token goal plan cancel
           unless ← cancel.get do
             match result with
             | .ok value => for frame in ← inst.done goalPath goal value do conn.push frame

@@ -94,6 +94,27 @@ def start(root, ports, web):
 
 
 def query(node, args):
+    if args.action == "query":
+        request = json.load(sys.stdin) if args.key == "-" else json.loads(Path(args.key).read_text())
+        if not isinstance(request, dict) or not isinstance(request.get("modules"), dict):
+            raise ValueError("expected a JSON query with module bindings")
+        for path in request["modules"].values():
+            if isinstance(path, list) and len(path) == 2 and path[0] == "store":
+                return node.include(*path).query(request)[0]
+        raise ValueError("bind at least one store module")
+    if args.action == "sql":
+        modules = {}
+        for binding in args.module:
+            alias, _, path = binding.partition("=")
+            if not alias or not path or alias in modules:
+                raise ValueError("use --module alias=store/scope or alias=cap/owner/resource")
+            modules[alias] = path.split("/")
+        store = next((p for p in modules.values() if p[0] == "store"), None)
+        if not store:
+            raise ValueError("bind at least one store module")
+        request = {"language": "sql", "spec": args.key, "modules": modules,
+                   "params": json.loads(args.params), "mode": args.mode}
+        return node.include(*store).query(request)[0]
     if args.action == "selected":
         return node.lookup({"Lookup.mk": {"source": ["cap", "local", "browser", "inputs"],
                             "name": args.key or "selectedDocument", "scope": args.scope,
@@ -123,6 +144,8 @@ def main():
     subs = parser.add_subparsers(dest="action", required=True)
     for name, help_text in [("start", "run nodes in the foreground"), ("put", "store a value"),
                             ("get", "read a value"), ("delete", "remove a key"),
+                            ("query", "run a module query from a JSON file or - for stdin"),
+                            ("sql", "query named modules"),
                             ("selected", "look up the document selected in the browser"),
                             ("ls", "list stored values"), ("inputs", "query the connected browser")]:
         sub = subs.add_parser(name, help=help_text)
@@ -131,8 +154,13 @@ def main():
             sub.add_argument("--web", action="store_true", help="serve the browser module on loopback")
         else:
             sub.add_argument("--node", type=int, choices=[1, 2, 3], default=1)
-            sub.add_argument("key", nargs="?" if name in ("ls", "inputs", "selected") else None)
+            sub.add_argument("key", nargs="?" if name in ("ls", "inputs", "selected") else None,
+                             metavar={"sql": "SQL", "query": "FILE"}.get(name, "key"))
             sub.set_defaults(json=False, value=None)
+            if name == "sql":
+                sub.add_argument("--module", action="append", required=True, metavar="ALIAS=PATH")
+                sub.add_argument("--params", default="{}", help="JSON object of query parameters")
+                sub.add_argument("--mode", choices=["execute", "explain", "analyze"], default="execute")
             if name == "selected":
                 sub.add_argument("--scope", default="public")
                 sub.add_argument("--field", action="append", default=[])

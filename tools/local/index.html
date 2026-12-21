@@ -31,7 +31,7 @@ button{background:#135747;color:white;cursor:pointer}input{width:100%}p{color:#4
 </main>
 <script type="module">
 import {load} from "./graphlang-wasm.mjs";
-import {Inputs, attach, watchLookup} from "./inputs.js";
+import {Inputs, attach, watchQuery} from "./inputs.js";
 const $ = id => document.getElementById(id);
 try {
   const inputs = new Inputs(await load());
@@ -62,10 +62,12 @@ try {
     try { $("remote").textContent = show((await node.include("store", "public").query(query))[0]); }
     catch (e) { $("remote").textContent = e.message; }
   };
-  const plan = {"Lookup.mk": {source:["cap","local","browser","inputs"],
-    name:"selectedDocument", scope:"public", fields:[]}};
-  const stop = await watchLookup(node, inputs, plan, ({rows}) => {
-    $("selected").textContent = rows.length ? JSON.stringify(rows[0],null,2) : "No matching document";
+  const plan = {language:"sql", modules:{
+    i:["cap","local","browser","inputs"], d:["store","public"]},
+    spec:"SELECT d.value FROM d, i WHERE i.name = $selection AND d.name = i.value",
+    params:{selection:"selectedDocument"}};
+  const stop = await watchQuery(node, inputs, plan, ({rows}) => {
+    $("selected").textContent = rows.length ? JSON.stringify(rows[0]["d.value"],null,2) : "No matching document";
   }, error => { $("selected").textContent = error.message; });
   window.addEventListener("pagehide",()=>{ stop().finally(()=>node.close()); });
 } catch (e) { $("status").textContent = e.message; }
