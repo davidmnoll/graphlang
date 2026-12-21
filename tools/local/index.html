@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Graphlang · Local stores</title>
+<style>
+*{box-sizing:border-box}body{max-width:960px;margin:8vh auto;padding:0 22px;background:#f6f5ef;color:#14382f;font:16px/1.5 system-ui}
+header,form{display:flex;gap:12px;align-items:center;flex-wrap:wrap}header{justify-content:space-between}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(350px,100%),1fr));gap:20px}
+section{background:white;border:1px solid #d2dbd4;border-radius:16px;padding:24px}
+h1,h2{letter-spacing:-.04em;margin:12px 0}small,code,pre{font:14px/1.6 ui-monospace,monospace}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eef5f0;padding:16px;border-radius:8px}
+input,button{font:inherit;padding:10px 14px;border:1px solid #abc1b9;border-radius:8px}
+button{background:#135747;color:white;cursor:pointer}input{width:100%}p{color:#49645c}small{color:#267761}
+</style>
+<header><h1>Graphlang / Local stores</h1><small id="status">Connecting…</small></header>
+<main>
+<section><small>THIS TAB</small><h2>Browser inputs</h2>
+<p>Write a value here, then query it from the terminal. Reloading clears these inputs.</p>
+<form id="edit"><label>Name<input required name="key" value="message"></label>
+<label>Value<input required name="value" placeholder="Hello from the browser"></label>
+<button>Write locally</button></form>
+<pre id="local">No inputs yet</pre>
+<code id="cmd">graphlang inputs</code><p id="event" aria-live="polite">Waiting for a query</p></section>
+<section><small>SERVER / PUBLIC</small><h2>Persistent data</h2>
+<p>Write a value from the terminal, then query the server from this tab.</p>
+<pre id="example">graphlang put greeting hello</pre>
+<button id="read" disabled>Query server</button>
+<pre id="remote" aria-live="polite">Waiting for the server</pre></section>
+</main>
+<script type="module">
+import {Inputs, attach} from "./inputs.js";
+const $ = id => document.getElementById(id);
+const inputs = new Inputs();
+const query = {language:"pointers", prefix:""};
+const show = result => JSON.stringify(Object.fromEntries(result.pointers.map(p=>[p.name,p.target.value])),null,2);
+$("edit").onsubmit = e => {
+  e.preventDefault();
+  const form = new FormData(e.target);
+  inputs.put(form.get("key"),form.get("value"));
+  $("local").textContent = show(inputs.read(query));
+  $("event").textContent = "Updated locally. Waiting for a query.";
+};
+try {
+  const node = await attach(inputs, async key => {
+    const response = await fetch("/delegate",{method:"POST",body:key,headers:{Authorization:"Bearer "+location.hash.slice(1)}});
+    if (!response.ok) throw new Error("Open the full URL printed by graphlang start --web");
+    const config = await response.json();
+    if (config.port === 55451) {
+      $("cmd").textContent += " --cluster";
+      $("example").textContent += " --cluster";
+    }
+    return config;
+  }, (caller, result) => {
+    $("event").textContent = caller.login+" queried "+result.pointers.length+" entries at "+new Date().toLocaleTimeString();
+  });
+  $("status").textContent = "Connected · WebSocket";
+  $("read").disabled = false;
+  $("read").onclick = async () => {
+    try { $("remote").textContent = show((await node.step("store").step("public").read(query))[0]); }
+    catch (e) { $("remote").textContent = e.message; }
+  };
+  $("read").click();
+  window.addEventListener("pagehide",()=>node.close());
+} catch (e) { $("status").textContent = e.message; }
+</script>
+</html>

@@ -13,6 +13,8 @@ Avenues I'm trying to explore:
 - using 2-adics/infinite bitstrings and operations as a model for a coinductive language
 - using operations such as geometric product for evaluation mechanism to provide clear geometric interpretation of computation
 
+Try the [local database, three replicas and browser module](tools/local/README.md).
+
 ## What is here now
 
 A capability mesh runtime derived from a small core, with its proofs.
