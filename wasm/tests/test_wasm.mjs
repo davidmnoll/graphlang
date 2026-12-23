@@ -126,22 +126,87 @@ const nat = await within('nat'), list = await within('list')
 const zero = await lookup(nat.scope,'zero')
 assert.equal(zero,z)
 assert.equal(await call('pred',zero,nat),undefined)
-for (let i=0;i<5;i++) {
-  const n = await index(i)
-  const next = await call('succ',{value:n},nat)
-  assert.equal(next,await index(i+1))
-  assert.equal(await call('pred',next,nat),n)
+const bitsOf = async n => {
+  const bits = []
+  for (n=BigInt(n); n!==0n && n!==-1n; n>>=1n) bits.push(n&1n ? u : z)
+  return record(...bits)
 }
+const integer = await within('int')
+const signed = async n => record(await bitsOf(n),n<0 ? u : z)
+{
+  const data = await within('data')
+  const seen = new Set()
+  for (const [type,value] of [['string',z],['list',z],['int',await signed(0)]]) {
+    const row = await call(type,{value},data)
+    const kind = await lookup((await within(type)).scope,'type')
+    assert.deepEqual(store.rows(row),[[kind,value]])
+    assert.equal(await call('kind',row,data),kind)
+    assert.equal(await call('payload',row,data),value)
+    seen.add(row)
+  }
+  const ctor = await call('constructor',{value:await symbol('string')},data)
+  const instance = store.make([[ctor,z]])
+  assert.equal(await call('kind',instance,data),ctor)
+  assert.equal(await call('payload',ctor,data),await symbol('string'))
+  seen.add(instance)
+  assert.equal(seen.size,4)
+  const last = await record(u,z)
+  const root = await named({height:u,pages:await record(crypto.randomUUID(),last)})
+  const value = await call('page',{root,path:await record(u)},data)
+  assert.equal(value,last)
+  assert.equal(await call('at',{value,index:u},list),z)
+  console.log('Passed constructor-left values and direct page selection')
+}
+assert.equal(await lookup(nat.scope,'one'),await bitsOf(1))
+assert.equal(await lookup(integer.scope,'minusOne'),await signed(-1))
+assert.equal(await lookup(integer.scope,'zero'),await signed(0))
+for (const n of [0,1,2,3,4,7,8,1000000,2n**70n-1n]) {
+  const bits = await bitsOf(n)
+  const next = await call('succ',{value:bits},nat)
+  assert.equal(next,await bitsOf(BigInt(n)+1n))
+  assert.equal(await call('pred',next,nat),bits)
+  assert.equal(await call('fromNat',bits,integer),await signed(n))
+}
+assert.equal(store.rows(await bitsOf(1000000)).length,20)
+for (const n of [-1000000,-9,-8,-3,-2,-1,0,1,2,3,7,8,1000000]) {
+  const bits = await bitsOf(n), extension = n<0 ? u : z
+  const value = await call('make',{bits,extension},integer)
+  assert.equal(value,await signed(n))
+  assert.equal(await call('bits',value,integer),bits)
+  assert.equal(await call('extension',value,integer),extension)
+  assert.equal(await call('head',value,integer),n&1 ? u : z)
+  assert.equal(await call('succ',{value},integer),await signed(n+1))
+  assert.equal(await call('pred',value,integer),await signed(n-1))
+  for (const i of [0,1,25]) assert.equal(await call('bitAt',{value,index:await index(i)},integer),(n>>i)&1 ? u : z)
+}
+for (const invalid of [await record(z),await record(left),store.make([[u,u]]),store.make([[u,z],[z,z]])])
+  await assert.rejects(call('succ',{value:invalid},nat),/Unresolved/)
+await assert.rejects(call('make',{bits:await record(u),extension:u},integer),/Unresolved/)
+assert.equal(await call('make',{bits:z,extension:left},integer),undefined)
 assert.equal(await call('converse',await call('converse',unicode)),unicode)
 const nil = await lookup(list.scope,'nil')
 const single = await call('cons',{head:z,tail:nil},list)
 const repeated = await call('cons',{head:z,tail:single},list)
+assert.equal(single,await record(z))
+assert.equal(repeated,await record(z,z))
+assert.equal(await call('at',{value:repeated,index:u},list),z)
+assert.equal(await call('at',{value:repeated,index:await index(2)},list),undefined)
+assert.equal(await call('cons',{head:left,tail:repeated},list),await record(left,z,z))
+assert.equal(await call('tail',nil,list),undefined)
 assert.equal(await call('head',nil,list),undefined)
 assert.equal(await call('head',repeated,list),z)
 assert.equal(await call('tail',repeated,list),single)
 assert.equal(await call('tail',single,list),nil)
+// Replace the transition and final projection while retaining the successor's
+// input layout and handler. This makes it drop the first item instead.
+const [[succConfig,scanCap]] = store.rows(await lookup(nat.scope,'succ'))
+const [[tailConfig,tailCap]] = store.rows(await lookup(list.scope,'tail'))
+assert.equal(scanCap,tailCap)
+const replacements = new Map(store.rows(tailConfig).map(([v,k])=>[k,v]))
+const changedScan = store.make(store.rows(succConfig).map(([v,k]) => [replacements.get(k) ?? v,k]))
+assert.equal(await one(apply(store.make([[changedScan,scanCap]]),{value:await record(left,u,z)})),await record(u,z))
 const product = await within('product'), sum = await within('sum'), option = await within('option')
-assert.equal(await call('pair',{first:z,second:single},product),repeated)
+assert.equal(await call('pair',{first:z,second:single},product),await record(z,single))
 const some = await call('some',{value:z},option)
 assert.equal(await call('unwrap',some,option),z)
 assert.equal(await call('unwrap',await lookup(option.scope,'none'),option),undefined)
@@ -158,9 +223,46 @@ const string = await within('string')
 assert.equal(await graph.text(''),await lookup(string.scope,'empty'))
 assert.equal(await graph.text('Δ'),await symbol('Δ'))
 const text = await graph.text('\0Δ')
-assert.equal(await call('firstByte',text,string),z)
+const byte = await within('byte')
+const octet = b => record(...Array.from({length:8},(_,i)=>b&(1<<i) ? u : z))
+assert.equal(await lookup(byte.scope,'zero'),await octet(0))
+assert.equal(await call('head',text,string),await octet(0))
+assert.equal(await call('firstByte',text,string),await octet(0))
+assert.equal(text,await record(await octet(0),await octet(0xce),await octet(0x94)))
+assert.equal(await call('head',await octet(0x81),byte),u)
+assert.equal(await call('head',await octet(0x80),byte),z)
 const secondByte = await call('byteAt',{scope:text,term:u},string)
 assert.equal(await call('value',secondByte),await call('firstByte',await symbol('Δ'),string))
+// The provider knows a single slot and cannot traverse the sequence.
+{
+  const seq = crypto.randomUUID(), slot = await index(97), seek = store.seek
+  const element = await octet(0x94)
+  let expected = slot, item = element, count = 0
+  virtual.set(seq,()=>assert.fail('enumerated a keyed sequence'))
+  store.seek = function* (h,k) {
+    if (h!==seq) return yield* seek.call(this,h,k)
+    assert.equal(k,expected,'read an unrelated position')
+    count++
+    if (item!==undefined) yield [0,item,k]
+  }
+  try {
+    assert.equal(await call('at',{value:seq,index:slot},list),element)
+    const seen = []
+    await graph.query('byteAt',{scope:seq,term:slot},async w=>{ seen.push(await call('value',w)) },string)
+    assert.deepEqual(seen,[element])
+    item = z
+    const value = await record(seq,u)
+    assert.equal(await call('bitAt',{value,index:slot},integer),z)
+    item = undefined
+    assert.equal(await call('bitAt',{value,index:slot},integer),u)
+    expected = await index(7)
+    item = u
+    assert.equal(await call('at',{value:seq,index:expected},byte),u)
+    assert.equal(count,5)
+    delete store.seek
+    await assert.rejects(at(seq,7),/store.seek/)
+  } finally { store.seek = seek; virtual.delete(seq) }
+}
 const task = await within('task')
 const request = await call('request',{context:u,goal:z},task)
 assert.equal(await call('run',request,task),await call('eval',{scope:u,term:z}))
@@ -367,22 +469,22 @@ virtual.set(source,function* () {
   } finally { closed++ }
 })
 const ready = Promise.withResolvers(), resume = Promise.withResolvers()
-const waiting = query('pred',source,async answer => {
-  ready.resolve(answer)
+const waiting = query('rows',source,async answer => {
+  ready.resolve(await lookup(answer,'value'))
   await resume.promise
   return false
-},nat)
+})
 assert.equal(await ready.promise,z)
-assert.equal(await call('pred',u,nat),z)
+assert.equal(await call('pred',await bitsOf(1),nat),z)
 assert.equal(advanced,1)
 resume.resolve()
 assert.equal(await waiting,false)
 assert.equal(closed,1)
 const failure = new Error('callback failed')
-await assert.rejects(query('pred',source,async () => { throw failure },nat),e => e === failure)
+await assert.rejects(query('rows',source,async () => { throw failure }),e => e === failure)
 const controller = new AbortController()
-await assert.rejects(query('pred',source,() => controller.abort(),
-  {...nat, signal:controller.signal}),{name:'AbortError'})
+await assert.rejects(query('rows',source,() => controller.abort(),
+  {signal:controller.signal}),{name:'AbortError'})
 assert.equal(advanced,3)
 assert.equal(closed,3)
 console.log('Passed scoped callbacks, reentrancy, backpressure and cursor cleanup')
@@ -406,15 +508,10 @@ assert.equal(calls,1)
 await Array.fromAsync(resolve(u,z,[grant]))
 assert.equal(calls,1)
 const unknown = crypto.randomUUID()
-const lazyCons = await call('cons',{head:u,tail:unknown},list)
+const lazyCons = await call('cons',{head:u,tail:await record(unknown)},list)
 assert.equal(await call('head',lazyCons,list),u)
-const lazyPred = crypto.randomUUID()
-virtual.set(lazyPred,function* () {
-  yield [u,z]
-  yield [z,left]
-  throw new Error('read beyond first predecessor')
-})
-assert.equal(await call('pred',lazyPred,nat),left)
+assert.equal(await call('tail',lazyCons,list),await record(unknown))
+assert.ok(!reads.includes(unknown))
 const partial = store.make([[u,z],[unknown,unknown]])
 const cursor = stream(await apply(evaluator,{scope:partial,term:z}))
 reads.length = 0
@@ -458,18 +555,37 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
   const exe = fileURLToPath(new URL('../../formal/.lake/build/bin/graphlang',import.meta.url))
   const name = await mkdtemp(join(tmpdir(),'graphlang-store-'))
   try {
-    const g = await load({name}), b = await load({name})
+    const versions = new Map(), g = await load({name,versions}), b = await load({name})
     const native = input => execFileSync(exe,['--store',name],{input:input+'\n',encoding:'utf8'}).split('\n.\n')[0]
-    const id = h => BigInt(h).toString()
-    assert.equal(native('stdlib'),id(g.stdlib))
+    const other = 'FOREIGN-'+g.stdlib.split('-')[1]
+    assert.equal(native('version '+other),'FOREIGN')
+    assert.equal(g.versionOf(other),'FOREIGN')
+    assert.match(native('rows '+other),/no handler in scope for data version FOREIGN/)
+    await assert.rejects(Array.fromAsync(g.store.rows(other)),/No handler in scope/)
+    const child = 'FOREIGN-'+g.empty.split('-')[1]
+    const legacy = new Map([[other,[[child,child]]],[child,[]]])
+    versions.set('FOREIGN',{dataVersion:'FOREIGN',store:{
+      rows:h=>legacy.get(h),
+      seek:(h,k)=>legacy.get(h).flatMap(([v,r],i)=>k===r?[[i,v,r]]:[])
+    }})
+    assert.deepEqual(await Array.fromAsync(g.store.rows(other)),[[child,child]])
+    assert.deepEqual(await Array.fromAsync(g.store.seek(other,child)),[[0,child,child]])
+    await assert.rejects(g.store.make([[other,g.empty]]),/Migrate/)
+    const copied = await g.migrate(other)
+    assert.equal(copied,await g.store.make([[g.empty,g.empty]]))
+    assert.equal(g.versionOf(copied),g.dataVersion)
+    assert.deepEqual(legacy.get(other),[[child,child]])
+    versions.delete('FOREIGN')
+    await assert.rejects(Array.fromAsync(g.store.rows(other)),/No handler in scope/)
+    assert.equal(native('stdlib'),g.stdlib)
     const branch = await g.symbol('outline')
     const state = await g.named({title:await g.text('Graph — Δ'),children:g.empty})
     const version = await g.call('publish',{state},await g.reference('outline'))
-    assert.equal(native('head '+branch),id(version))
-    assert.equal(native('query '+g.stdlib+' state '+version),id(state))
+    assert.equal(native('head '+branch),version)
+    assert.equal(native('query '+g.stdlib+' state '+version),state)
     assert.equal(await b.store.head('outline'),version)
     assert.equal(await b.call('state',version),state)
-    const replacement = native('symbol from-native').padStart(78,'0')
+    const replacement = native('symbol from-native')
     assert.equal(native('publish '+branch+' '+version+' '+replacement),'+')
     assert.equal(await b.store.head('outline'),replacement)
     assert.equal(await b.text('from-native'),replacement)
@@ -479,14 +595,15 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
     await g.store.save(wide)
     const file = join(name,'graph.pack'), data = await readFile(file)
     const start = Number(data.readBigUInt64BE(data.length-64))*128
-    assert.equal(BigInt('0x'+data.subarray(-128,-96).toString('hex')),BigInt(wide))
+    assert.equal(BigInt('0x'+data.subarray(-128,-96).toString('hex')),BigInt(wide.split('-')[1]))
     const last = (await Array.fromAsync(b.store.rows(wide))).at(-1)[1]
     data[start] ^= 1
     await writeFile(file,data)
     assert.deepEqual(await Array.fromAsync(b.store.seek(wide,last)),[[15,state,last]])
     await assert.rejects(Array.fromAsync(b.store.rows(wide)),/damaged/)
-    const ref = join(name,'ref-'+id(branch)), bytes = await readFile(ref)
-    bytes[65] ^= 1
+    const ref = join(name,'ref-'+branch), bytes = await readFile(ref)
+    assert.equal(bytes.subarray(0,-96).toString(),b.dataVersion)
+    bytes[0] ^= 1
     await writeFile(ref,bytes)
     await assert.rejects(b.store.head('outline'),/damaged root/)
     console.log('Passed native/WASM interop, concurrent publication and authenticated seeks')
@@ -538,11 +655,15 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
     await server.register(req,denied,host)
     assert.equal(denied.status,403)
     req.headers.origin = 'http://localhost'
+    const advertised = new URL(req.url)
+    advertised.searchParams.set('stdlib','FOREIGN-'+client.stdlib.split('-')[1])
+    req.url = advertised.href
     const res = response()
     await server.register(req,res,host)
     assert.equal(res.status,200)
     await res.delivered
-    const [[,peer]] = await Array.fromAsync(server.store.rows(await server.peers()))
+    const [[entry,peer]] = await Array.fromAsync(server.store.rows(await server.peers()))
+    assert.equal(await server.lookup(entry,'dataVersion'),await server.text('FOREIGN'))
     assert.notEqual(await client.peers(),client.empty)
     return {client,peer,close:async()=>{
       res.end()
@@ -707,7 +828,9 @@ if (process.env.GRAPHLANG_TEST_POSTGRES === '1') {
     const output = execFileSync(exe,[],{input:'symbol '+branch+'\n',encoding:'utf8',cwd,env})
     assert.deepEqual(await readdir(cwd),[])
     assert.equal(output.split('\n')[0],cli('symbol '+branch))
-    assert.match(cli('make 0 0'),/unknown child/)
+    assert.match(cli('make 0 0'),/invalid address/)
+    const missing = output.split('-')[0]+'-'+'0'.repeat(78)
+    assert.match(cli('make '+missing+' '+missing),/unknown child/)
   } finally { await rm(cwd,{recursive:true,force:true}) }
   const first = await session()
   let key,root
@@ -717,7 +840,7 @@ if (process.env.GRAPHLANG_TEST_POSTGRES === '1') {
     assert.equal(await first.store.publish(branch,undefined,root),true)
     assert.equal(await first.store.publish(branch,undefined,root),false)
   } finally { first.end() }
-  assert.equal(cli('head '+key),BigInt(root).toString())
+  assert.equal(cli('head '+key),root)
   const a = await session(), b = await session()
   try {
     assert.equal(await a.lookup(await a.store.head(branch),'title'),await a.text('survives a restart'))
@@ -728,7 +851,7 @@ if (process.env.GRAPHLANG_TEST_POSTGRES === '1') {
     assert.equal(cli('publish '+key+' '+root+' '+root),'-')
     assert.equal(cli('publish '+key+' '+winner+' '+root),'+')
     assert.equal(await b.store.head(branch),root)
-    const fromNative = cli('symbol inserted by Lean').padStart(78,'0')
+    const fromNative = cli('symbol inserted by Lean')
     assert.equal(await a.call('firstByte',fromNative,{scope:await a.lookup(a.stdlib,'string')}),
       await a.call('firstByte',await a.text('inserted by Lean'),{scope:await a.lookup(a.stdlib,'string')}))
     console.log('Passed PostgreSQL restart, native/WASM interop and competing publishers')

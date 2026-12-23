@@ -29,12 +29,13 @@ private def witness (s : Stdlib.Access m N σ) (put : FNode → m N) (w : Trace 
     record s put [← record s put path,h.env,h.slot,← position h.rowIdx]
   record s put [w.1,← record s put hits]
 
-/-- A UTF-8 record. Each byte is the set of its occupied bit positions. -/
+/-- A UTF-8 record. Each byte is an eight-slot record, least significant bit first. -/
 def symbol (s : Stdlib.Access m N σ) (put : FNode → m N) (name : String) : m N := do
+  let zero ← put fZero
   let one ← put fOne
-  let bytes ← name.toUTF8.data.toList.mapM fun byte => do
-    let bits := Store.bitPositions byte.toNat
-    s.make (← bits.mapM fun i => do return (one,← put (fIndex i)))
+  let positions ← (List.range 8).mapM fun i => put (fIndex i)
+  let bytes ← name.toUTF8.data.toList.mapM fun byte =>
+    s.make (Store.byteRows positions zero one byte)
   record s put bytes
 
 /-- A grouped projection can delegate an unresolved key to another
@@ -191,11 +192,68 @@ private partial def dispatch (s : Stdlib.Access m N σ) (put : FNode → m N) (r
       if result == some false then return false
       next ()) (fun _ => pure true)
   let image := fun (plan args : N) (output : Option N) => do
+    -- A requested fibre can override the projection, which then supplies
+    -- the default only when that key has no explicit entries.
+    for lens in ← s.fibre config (← key 4) do
+      let some (source,selector) ← s.singleton? lens | return ← fail "expected a lookup"
+      let [scope] ← s.fibre args source | return ← emit 1 input
+      let fixed ← s.fibre config (← key 5)
+      let [term] ← (if fixed.isEmpty then s.fibre args selector else pure fixed) | return ← emit 1 input
+      let mut found := false
+      let mut cur ← s.openRows scope (some term)
+      while let some ((_,v,_),tail) ← s.next cur do
+        found := true
+        unless ← emit 0 v do return false
+        cur := tail
+      if found then return true
     let (some rs,_) ← (← s.projection plan) (s.fibre args) [] | return ← emit 1 args
     let some k := output | return ← emit 0 (← s.make rs)
     for v in (s.hit rs k).eraseDups do
       unless ← emit 0 v do return false
     return true
+  -- Scan an indexed record in position order, independent of physical key
+  -- order. A projection carries arbitrary columns to the next step. Column
+  -- zero supplies the item, one marks the last position, two emits a value.
+  let scan := fun (plan args : N) (source : Option N) => do
+    let z ← key 0
+    let last ← key 1
+    let out ← key 2
+    let [constants] ← s.fibre config (← key 4) | return ← fail "missing scan constants"
+    let [finish] ← s.fibre config (← key 5) | return ← fail "missing final projection"
+    let fixed ← s.rows constants
+    let step ← s.projection plan
+    let mut seq := args
+    let mut state := []
+    if let some k := source then
+      let [items] ← s.fibre args k | return ← emit 1 input
+      seq := items
+      state := (← s.rows args).filter (·.2 != k)
+    let mut values := (s.hit state out).reverse
+    let mut cache := []
+    let mut pos := z
+    let mut cur ← s.next (← s.openRows seq none)
+    while let some (_,tail) := cur do
+      let [x] ← s.fibre seq pos | return ← emit 1 input
+      cur ← s.next tail
+      let cols := (x,z) :: ((if cur.isNone then last else z),last) :: state ++ fixed
+      let (some next,loaded) ← step (pure ∘ s.hit cols) cache | return ← emit 1 input
+      cache := loaded
+      state := next
+      match (s.hit state out).eraseDups with
+      | [] => pure ()
+      | [v] => values := v :: values
+      | _ => return ← emit 1 input
+      pos ← s.make [(z,pos)]
+    let (some final,_) ← (← s.projection finish) (pure ∘ s.hit (state ++ fixed)) cache | return true
+    match (s.hit final out).eraseDups with
+    | [] => pure ()
+    | [v] => values := v :: values
+    | _ => return ← emit 1 input
+    let result ← record s put values.reverse
+    match ← s.fibre config (← key 6) with
+    | [] => emit 0 result
+    | [k] => emit 0 (← s.make ((result,k) :: final.filter (·.2 != out)))
+    | _ => fail "ambiguous result field"
   -- A converse lookup can stop at the first demanded answer, without
   -- constructing the inverse relation or opening either child.
   let converse := fun (_ args : N) (output : Option N) => do
@@ -293,6 +351,7 @@ private partial def dispatch (s : Stdlib.Access m N σ) (put : FNode → m N) (r
     let some k := output | return ← emit 0 bound
     emit 0 (← s.make [(bound,k)])
   let handlers : Bindings (N → N → Option N → m Bool) := [
+    (scopeNode (scopeNode scopeKey),scan),
     (scopeNode (scopeNode (scopeNode fOne)),bindFrame),
     (scopeKey,evaluate), (fZero,image), (fOne,each false false),
     (scopeNode scopeKey,walk), (scopeNode fOne,each true false), (scopeNode fZero,converse),
@@ -407,15 +466,15 @@ private def digest (bytes : ByteArray) : Host ByteArray := do
 private def letters := Store.dictionary digest (fun action k => .memo action k)
 
 private def storage (request : String) (send : String → Host Bool) : Host Unit := do
-  let address := fun (arg : String) => do
-    let some n := arg.toNat? | return ← failed "invalid address"
-    unless n < 2^256 do return ← failed "invalid address"
+  let address := fun arg => Store.resolveCid arg (fun v _ => failed (Store.missingVersion v)) failed
+  let sizeOfField := fun (arg : String) => do
+    let some n := arg.toNat? | return ← failed "invalid size"
     return n
   let sql := fun q => do discard (send (← ask ("sql " ++ q)))
   match request.splitOn " " with
   | ["pgInit"] => sql Store.Postgres.init
   | ["pgSize",h] => sql (Store.Postgres.size (← address h))
-  | ["pgRead",h,i] => sql (Store.Postgres.read (← address h) (← address i))
+  | ["pgRead",h,i] => sql (Store.Postgres.read (← address h) (← sizeOfField i))
   | ["pgHead",k] => sql (Store.Postgres.head (← address k))
   | ["pgPublish",k,prior,h] =>
     let key ← address k
@@ -435,11 +494,11 @@ private def storage (request : String) (send : String → Host Bool) : Host Unit
       let mut result ← ask ("sql " ++ query)
       if result == "check" then result ← ask ("sql " ++ query)
       if result != "ok" then return ← failed "unknown child or damaged node"
-      discard (send (toString h))
-    else discard (send s!"{h} {hex bytes}")
+      discard (send (Store.cid h))
+    else discard (send s!"{Store.cid h} {hex bytes}")
   | ["locate",h,size] =>
     let read := fun (i : Nat) => do bytesOf (← ask s!"read {i}")
-    let some (start,count) ← Store.locate digest read ((← address size)/128) (← address h)
+    let some (start,count) ← Store.locate digest read ((← sizeOfField size)/128) (← address h)
         (failed "damaged pack") | return ← failed "unknown node"
     discard (send s!"{start} {count}")
   | ["range",h,size,lo,hi] =>
@@ -452,19 +511,20 @@ private def storage (request : String) (send : String → Host Bool) : Host Unit
     let empty ← Store.emptyHash digest
     let mut todo := [Store.Task.subtree 0 (n/128) root]
     while let some ((i,v,k),tail) ← Store.advance digest read (failed "damaged node") empty lower upper todo letters do
-      unless ← send s!"{i} {v} {k}" do break
+      unless ← send s!"{i} {Store.cid v} {Store.cid k}" do break
       todo := tail
   | ["encodeHead",k,h] =>
     discard (send (hex (← Store.encodeHead digest (← address k) (← address h))))
   | ["decodeHead",k,data] =>
-    let some h ← Store.decodeHead digest (← address k) (← bytesOf data) | return ← failed "damaged root"
-    discard (send (toString h))
+    let some h ← Store.decodeHead digest (← address k) (← bytesOf data) | return ← failed "damaged root or wrong reference namespace"
+    discard (send (Store.cid h))
   | _ => failed "invalid storage request"
 
 private def start (request : String) : Host Unit := do
   let send := fun h => do return (← ask ("result " ++ h)) == "+"
   if request.startsWith "store " then
     storage (request.drop 6).toString send
+  else if request == "dataVersion" then discard (send Store.dataVersion)
   else if request == "stdlib" then
     let some root ← installStdlib remote.make | return ← failed "invalid stdlib"
     discard (send root)

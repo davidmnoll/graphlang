@@ -432,10 +432,7 @@ private partial def derive {β : Type} [Nonempty β] (s : Access m α σ)
   let zero := ops.zero.id
   let hit := !(s.hit rules zero).isEmpty
   let identity := !(s.hit rules one).isEmpty
-  let direct := if hit || identity then
-    ops.bind (ops.direct p st e x) fun w =>
-      ops.emit (if (if w.2.isEmpty then identity else hit) then [w] else [])
-    else ops.emit []
+  let direct := if hit || identity then ops.direct p st e x hit identity else ops.emit []
   let descend := fun (key : α) q t a b =>
     (s.hit rules key).foldr (fun child rest =>
       ops.both (fun send stop => do
@@ -647,7 +644,7 @@ private def merkle (digest : ByteArray → m ByteArray) (empty : ByteArray)
   return (number root,records)
 
 /-- A dictionary of ordinary graph addresses, derived from the index and
-    bit-set constructors. No extra kind of value is introduced. -/
+    fixed-width bit records. No extra kind of value is introduced. -/
 structure Alphabet where
   keys : Array (Nat × ByteArray) := #[]
   values : Array Nat := #[]
@@ -655,7 +652,8 @@ structure Alphabet where
   encoded : Array ByteArray := #[]
   deriving Inhabited
 
-def bitPositions (byte : Nat) := (List.range 8).filter byte.testBit
+def byteRows (indices : List α) (zero one : α) (byte : UInt8) :=
+  indices.zipIdx.map fun (key,i) => (if byte.toNat.testBit i then one else zero,key)
 
 private def alphabet (digest : ByteArray → m ByteArray) (n : Nat) (known : Alphabet) : m Alphabet := do
   let empty ← digest ByteArray.empty
@@ -666,8 +664,9 @@ private def alphabet (digest : ByteArray → m ByteArray) (n : Nat) (known : Alp
     keys := keys.push (number key,key)
   if !known.values.isEmpty then return {known with keys}
   let mut dict : Alphabet := {keys}
+  let positions := (keys.extract 0 8).toList.map Prod.fst
   for b in [:256] do
-    let pairs := (bitPositions b).map (fun i => (keys[i]!.1,keys[1]!.1))
+    let pairs := (byteRows positions keys[0]!.1 keys[1]!.1 b.toUInt8).map Prod.swap
     let rows := (Rows.canon Rows.pairOrder pairs).toArray
     let (v,_) ← merkle digest empty rows.size (fun i => encode [rows[i]!]) false
     dict := {dict with values := dict.values.push v, codes := dict.codes.insert v b.toUInt8,
@@ -685,7 +684,7 @@ def dictionary (digest : ByteArray → m ByteArray) (lift : BaseIO Alphabet → 
   let dict ← alphabet digest n prior
   lift (knownAlphabet.modifyGet fun current => (dict, if current.keys.size ≥ dict.keys.size then current else dict))
 
-private def marker := "GLBYTE01".toUTF8
+private def marker := "GLBYTE02".toUTF8
 
 -- A page holds a 16-byte header and up to 112 byte values. Above that,
 -- retain the ordinary Merkle branch points to support authenticated seeks.
@@ -794,13 +793,40 @@ def advance (digest : ByteArray → m ByteArray) (read : Nat → m ByteArray)
 
 def emptyHash (digest : ByteArray → m ByteArray) : m Nat := number <$> digest ByteArray.empty
 
+/-- Version the interpretation of a published graph independently of its Merkle keys. -/
+def dataVersion := (include_str "../../data.version").trimAscii.toString
+/-- The version is shared by all children in a block. At a boundary it
+    travels with each digest. Fixed width preserves the order of handles. -/
+def cid (h : Nat) : String :=
+  let digits := toString h
+  dataVersion ++ "-" ++ String.ofList (List.replicate (78-digits.length) '0') ++ digits
+
+def parseCid? (text : String) : Option (String × Nat) := do
+  let [version,digits] := text.splitOn "-" | none
+  guard (!version.isEmpty && version.toList.all Char.isAlphanum && digits.length == 78)
+  let n ← digits.toNat?
+  guard (n < 2^256)
+  return (version,n)
+
+def resolveCid (text : String) (handler : String → Nat → m Nat)
+    (fail : String → m Nat) : m Nat := do
+  let some (version,n) := parseCid? text | return ← fail "invalid address"
+  if version == dataVersion then return n
+  handler version n
+
+def missingVersion (v : String) := s!"no handler in scope for data version {v}"
+
+def headSize := 96 + dataVersion.toUTF8.size
+
 def encodeHead (digest : ByteArray → m ByteArray) (key next : Nat) : m ByteArray := do
-  let pair := encode [(key,next)]
+  let pair := dataVersion.toUTF8 ++ encode [(key,next)]
   return pair ++ (← digest pair)
 
 def decodeHead (digest : ByteArray → m ByteArray) (key : Nat) (bytes : ByteArray) : m (Option Nat) := do
-  let root := number (bytes.extract 32 64)
-  return if bytes.size == 96 && (← encodeHead digest key root) == bytes then some root else none
+  let offset := dataVersion.toUTF8.size
+  unless bytes.size == headSize && bytes.extract 0 offset == dataVersion.toUTF8 do return none
+  let root := number (bytes.extract (offset+32) (offset+64))
+  return if (← encodeHead digest key root) == bytes then some root else none
 
 -- Binary storage frames use hex only across the reactor's string boundary.
 def hex (bytes : ByteArray) : String := Id.run do
@@ -837,7 +863,7 @@ def init := "BEGIN; " ++
   "CREATE TABLE graphlang_nodes (id numeric(78) PRIMARY KEY, data bytea NOT NULL CHECK(octet_length(data)%128=0)); " ++
   "ALTER TABLE graphlang_nodes ALTER COLUMN data SET STORAGE EXTERNAL; END IF; " ++
   "CREATE TABLE IF NOT EXISTS graphlang_heads (id numeric(78) PRIMARY KEY REFERENCES graphlang_nodes, " ++
-  "tip numeric(78) NOT NULL REFERENCES graphlang_nodes, data bytea NOT NULL CHECK(octet_length(data)=96)); " ++
+  s!"tip numeric(78) NOT NULL REFERENCES graphlang_nodes, data bytea NOT NULL CHECK(octet_length(data)={headSize})); " ++
   "END $$; COMMIT; SELECT 'ok'"
 
 def size (h : Nat) := s!"SELECT COALESCE((SELECT octet_length(data)::text FROM graphlang_nodes WHERE id={h}),'-')"

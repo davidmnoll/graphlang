@@ -30,7 +30,13 @@ with tempfile.TemporaryDirectory() as cwd:
         return single('make',*(w for row in rows for w in row))
     def rows(h):
         return [tuple(p.split()) for p in run('rows',h)]
+    tag = Path('../formal/data.version').read_text().strip()+'-'
+    def number(h):
+        assert h.startswith(tag) and len(h)==len(tag)+78
+        return int(h[len(tag):])
     z = make()
+    assert raw('rows',z[len(tag):])[0].startswith('error')
+    assert raw('make',z,'FOREIGN-'+z[len(tag):])[0].startswith('error')
     u = make((z,z))
     ix = [z,u]
     def index(n):
@@ -98,11 +104,18 @@ with tempfile.TemporaryDirectory() as cwd:
     assert pathop('under',root=trie,path=symbol('posts/2'))==named(key=path,value=v3)
     assert pathop('get',root=trie,path=path)==v3
     assert pathop('remove',root=trie,path=path)==z
-    succ=scoped('nat','succ',named(value=u))
-    pred=scoped('nat','pred',index(2))
+    succ=scoped('nat','succ',named(value=record(u)))
+    pred=scoped('nat','pred',record(z,u))
     cons=scoped('list','cons',named(head=u,tail=z))
+    negative=record(record(z,u,z),u)  # -6, followed by ones
+    increment=scoped('int','succ',named(value=negative))
+    decrement=scoped('int','pred',record(z,z))
+    high=scoped('int','bitAt',named(value=negative,index=index(20)))
+    lsb=scoped('int','head',record(z,u))
+    for req,expected in [(increment,record(record(u,u,z),u)),(decrement,record(z,u)),(high,u),(lsb,u)]:
+        assert at(single('run',req),0)==expected
     take=scoped('inventory','withdraw',named(stock=named(a=u,b=u),take=named(a=u)))
-    for req,expected in [(succ,index(2)),(pred,u),(cons,record(u,z)),(take,named(b=u))]:
+    for req,expected in [(succ,record(z,u)),(pred,record(u)),(cons,record(u)),(take,named(b=u))]:
         assert at(single('run',req),0)==expected
     assert run('query',single('resolve',lib,'nat'),'pred',z)==[]
     siblings=make((z,z),(root,z))
@@ -308,13 +321,13 @@ with tempfile.TemporaryDirectory() as cwd:
         return at(single('run',make((arg,program))),0)
     assert 'no handler in scope' in raw('run',make((z,make((record(z),symbol('custom'))))))[0]
     # A damaged first leaf must be irrelevant to a seek near the far end.
-    keys = sorted([index(i) for i in range(63)],key=int)
+    keys = sorted([index(i) for i in range(63)],key=number)
     wide = make(*[(u,k) for k in keys],(z,keys[-1]))
     import runpy, io
     locate = runpy.run_path('../formal/closure.py')['locate']
     path = store/'graph.pack'
     def span(h):
-        with path.open('rb') as f: return locate(f,int(h).to_bytes(32,'big'))
+        with path.open('rb') as f: return locate(f,number(h).to_bytes(32,'big'))
     def blockBytes(h):
         off,size = span(h)
         with path.open('rb') as f:
@@ -322,10 +335,11 @@ with tempfile.TemporaryDirectory() as cwd:
             return f.read(size)
     # Byte records are still ordinary sets with exactly the same Merkle root.
     codec = runpy.run_path('../formal/closure.py')
-    enc = lambda h: int(h).to_bytes(32,'big')
-    octets = [make(*[(u,index(i)) for i in range(8) if b & (1<<i)]) for b in range(256)]
+    enc = lambda h: number(h).to_bytes(32,'big')
+    octets = [record(*(u if b & (1<<i) else z for i in range(8))) for b in range(256)]
+    assert symbol('AΔ')==record(octets[65],octets[0xce],octets[0x94])
     for n,pages in [(2,1),(64,1),(112,1),(113,3),(225,3),(226,7),(256,7)]:
-        entries = sorted([(octets[i],index(i)) for i in range(n)],key=lambda r:int(r[1]))
+        entries = sorted([(octets[i],index(i)) for i in range(n)],key=lambda r:number(r[1]))
         packed = make(*reversed(entries),entries[0])
         block = blockBytes(packed)
         assert len(block)==128*pages and rows(packed)==entries
@@ -363,8 +377,8 @@ with tempfile.TemporaryDirectory() as cwd:
     assert single('query',lib,'delta',keyed)==make((keys[-1],symbol('key')),(z,symbol('after')),(u,symbol('after')))
     assert set(run('lookup',wide,keys[-1]))=={u,z}
     for width in (1,3,8,64):
-        prefix = f'{int(keys[-1]):064x}'[:width]
-        want = {(u,k) for k in keys if f'{int(k):064x}'.startswith(prefix)} | {(z,keys[-1])}
+        prefix = f'{number(keys[-1]):064x}'[:width]
+        want = {(u,k) for k in keys if f'{number(k):064x}'.startswith(prefix)} | {(z,keys[-1])}
         assert {tuple(r.split()) for r in run('prefix',wide,prefix)}==want
     assert raw('lookup',wide,keys[0])[-1].startswith('error')
     assert raw('rows',wide)[-1].startswith('error')
@@ -388,7 +402,19 @@ with tempfile.TemporaryDirectory() as cwd:
     with ThreadPoolExecutor(3) as pool:
         assert list(pool.map(publish,[u,root,z])).count('+\n.\n')==1
     ref = store/('ref-'+z)
-    ref.write_bytes(ref.read_bytes()[:-1])
+    from hashlib import sha256
+    data = ref.read_bytes()
+    version = Path('../formal/data.version').read_bytes().strip()
+    assert data.startswith(version) and len(data)==96+len(version)
+    # Neither a valid old checksum nor a checksum over a foreign version is sufficient.
+    for foreign in (b'', b'X'*len(version)):
+        body = foreign+data[-96:-32]
+        wrong = body+sha256(body).digest()
+        ref.write_bytes(wrong)
+        assert 'damaged root' in raw('head',z)[0]
+        assert raw('publish',z,'-',current)[0].startswith('error')
+        assert ref.read_bytes()==wrong
+    ref.write_bytes(data[:-1])
     assert raw('head',z)[0].startswith('error')
     print('Passed authenticated range seeks, streamed search, merge and atomic publication',flush=True)
 
@@ -419,40 +445,43 @@ with tempfile.TemporaryDirectory() as cwd:
             for ptr in (src,dst):api['free'](vm,ptr)
             return out.decode()
         from hashlib import sha256
-        def reactor(req,first=False,block=None):
+        def reactor(req,first=False,block=None,offset=0):
             storage=req.startswith('store ')
-            data=req if storage else req.zfill(78)
+            ticket='storage ' if storage else 'test '
+            data=req
             results=[]
             cursors={}
             def cursor(h,key):
-                for i,(l,r) in enumerate(rows(h)):
-                    if not key or int(r)==int(key[0]):
-                        yield f'{i} {l.zfill(78)} {r.zfill(78)}'
+                start,size=span(h)
+                lo,hi=(number(key[0]),number(key[0])+1) if key else (0,2**256)
+                with path.open('rb') as f:
+                    for i,l,r in reactor(f'store range {h} {size} {lo} {hi}',block=f,offset=start):
+                        yield f'{i} {l} {r}'
             while True:
-                op,*args=call('test '+data).split()
+                op,*args=call(ticket+data).split()
                 if op=='done': return results
                 if op=='open':
                     h,*key=args
                     data=str(len(cursors))
                     cursors[data]=cursor(h,key)
                 elif op=='next': data=next(cursors[args[0]],'-')
-                elif op=='make': data=single('make',*args).zfill(78)
+                elif op=='make': data=single('make',*args)
                 elif op=='sha256':
                     data=sha256(b'' if args[0]=='-' else bytes.fromhex(args[0])).hexdigest()
                 elif op=='read':
-                    block.seek(int(args[0])*128)
+                    block.seek(offset+int(args[0])*128)
                     data=block.read(128).hex()
                 elif op=='result':
-                    results.append(args if storage else str(int(args[0])))
+                    results.append(args if storage else args[0])
                     if first:
-                        assert call('test ')=='done'
+                        assert call(ticket)=='done'
                         return results
                     data='+'
                 else: raise AssertionError((op,args))
         [built]=reactor(f'store block {z} {u} {u} {z} {u} {z}')
         assert built==[root,blockBytes(root).hex()]
         with io.BytesIO(blockBytes(wide)) as block:
-            selected=reactor(f'store range {wide} {len(original)} {keys[-1]} {int(keys[-1])+1}',block=block)
+            selected=reactor(f'store range {wide} {len(original)} {number(keys[-1])} {number(keys[-1])+1}',block=block)
         assert {(v,k) for i,v,k in selected}=={(u,keys[-1]),(z,keys[-1])}
         ref=(store/('ref-'+branchKey)).read_bytes().hex()
         assert reactor(f'store decodeHead {branchKey} {ref}')==[[v3]]
@@ -465,7 +494,7 @@ with tempfile.TemporaryDirectory() as cwd:
         delta=scoped('taskOutline','delta',named(before=previousLevel,after=row))
         merge=scoped('taskOutline','merge',named(base=previousLevel,local=named(children=a),incoming=named(children=b)))
         under=scoped('prefix','under',named(root=trie,path=symbol('posts/2')))
-        requests=(succ,pred,cons,take,deep,delta,merge,under,app('previous',v3),scopedHit,ambiguous)
+        requests=(succ,pred,cons,increment,decrement,high,lsb,take,deep,delta,merge,under,app('previous',v3),scopedHit,ambiguous)
         for req in requests:
             actual,expected=reactor(req),run('run',req)
             assert actual==expected,(req,actual,expected)

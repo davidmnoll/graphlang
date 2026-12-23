@@ -5,11 +5,6 @@ import Std.Sync.Channel
 
 open Graphlang Graphlang.Wasm Fos.Core.Finite
 
-private def address (v : String) : IO Nat := do
-  let some n := v.toNat? | throw (IO.userError "expected address")
-  unless n < 2^256 do throw (IO.userError "invalid address")
-  return n
-
 private def bounds (p : String) : IO (Nat × Nat) := do
   unless p.length ≤ 64 do throw (IO.userError "prefix exceeds address width")
   let mut n := 0
@@ -36,12 +31,16 @@ private partial def exportRows (s : Store) (root : Nat) : IO String := do
   return String.intercalate ";" (← lines.get).toList
 
 private def request (s : Store) (line : String) (out : IO.FS.Stream) : IO Unit := do
-  let send := fun (v : Nat) => out.putStrLn (toString v) *> out.flush
+  let address := s.resolveAddress
+  let send := fun (v : Nat) => out.putStrLn (Store.cid v) *> out.flush
   let scan := fun h lo hi => do
     let next ← s.range h lo hi
-    while let some (_,l,r) ← next do out.putStrLn s!"{l} {r}"
+    while let some (_,l,r) ← next do out.putStrLn s!"{Store.cid l} {Store.cid r}"
   let resolve := fun h name => do Wasm.resolve s.access s.put (← address h) name
   match line.splitOn " " with
+  | ["version",h] =>
+    let some (v,_) := Store.parseCid? h | throw (IO.userError "invalid address")
+    out.putStrLn v
   | ["stdlib"] =>
     let some root ← installStdlib s.putRows | throw (IO.userError "invalid stdlib")
     send root

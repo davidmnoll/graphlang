@@ -875,15 +875,17 @@ variable {α : Type}
 section
 variable {N : Type} [BEq N]
 
-def Search.direct (ops : Search α N) (_pfx : FScopePath) (stack : List FScopePath) (env x : N) : α :=
-  ops.rows env (some (x,ops.zero)) fun (i, l, r) =>
-    ops.slot (r == x) x fun decoded =>
+def Search.direct (ops : Search α N) (_pfx : FScopePath) (stack : List FScopePath) (env x : N)
+    (hit := true) (identity := true) : α :=
+  let keys := (if hit then x else ops.zero, if identity then ops.zero else x)
+  ops.rows env (some keys) fun (i, l, r) =>
+    ops.slot (hit && r == x) x fun decoded =>
     let hits : List (Trace N) :=
-      if r == x then
+      if hit && r == x then
         [(l, [rowHit stack env x i decoded])]
       else []
     let ids : List (Trace N) :=
-      if l == ops.zero && r == ops.zero then [(x, [])] else []
+      if identity && l == ops.zero && r == ops.zero then [(x, [])] else []
     ops.emit (hits ++ ids)
 
 abbrev Visit (α : Type) (N : Type := FNode) := FScopePath → List FScopePath → N → N → α
@@ -916,13 +918,13 @@ def Search.sub (ops : Search α) (stepEnv : Visit α)
         ops.below (ops.sub stepEnv env sf) pfx stack x
 
 def Search.step (ops : Search α) : Nat → Visit α
-  | 0, pfx, stack, env, x => ops.sub ops.direct env (fnodeSize x) pfx stack x
+  | 0, pfx, stack, env, x => ops.sub (fun p st e t => ops.direct p st e t) env (fnodeSize x) pfx stack x
   | d + 1, pfx, stack, env, x =>
       ops.sub (fun p st e y =>
         ops.both (ops.direct p st e y) fun _ => ops.chain (ops.step d) p st e y)
         env (fnodeSize x) pfx stack x
 
-abbrev evalHitIdData := collect.direct
+abbrev evalHitIdData p st e t := collect.direct p st e t
 abbrev evalChainData := collect.chain
 abbrev evalStepSubData := collect.sub
 abbrev evalStepData := collect.step
@@ -1009,7 +1011,7 @@ private theorem evalHitIdData_iff (pfx : FScopePath) (stack : List FScopePath) (
         w.2 = fstepEvents pfx stack (FStep.hit i h)) ∨
     (∃ (i : Fin (fRows env).length) (h : (fRows env)[i] = (fZero, fZero)),
         w = (x, fstepEvents pfx stack (FStep.id (x := x) i h))) := by
-  simp only [evalHitIdData, Search.direct, collect, id]
+  simp only [evalHitIdData, Search.direct, collect, id, Bool.true_and]
   rw [List.mem_flatMap]
   constructor
   · rintro ⟨⟨i, l, r⟩, hmem, hw⟩

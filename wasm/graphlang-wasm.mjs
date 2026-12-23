@@ -11,14 +11,6 @@ async function read(url) {
 
 const hex = bytes => bytes.length ? bytes.toHex() : '-'
 const unhex = data => Uint8Array.fromHex(data === '-' ? '' : data)
-// Fixed width preserves the native ordering when the reactor compares links.
-const link = n => String(n).padStart(78,'0')
-const address = h => {
-  if (typeof h !== 'string' || !/^[0-9]{78}$/.test(h) || BigInt(h) >= 1n<<256n)
-    throw new Error('Invalid Graphlang address')
-  return BigInt(h).toString()
-}
-
 async function indexed(name) {
   const request = req => new Promise((resolve,reject) => {
     req.onsuccess = () => resolve(req.result)
@@ -77,7 +69,7 @@ async function directory(path,exchange) {
   path = resolve(path)
   return {
     async head(key) {
-      try { return await fs.readFile(join(path,'ref-'+address(key))) }
+      try { return await fs.readFile(join(path,'ref-'+key)) }
       catch (e) { if (e.code !== 'ENOENT') throw e }
     },
     async open(h) {
@@ -90,7 +82,7 @@ async function directory(path,exchange) {
           return bytes
         }
         const {size} = await file.stat()
-        for await (const [start,count] of exchange('store locate '+address(h)+' '+size,{file:{read}})) {
+        for await (const [start,count] of exchange('store locate '+h+' '+size,{file:{read}})) {
           return {size:Number(count)*128,close:()=>file.close(),read:i=>read(Number(start)+i)}
         }
         throw Error('Unknown node')
@@ -113,7 +105,7 @@ async function directory(path,exchange) {
       const answers = out.split('\n.\n')
       let i = 0
       for (const h of batch.keys()) {
-        if (answers[i++] !== address(h)) throw new Error('Graphlang write failed: '+answers[i-1])
+        if (answers[i++] !== h) throw new Error('Graphlang write failed: '+answers[i-1])
       }
       if (ref && answers[i] !== '+' && answers[i] !== '-') throw new Error(answers[i])
       return answers[i] === '+'
@@ -139,18 +131,17 @@ async function postgresStore(pool,exchange) {
   if (await run('Init') !== 'ok') throw Error('PostgreSQL initialization failed')
   return {
     async head(key) {
-      const data = await run('Head '+address(key))
+      const data = await run('Head '+key)
       if (data !== '-') return unhex(data)
     },
     async open(h) {
-      const id = address(h)
-      const size = Number(await run('Size '+id))
-      if (!Number.isSafeInteger(size) || size < 0) throw Error('Unknown node '+id)
-      return {size,read:async i=>unhex(await run('Read '+id+' '+i))}
+      const size = Number(await run('Size '+h))
+      if (!Number.isSafeInteger(size) || size < 0) throw Error('Unknown node '+h)
+      return {size,read:async i=>unhex(await run('Read '+h+' '+i))}
     },
     async write(batch,ref) {
       for (const [h,{words}] of batch)
-        if (await run('Put'+words) !== address(h)) throw Error('PostgreSQL write failed')
+        if (await run('Put'+words) !== h) throw Error('PostgreSQL write failed')
       if (!ref) return
       const result = await run(['Publish',ref.key,ref.expected ?? '-',ref.next].join(' '))
       if (!['+','-'].includes(result)) throw Error('Invalid publication response')
@@ -161,6 +152,13 @@ async function postgresStore(pool,exchange) {
 
 const provider = Symbol('storage')
 const storage = new WeakMap()
+const reactors = new WeakMap()
+
+function versionOf(h) {
+  const match = typeof h === 'string' && /^([A-Za-z0-9]+)-([0-9]{78})$/.exec(h)
+  if (!match || BigInt(match[2]) >= 1n<<256n) throw Error('Invalid Graphlang address')
+  return match[1]
+}
 // A bulk copy is an explicit observation of an answer. Send only requested
 // descendants, in transport pages. No page size bounds graph evaluation.
 const copies = new WeakMap()
@@ -180,12 +178,13 @@ async function* pages(store,allowed,keys) {
   yield '='+page
 }
 
-async function adopt(target,from,root) {
+async function adopt(target,from,root,migrate=false) {
   const pull = copies.get(from)
   const seen = new Set(), pending = new Set([root])
   const missing = async h => {
     if (seen.has(h)) return false
     seen.add(h)
+    if (migrate) return true
     const open = storage.get(target)
     if (!open) return true
     try {
@@ -203,7 +202,7 @@ async function adopt(target,from,root) {
     for (const h of pending) {
       pending.delete(h)
       if (await missing(h)) { batch.push(h); needed.add(h) }
-      if (batch.length * 79 >= pageBytes) break
+      if (batch.length * (h.length+1) >= pageBytes) break
     }
     if (!batch.length) continue
     if (pull) await pull(batch)
@@ -216,21 +215,23 @@ async function adopt(target,from,root) {
   }
   // Install only complete subgraphs. A failed transfer cannot make an
   // incomplete parent look like an existing local node on the next attempt.
+  const translated = new Map()
   async function install(h) {
-    if (!needed.delete(h)) return
+    if (translated.has(h)) return translated.get(h)
+    if (!needed.delete(h)) return h
     const rows = []
     for await (const [v,k] of await from.store.rows(h)) {
-      await install(v)
-      await install(k)
-      rows.push([v,k])
+      rows.push([await install(v),await install(k)])
     }
-    if (await target.make(rows) !== h) throw Error('Copied node address mismatch')
+    const next = await target.make(rows)
+    if (!migrate && next !== h) throw Error('Copied node address mismatch')
+    translated.set(h,next)
+    return next
   }
-  await install(root)
-  return root
+  return install(root)
 }
 
-function persistent(io,exchange,symbol) {
+function persistent(io,exchange,symbol,address,reader) {
   const staged = new Map(), made = new Map(), saved = new Set()
   async function first(command) {
     for await (const result of exchange('store '+command)) return result
@@ -241,13 +242,13 @@ function persistent(io,exchange,symbol) {
     for (const h of flat) address(h)
     const words = flat.length ? ' '+flat.join(' ') : ''
     if (made.has(words)) return made.get(words)
-    const [id,block] = await first('block'+words)
-    const h = link(id)
+    const [h,block] = await first('block'+words)
     if (!staged.has(h)) staged.set(h,{words,children:new Set(flat),bytes:unhex(block)})
     made.set(words,h)
     return h
   }
   function open(h) {
+    address(h)
     const bytes = staged.get(h)?.bytes
     return bytes ? {size:bytes.length,read:i=>bytes.subarray(i*128,i*128+128)} : io.open(h)
   }
@@ -263,7 +264,7 @@ function persistent(io,exchange,symbol) {
     const file = await open(h)
     try {
       for await (const [i,v,k] of exchange(`store range ${h} ${file.size} ${lower} ${upper}`,{file})) {
-        const row = Object.freeze([Number(i),link(v),link(k)])
+        const row = Object.freeze([Number(i),v,k])
         if (!item) io.observed?.(h,row[1],row[2])
         seen?.push(row)
         yield row
@@ -294,21 +295,32 @@ function persistent(io,exchange,symbol) {
   }
   const store = {
     make,
-    async *rows(h) { for await (const [,v,k] of range(h,0,1n<<256n)) yield [v,k] },
-    seek(h,key) { return range(h,address(key),BigInt(key)+1n) },
+    async *rows(h) {
+      const source = reader(h)
+      if (source !== store) { yield* await source.rows(h); return }
+      for await (const [,v,k] of range(h,0,1n<<256n)) yield [v,k]
+    },
+    seek(h,key) {
+      const source = reader(h)
+      if (source !== store) return source.seek(h,key)
+      const n = address(key)
+      return range(h,n,n+1n)
+    },
     save(h) { return write([h]) },
     async head(name) {
       const key = await symbol(name), bytes = await io.head(key)
       if (bytes === undefined) return
-      const [root] = await first('decodeHead '+key+' '+hex(bytes))
-      const h = link(root)
+      const [h] = await first('decodeHead '+key+' '+hex(bytes))
       const file = await io.open(h)
       await file.close?.()
       return h
     },
     async publish(name,expected,next) {
       const key = await symbol(name)
-      const encode = async h => unhex((await first('encodeHead '+key+' '+address(h)))[0])
+      const encode = async h => {
+        address(h)
+        return unhex((await first('encodeHead '+key+' '+h))[0])
+      }
       const old = expected === undefined ? undefined : await encode(expected)
       return write([next,key],{key,expected,next,old,bytes:await encode(next)})
     },
@@ -318,7 +330,7 @@ function persistent(io,exchange,symbol) {
   return store
 }
 
-export async function load({bytes,store,postgres,name='.graphlang',endpoint,credentials,[provider]:source}={}) {
+export async function load({bytes,store,postgres,versions=new Map(),name='.graphlang',endpoint,credentials,[provider]:source}={}) {
   bytes ??= await read(new URL('./graphlang.wasm', import.meta.url))
   const {instance} = await WebAssembly.instantiate(bytes,{})
   const wasm = instance.exports
@@ -347,15 +359,13 @@ export async function load({bytes,store,postgres,name='.graphlang',endpoint,cred
     return h
   }
   async function* scan(h,key) {
-    if (key !== undefined && store.seek) {
+    if (key !== undefined) {
+      if (!store.seek) throw Error('A keyed query requires a store.seek handler')
       yield* await store.seek(h,key)
       return
     }
     let i = 0
-    for await (const [l,r] of await store.rows(h)) {
-      if (key === undefined || r === key) yield [i,l,r]
-      i++
-    }
+    for await (const [l,r] of await store.rows(h)) yield [i++,l,r]
   }
   const emptyDigest = crypto.subtle.digest('SHA-256',new Uint8Array()).then(b=>hex(new Uint8Array(b)))
   async function* exchange(request, {handlers, signal, file, sql} = {}) {
@@ -407,13 +417,29 @@ export async function load({bytes,store,postgres,name='.graphlang',endpoint,cred
   }
   const stream = (request, options) => exchange(handle(request), options)
   const first = (request, options) => firstOf(stream(request, options))
+  const dataVersion = await firstOf(exchange('dataVersion'))
+  function handler(h) {
+    const version = versionOf(h)
+    if (version === dataVersion) return graph
+    const other = versions.get(version)
+    if (!other || other.dataVersion !== version) throw Error('No handler in scope for data version '+version)
+    return other
+  }
+  const reader = h => versionOf(h) === dataVersion ? store : handler(h).store
+  function address(h) {
+    if (versionOf(h) !== dataVersion) {
+      handler(h)
+      throw Error('Migrate the foreign node before using it in a local row')
+    }
+    return BigInt(h.slice(dataVersion.length+1))
+  }
   if (postgres !== undefined) {
     if (store || source) throw Error('Multiple storage handlers')
-    store = persistent(await postgresStore(postgres,exchange),exchange,symbol)
+    store = persistent(await postgresStore(postgres,exchange),exchange,symbol,address,reader)
   }
   if (!store) {
     const io = source ?? (globalThis.process?.versions?.node ? await directory(name,exchange) : await indexed(name))
-    store = persistent(io,exchange,symbol)
+    store = persistent(io,exchange,symbol,address,reader)
   }
   const stdlib = await firstOf(exchange('stdlib'))
   const symbols = new Map()
@@ -560,6 +586,9 @@ export async function load({bytes,store,postgres,name='.graphlang',endpoint,cred
     }
     return pair(await pair(await store.make(declarations),await store.make(args)),outer)
   }
+  // Session identity is independent of the principal's local graph encoding.
+  const sessionIdentity = identity => identity
+    ? encodeURIComponent(identity.user)+'/'+encodeURIComponent(identity.device ?? '') : '-'
   async function principalFor(role,{user,device}) {
     if (typeof user !== 'string' || !user ||
         device !== undefined && (typeof device !== 'string' || !device)) throw Error('Invalid principal')
@@ -694,7 +723,7 @@ export async function load({bytes,store,postgres,name='.graphlang',endpoint,cred
         await listen(ch,id,term,env,(root,old)=>onResult(root && {store,root,lookup,query,call:invoke},old),live)
       } else {
         ch.sinks.set(id,async (root,old,token)=>onResult(root && await view(ch.send,term,root,token),old))
-        address(term)
+        handler(term)
         await ch.send([live?'listen':'query',id,term].join(' '))
       }
       signal?.throwIfAborted()
@@ -725,7 +754,7 @@ export async function load({bytes,store,postgres,name='.graphlang',endpoint,cred
     if (op === 'answer' || op === 'retract') {
       const sink = ch.sinks.get(alias)
       if (!sink) return 'stop'
-      address(root)
+      handler(root)
       const more = op === 'answer' ? await sink(root,undefined,offset) : await sink(undefined,root)
       if (more === false) ch.sinks.delete(alias)
       return more === false ? 'stop' : 'ok'
@@ -796,22 +825,25 @@ export async function load({bytes,store,postgres,name='.graphlang',endpoint,cred
       },
       head:denied,write:denied
     }
-    const result = {...await load({bytes,[provider]:io}),root}
+    const width = root.length
+    const decoder = reactors.get(handler(root))
+    if (!decoder) throw Error('Missing remote reader for '+versionOf(root))
+    const result = {...await load({bytes:decoder,[provider]:io}),root}
     copies.set(result,async keys=>{
       let request = 'pull '+token+' '+keys.join(' ')
       let rows = [], index = 0
       for (;;) {
         const page = await send(request)
-        if (!/^[+=][.0-9]*$/.test(page)) return denied()
+        if (!/^[+=]/.test(page)) return denied()
         for (let i=1;i<page.length;) {
           if (page[i]==='.') {
             if (await result.store.make(rows) !== keys[index++]) throw Error('Invalid answer address')
             rows = []
             i++
           } else {
-            if (page.length-i < 156) throw Error('Incomplete answer row')
-            rows.push([page.slice(i,i+78),page.slice(i+78,i+156)])
-            i += 156
+            if (page.length-i < 2*width) throw Error('Incomplete answer row')
+            rows.push([page.slice(i,i+width),page.slice(i+width,i+2*width)])
+            i += 2*width
           }
         }
         if (page.startsWith('=')) break
@@ -847,7 +879,7 @@ export async function load({bytes,store,postgres,name='.graphlang',endpoint,cred
     const update = updates.then(async()=>{
       const key = await symbol(id)
       if (library) {
-        const peer = await named({stdlib:await text(library),principal})
+        const peer = await named({stdlib:await text(library),dataVersion:await text(versionOf(library)),principal})
         peers = await invoke('bind',{scope:peers,binding:await store.make([[peer,key]])})
       } else {
         const peer = await lookup(peers,id)
@@ -895,7 +927,7 @@ export async function load({bytes,store,postgres,name='.graphlang',endpoint,cred
           await presence(ch.id,ch.library,principal)
           if (!tickets.has(ticket)) return denied()
           joined(ch,identity)
-          return res.end(principal ?? '-')
+          return res.end(sessionIdentity(identity))
         }
         if (!ch.joined || principal !== ch.principal) return revoke()
         if (message.startsWith('receive ')) {
@@ -918,9 +950,10 @@ export async function load({bytes,store,postgres,name='.graphlang',endpoint,cred
       } catch { res.writeHead(403).end() }
       return
     }
-    const library = new URL(req.url,'http://localhost').searchParams.get('stdlib')
-    if (req.method !== 'GET' || req.headers.accept !== 'text/event-stream' ||
-        !/^[0-9]{78}$/.test(library) || BigInt(library) >= 1n<<256n) {
+    const params = new URL(req.url,'http://localhost').searchParams
+    const library = params.get('stdlib')
+    try { versionOf(library) } catch { return res.writeHead(400).end() }
+    if (req.method !== 'GET' || req.headers.accept !== 'text/event-stream') {
       res.writeHead(400).end()
       return
     }
@@ -994,8 +1027,9 @@ export async function load({bytes,store,postgres,name='.graphlang',endpoint,cred
           return
         }
         const [ticket,library] = args
+        try { versionOf(library) } catch { return suspend() }
         if (op !== 'hello' || session || !/^[0-9a-f-]{36}$/.test(id) ||
-            !/^[0-9a-f-]{36}$/.test(ticket) || !/^[0-9]{78}$/.test(library)) return
+            !/^[0-9a-f-]{36}$/.test(ticket)) return
         const ch = session = {id,demands:new Map(),sinks:new Map()}
         try {
           const identity = await credentials?.()
@@ -1013,8 +1047,7 @@ export async function load({bytes,store,postgres,name='.graphlang',endpoint,cred
             if (!response.ok || session !== ch) return denied()
             return response.text()
           }
-          const client = identity && await principalFor('client',identity)
-          if (await send('join') !== (client ?? '-')) return denied()
+          if (await send('join') !== sessionIdentity(identity)) return denied()
           const principal = identity && await principalFor('server',identity)
           const key = await symbol(id)
           if (session !== ch) return
@@ -1053,6 +1086,10 @@ export async function load({bytes,store,postgres,name='.graphlang',endpoint,cred
     suspend()
     store.close?.()
   }
-  return {store,stdlib,empty,adopt:(from,root)=>adopt(store,from,root),reference,register,onPeer,connected,reconnect,frame,clause,rewrite,depend,close,peers:async()=>{await updates;return peers},text,symbol,lookup,bind,named,evaluate,query,call:invoke,capability,
+  const graph = {store,stdlib,dataVersion,versionOf,handler,
+    migrate:(root,from=handler(root))=>adopt(store,from,root,true),
+    empty,adopt:(from,root)=>adopt(store,from,root),reference,register,onPeer,connected,reconnect,frame,clause,rewrite,depend,close,peers:async()=>{await updates;return peers},text,symbol,lookup,bind,named,evaluate,query,call:invoke,capability,
     index,record,at,apply,stream,first,resolve}
+  reactors.set(graph,bytes)
+  return graph
 }

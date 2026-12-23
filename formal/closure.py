@@ -50,7 +50,7 @@ def tree(keys):
     return visit(0,len(keys))
 
 def unpack_pages(records):
-    if not records or records[len(records)//2][:8] != b'GLBYTE01':
+    if not records or records[len(records)//2][:8] != b'GLBYTE02':
         return [r[:64] for r in records]
     header = records[len(records)//2][:16]
     n = int.from_bytes(header[8:], 'big')
@@ -68,7 +68,7 @@ def unpack_pages(records):
         row = records[start+count//2]
         if count == 1:
             for k,b in zip(keys[lo:hi],row[16:]):
-                yield k+tree(sorted(indices[i]+indices[1] for i in range(8) if b & (1<<i)))
+                yield k+tree(sorted(indices[i]+indices[(b>>i)&1] for i in range(8)))
         else:
             yield from visit(lo,mid,start,count//2)
             yield keys[mid][:16]+row[16:64]
@@ -111,18 +111,25 @@ def sync_stdlib(directory):
     from urllib.request import urlopen
     from urllib.error import URLError
     import configparser, tempfile
+    version = Path(__file__).with_name('data.version').read_bytes().strip()
+    if not version or not version.isalnum():
+        raise ValueError('invalid graph data version')
     base = Path(directory)
     raw = (base / 'stdlib.conf').read_bytes()
     config = configparser.ConfigParser(interpolation=None)
     config.read_string(raw.decode())
     members = list(config['peers'].values())
-    key = int(config['stdlib']['branch']).to_bytes(32, 'big')
+    tag = version.decode() + '-'
+    branch = config['stdlib']['branch']
+    if not branch.startswith(tag) or len(branch) != len(tag)+78 or not branch[len(tag):].isdigit():
+        raise ValueError('incompatible stdlib branch')
+    key = int(branch[len(tag):]).to_bytes(32, 'big')
     if not members or len(set(members)) != len(members):
         raise ValueError('expected distinct stdlib group members')
     build = base / '.lake'
     build.mkdir(exist_ok=True)
     target = build / 'stdlib.rows'
-    cache = build / ('stdlib-' + sha256(raw).hexdigest())
+    cache = build / ('stdlib-' + sha256(version + raw).hexdigest())
     def read(peer, name):
         if peer.startswith('https://'):
             r = urlopen(peer.rstrip('/') + '/' + name, timeout=5)
@@ -134,13 +141,14 @@ def sync_stdlib(directory):
             raise ValueError('use a local store directory or HTTPS')
         return (base / peer / name).open('rb')
     def address(data):
-        return str(int.from_bytes(data, 'big'))
+        return tag + str(int.from_bytes(data, 'big')).zfill(78)
     def head(peer):
         with read(peer, 'ref-' + address(key)) as f:
-            data = f.read(97)
-        if len(data) != 96 or data[:32] != key or sha256(data[:64]).digest() != data[64:]:
+            data = f.read(len(version) + 97)
+        if (len(data) != len(version) + 96 or not data.startswith(version + key)
+                or sha256(data[:-32]).digest() != data[-32:]):
             raise ValueError('invalid stdlib reference')
-        return data[32:64]
+        return data[-64:-32]
     def fetch(root):
         indices, lines = {}, []
         def visit(h):

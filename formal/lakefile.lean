@@ -2,7 +2,7 @@ import Lake
 open Lake DSL System
 
 package graphlang where
-  version := v!"0.1.0"
+  version := v!"0.2.0"
   moreLinkArgs := if System.Platform.isOSX then #[] else #["-lcrypto"]
 
 target shim.o pkg : FilePath := do
@@ -21,8 +21,10 @@ target stdlibRows pkg : FilePath := do
   logInfo output.stdout.trimAscii.toString
   inputTextFile (pkg.dir / ".lake" / "stdlib.rows")
 
+target dataVersion pkg : FilePath := inputTextFile (pkg.dir / "data.version")
+
 lean_lib Graphlang where
-  needs := #[`@/stdlibRows]
+  needs := #[`@/stdlibRows, `@/dataVersion]
   precompileModules := true
 lean_lib GraphlangWasm
 @[default_target] lean_exe graphlang where
