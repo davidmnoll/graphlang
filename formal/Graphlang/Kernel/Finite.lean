@@ -540,12 +540,22 @@ abbrev FScopePath := List FScopeStep
 def fResolveAct (stack : List FScopePath) (d : Nat) : FScopePath :=
   (stack[d]?).getD []
 
-structure FHitEvent where
+structure Hit (N : Type) where
   actPath : FScopePath
-  env     : FNode
-  slot    : FNode
+  env     : N
+  slot    : N
   rowIdx  : Nat
   deriving DecidableEq
+
+abbrev FHitEvent := Hit FNode
+
+/-- Evidence for selecting one row, shared by point lookups and scans. -/
+def rowHit {N : Type} (stack : List FScopePath) (env x : N) (i : Nat)
+    (decoded : Option (Nat × N)) : Hit N :=
+  let key := match decoded with
+    | some (d,slot) => (fResolveAct stack d,slot)
+    | none => (stack.headD [],x)
+  ⟨key.1,env,key.2,i⟩
 
 /-- Exact executable list of `FHitEvent`s extracted from an `FStep` at `(pfx, stack)`:
     - Descending into a scope frame row `(l, scopeKey)` pushes `pfx ++ [rowL k]` onto `stack`!
@@ -555,11 +565,7 @@ structure FHitEvent where
 def fstepEvents (pfx : FScopePath) (stack : List FScopePath) :
     {env x out : FNode} → FStep env x out → List FHitEvent
   | env, x, _, .hit i _ =>
-      let key : FScopePath × FNode :=
-        match decodeVarSlot x with
-        | some (d, slot) => (fResolveAct stack d, slot)
-        | none           => (stack.headD [], x)
-      [⟨key.1, env, key.2, i.val⟩]
+      [rowHit stack env x i.val (decodeVarSlot x)]
   | _, _, _, .id _ _ => []
   | _, _, _, .chain i _ s₁ s₂ =>
       let p₁ := pfx ++ [.chainProj i.val]
@@ -627,7 +633,7 @@ abbrev BudgetPolicy := FNode → FNode → Option Nat
 
 def noBudget : BudgetPolicy := fun _ _ => none
 
-def countEnvSlot (evs : List FHitEvent) (e slot : FNode) : Nat :=
+def countEnvSlot {N : Type} [BEq N] (evs : List (Hit N)) (e slot : N) : Nat :=
   (evs.filter fun ev => ev.env == e && ev.slot == slot).length
 
 /-- Decidable resource budget check on an event list. -/
@@ -762,7 +768,7 @@ theorem enumFin_complete {α : Type} : ∀ (xs : List α) (i : Fin xs.length),
       List.mem_cons_of_mem _ (List.mem_map.mpr
         ⟨⟨⟨k, Nat.lt_of_succ_lt_succ hlt⟩, trivial⟩, enumFin_complete tl _, rfl⟩)
 
-private def fnodeSize : FNode → Nat
+def fnodeSize : FNode → Nat
   | .mk rl => frowListSize rl + 1
 where
   frowListSize : FRowList → Nat
@@ -789,10 +795,11 @@ private theorem fnodeSize_getElem_lt (x : FNode) (k : Fin (fRows x).length) :
 /-- Pure-data witness record emitted by the executable evaluator: `(out, events)`.
     Carries ZERO proof terms (so Lean kernel `decide` and Rust execute identically in milliseconds!),
     while being proven **100% SOUND AND COMPLETE** against proof-bearing `FStep` / `FReach`! -/
-abbrev TraceOut := FNode × List FHitEvent
+abbrev Trace (N : Type) := N × List (Hit N)
+abbrev TraceOut := Trace FNode
 
 /-- Helper: index-enumerate rows `[(0, r₀), (1, r₁), ...]` without proof overhead. -/
-def enumRows (idx : Nat) : List (FNode × FNode) → List (Nat × FNode × FNode)
+def enumRows {N : Type} (idx : Nat) : List (N × N) → List (Nat × N × N)
   | []            => []
   | (l, r) :: rest => (idx, l, r) :: enumRows (idx + 1) rest
 
@@ -824,57 +831,177 @@ private theorem mem_enumRows_iff (idx : Nat) (xs : List (FNode × FNode)) (i : N
         refine ⟨⟨hge', hlt'⟩, ?_⟩
         simpa [hsub] using hget
 
-/-- Pure-data `hit` and `id` transitions at `(pfx, stack)`. -/
-def evalHitIdData (_pfx : FScopePath) (stack : List FScopePath) (env x : FNode) : List TraceOut :=
-  (enumRows 0 (fRows env)).flatMap fun (i, l, r) =>
-    let hits : List TraceOut :=
-      if r == x then
-        let key : FScopePath × FNode :=
-          match decodeVarSlot x with
-          | some (d, slot) => (fResolveAct stack d, slot)
-          | none           => (stack.headD [], x)
-        [(l, [⟨key.1, env, key.2, i⟩])]
-      else []
-    let ids : List TraceOut :=
-      if l == fZero && r == fZero then [(x, [])] else []
-    hits ++ ids
+/-- The same derivation code can be collected or consumed on demand.
+    The second alternative stays suspended until the first is exhausted. -/
+structure Search (α : Type) (N : Type := FNode) where
+  zero : N
+  boundary : N
+  slot : Bool → N → (Option (Nat × N) → α) → α
+  rebuild : α → N → Nat → (N → N × N) → α
+  emit : List (Trace N) → α
+  rows : N → Option (N × N) → ((Nat × N × N) → α) → α
+  both : α → (Unit → α) → α
+  bind : α → ((Trace N) → α) → α
+  map : α → ((Trace N) → (Trace N)) → α
 
-/-- Pure-data `chain` transitions using `subEval` for strictly smaller `chain` depth. -/
-def evalChainData
-    (subEval : FScopePath → List FScopePath → FNode → FNode → List TraceOut)
-    (pfx : FScopePath) (stack : List FScopePath) (env x : FNode) : List TraceOut :=
-  (enumRows 0 (fRows env)).flatMap fun (i, head, proj) =>
+def collect : Search (List TraceOut) :=
+  ⟨fZero, scopeKey, fun _ n k => k (decodeVarSlot n),
+    fun xs x i f => xs.map (fun (n,evs) => (ofFRows ((fRows x).set i (f n)),evs)),
+    id, fun x _ f => (enumRows 0 (fRows x)).flatMap f, fun a b => a ++ b (), fun xs f => xs.flatMap f, fun xs f => xs.map f⟩
+
+abbrev Pull (β : Type) (N : Type := FNode) := (Trace N → (Unit → β) → β) → (Unit → β) → β
+
+def pullWith {N β : Type} (zero boundary : N)
+    (scan : N → Option (N × N) → ((Nat × N × N) → Pull β N) → Pull β N)
+    (decode : Bool → N → (Option (Nat × N) → β) → β)
+    (make : N → Nat → N × N → (N → β) → β) : Search (Pull β N) N where
+  zero := zero
+  boundary := boundary
+  slot hit n k yield done := decode hit n fun d => k d yield done
+  rebuild xs x i f yield := xs (fun (n,evs) rest => make x i (f n) fun v => yield (v,evs) rest)
+  emit xs yield done := xs.foldr (fun x rest _ => yield x rest) done ()
+  rows := scan
+  both xs ys yield done := xs yield (fun _ => ys () yield done)
+  bind xs f yield done := xs (fun x rest => f x yield rest) done
+  map xs f yield done := xs (fun x rest => yield (f x) rest) done
+
+def pull (β : Type) : Search (Pull β) :=
+  pullWith fZero scopeKey
+    (fun n _ f yield done => (enumRows 0 (fRows n)).foldr (fun x rest _ => f x yield rest) done ())
+    (fun _ n k => k (decodeVarSlot n)) (fun n i r k => k (ofFRows ((fRows n).set i r)))
+
+variable {α : Type}
+
+section
+variable {N : Type} [BEq N]
+
+def Search.direct (ops : Search α N) (_pfx : FScopePath) (stack : List FScopePath) (env x : N) : α :=
+  ops.rows env (some (x,ops.zero)) fun (i, l, r) =>
+    ops.slot (r == x) x fun decoded =>
+    let hits : List (Trace N) :=
+      if r == x then
+        [(l, [rowHit stack env x i decoded])]
+      else []
+    let ids : List (Trace N) :=
+      if l == ops.zero && r == ops.zero then [(x, [])] else []
+    ops.emit (hits ++ ids)
+
+abbrev Visit (α : Type) (N : Type := FNode) := FScopePath → List FScopePath → N → N → α
+
+def Search.chain (ops : Search α N) (subEval : Visit α N)
+    (pfx : FScopePath) (stack : List FScopePath) (env x : N) : α :=
+  ops.rows env none fun (i, head, proj) =>
     let p₁ := pfx ++ [.chainProj i]
     let p₂ := pfx ++ [.chainHead i]
-    (subEval p₁ (p₁ :: stack) proj x).flatMap fun (v, evs₁) =>
-      (subEval p₂ (p₂ :: stack) head v).map fun (out, evs₂) =>
+    ops.bind (subEval p₁ (p₁ :: stack) proj x) fun (v, evs₁) =>
+      ops.map (subEval p₂ (p₂ :: stack) head v) fun (out, evs₂) =>
         (out, evs₁ ++ evs₂)
 
-/-- Pure-data structural sub-row descent (`rowLeft` & `rowRight`), 100% structurally recursive on `sf`. -/
-def evalStepSubData
-    (stepEnv : FScopePath → List FScopePath → FNode → FNode → List TraceOut)
-    (env : FNode) : Nat → FScopePath → List FScopePath → FNode → List TraceOut
-  | 0,      pfx, stack, x => stepEnv pfx stack env x
-  | sf + 1, pfx, stack, x =>
-      let rows := fRows x
-      stepEnv pfx stack env x ++
-      (enumRows 0 rows).flatMap fun (k, l, r) =>
-        let pL := pfx ++ [.rowL k]
-        let stackL := if r == scopeKey then pL :: stack else stack
-        let lefts := (evalStepSubData stepEnv env sf pL stackL l).map fun (l', evs) =>
-          (ofFRows (rows.set k (l', r)), evs)
-        let rights := (evalStepSubData stepEnv env sf (pfx ++ [.rowR k]) stack r).map fun (r', evs) =>
-          (ofFRows (rows.set k (l, r')), evs)
-        lefts ++ rights
+def Search.below (ops : Search α N)
+    (descend : FScopePath → List FScopePath → N → α)
+    (pfx : FScopePath) (stack : List FScopePath) (x : N) : α :=
+    ops.rows x none fun (k, l, r) =>
+      let pL := pfx ++ [.rowL k]
+      let stackL := if r == ops.boundary then pL :: stack else stack
+      ops.both (ops.rebuild (descend pL stackL l) x k fun l' => (l', r)) fun _ =>
+          ops.rebuild (descend (pfx ++ [.rowR k]) stack r) x k fun r' => (l, r')
 
-/-- **Fast Pure-Data 1-Step Evaluator (`evalStepData`):**
-    100% structurally recursive, zero proof overhead, mirrors Rust 1-to-1! -/
-def evalStepData : Nat → FScopePath → List FScopePath → FNode → FNode → List TraceOut
-  | 0,     pfx, stack, env, x => evalStepSubData evalHitIdData env (fnodeSize x) pfx stack x
+end
+
+def Search.sub (ops : Search α) (stepEnv : Visit α)
+    (env : FNode) : Nat → FScopePath → List FScopePath → FNode → α
+  | 0, pfx, stack, x => stepEnv pfx stack env x
+  | sf + 1, pfx, stack, x =>
+      ops.both (stepEnv pfx stack env x) fun _ =>
+        ops.below (ops.sub stepEnv env sf) pfx stack x
+
+def Search.step (ops : Search α) : Nat → Visit α
+  | 0, pfx, stack, env, x => ops.sub ops.direct env (fnodeSize x) pfx stack x
   | d + 1, pfx, stack, env, x =>
-      evalStepSubData
-        (fun p st e y => evalHitIdData p st e y ++ evalChainData (evalStepData d) p st e y)
+      ops.sub (fun p st e y =>
+        ops.both (ops.direct p st e y) fun _ => ops.chain (ops.step d) p st e y)
         env (fnodeSize x) pfx stack x
+
+abbrev evalHitIdData := collect.direct
+abbrev evalChainData := collect.chain
+abbrev evalStepSubData := collect.sub
+abbrev evalStepData := collect.step
+
+
+
+/- Demand changes only when a derivation is inspected. Even the order and
+    repeated witnesses agree with the list used in the FStep proofs. -/
+section
+variable {β : Type}
+private theorem pull_rows (xs : FNode) (keys : Option (FNode × FNode)) (f g)
+    (h : ∀ x, f x = (pull β).emit (g x)) :
+    (pull β).rows xs keys f = (pull β).emit (collect.rows xs keys g) := by
+  rw [show f = fun x => (pull β).emit (g x) from funext h]
+  funext k done
+  simp only [pull, pullWith, collect, List.foldr_flatMap]
+
+private theorem pull_both (x y a b)
+    (hx : x = (pull β).emit a) (hy : y () = (pull β).emit (b ())) :
+    (pull β).both x y = (pull β).emit (collect.both a b) := by
+  subst x
+  funext k done
+  simp only [pull, pullWith] at hy
+  simp only [pull, pullWith, collect, hy, List.foldr_append]
+
+private theorem pull_bind (xs f g) (h : ∀ x, f x = (pull β).emit (g x)) :
+    (pull β).bind ((pull β).emit xs) f = (pull β).emit (collect.bind xs g) := by
+  rw [show f = fun x => (pull β).emit (g x) from funext h]
+  funext k done
+  simp only [pull, pullWith, collect, List.foldr_flatMap]
+
+private theorem pull_map (xs f) :
+    (pull β).map ((pull β).emit xs) f = (pull β).emit (collect.map xs f) := by
+  funext k done
+  simp only [pull, pullWith, collect, List.foldr_map]
+
+private theorem pull_rebuild (xs x i f) :
+    (pull β).rebuild ((pull β).emit xs) x i f = (pull β).emit (collect.rebuild xs x i f) := by
+  funext k done
+  simp only [pull, pullWith, collect, List.foldr_map]
+
+private theorem pull_direct (p st e t) :
+    (pull β).direct p st e t = (pull β).emit (collect.direct p st e t) := by
+  unfold Search.direct
+  apply pull_rows
+  rintro ⟨_,_,_⟩
+  rfl
+
+private theorem pull_sub (f g) (h : ∀ p st e t, f p st e t = (pull β).emit (g p st e t))
+    (e d p st t) :
+    (pull β).sub f e d p st t = (pull β).emit (collect.sub g e d p st t) := by
+  induction d generalizing p st t with
+  | zero => exact h p st e t
+  | succ d ih =>
+    simp only [Search.sub, Search.below]
+    apply pull_both _ _ _ _ (h p st e t)
+    apply pull_rows
+    rintro ⟨_,_,_⟩
+    apply pull_both <;> simp only [ih, pull_rebuild] <;> rfl
+
+theorem pull_step (d p st e t) :
+    (pull β).step d p st e t = (pull β).emit (evalStepData d p st e t) := by
+  induction d generalizing p st e t with
+  | zero => exact pull_sub _ _ pull_direct _ _ _ _ _
+  | succ d ih =>
+    simp only [evalStepData, Search.step]
+    apply pull_sub
+    intro p st e t
+    apply pull_both _ _ _ _ (pull_direct p st e t)
+    unfold Search.chain
+    apply pull_rows
+    rintro ⟨_,_,_⟩
+    simp only [evalStepData] at ih
+    dsimp only
+    rw [ih]
+    apply pull_bind
+    rintro ⟨_,_⟩
+    simp only [ih, pull_map]
+end
 
 private theorem evalHitIdData_iff (pfx : FScopePath) (stack : List FScopePath) (env x : FNode) (w : TraceOut) :
     w ∈ evalHitIdData pfx stack env x ↔
@@ -882,7 +1009,7 @@ private theorem evalHitIdData_iff (pfx : FScopePath) (stack : List FScopePath) (
         w.2 = fstepEvents pfx stack (FStep.hit i h)) ∨
     (∃ (i : Fin (fRows env).length) (h : (fRows env)[i] = (fZero, fZero)),
         w = (x, fstepEvents pfx stack (FStep.id (x := x) i h))) := by
-  unfold evalHitIdData
+  simp only [evalHitIdData, Search.direct, collect, id]
   rw [List.mem_flatMap]
   constructor
   · rintro ⟨⟨i, l, r⟩, hmem, hw⟩
@@ -896,7 +1023,9 @@ private theorem evalHitIdData_iff (pfx : FScopePath) (stack : List FScopePath) (
       · simp only [hrx, ↓reduceIte, List.mem_singleton] at hhit
         have hrx' : r = x := beq_iff_eq.mp hrx
         subst hrx'; subst hhit
-        exact ⟨fi, hget, rfl⟩
+        refine ⟨fi,hget,?_⟩
+        simp only [fstepEvents]
+        cases decodeVarSlot r <;> rfl
       · simp [hrx] at hhit
     · right
       by_cases hz : (l == fZero && r == fZero) = true
@@ -910,7 +1039,7 @@ private theorem evalHitIdData_iff (pfx : FScopePath) (stack : List FScopePath) (
       apply List.mem_append_left
       rcases w with ⟨out, evs⟩
       dsimp only at hevs; rw [hevs]
-      simp [fstepEvents]
+      cases hdec : decodeVarSlot x <;> simp [fstepEvents,hdec]
     · refine ⟨(i.val, fZero, fZero), (mem_enumRows_iff 0 _ _ _ _).mpr ⟨⟨Nat.zero_le _, i.isLt⟩, h⟩, ?_⟩
       apply List.mem_append_right
       rw [hw]
@@ -926,7 +1055,7 @@ private theorem evalStepSubData_sound
       ∃ s : FStep env x w.1, fstepEvents pfx stack s = w.2
   | 0, pfx, stack, x, w, hw => hEnvSound pfx stack env x w hw
   | sf + 1, pfx, stack, x, w, hw => by
-      simp only [evalStepSubData, List.mem_append] at hw
+      simp only [evalStepSubData, Search.sub, Search.below, collect, List.mem_append] at hw
       rcases hw with htop | hsub
       · exact hEnvSound pfx stack env x w htop
       · rw [List.mem_flatMap] at hsub
@@ -963,7 +1092,7 @@ theorem evalStepData_sound :
         · rcases (evalHitIdData_iff p st e y w').mp hhi with ⟨i, hi, he⟩ | ⟨i, hi, he⟩
           · exact ⟨FStep.hit i hi, he.symm⟩
           · subst he; exact ⟨FStep.id i hi, rfl⟩
-        · unfold evalChainData at hch
+        · simp only [Search.chain, collect] at hch
           rw [List.mem_flatMap] at hch
           rcases hch with ⟨⟨i, head, proj⟩, hmem, h1⟩
           rw [mem_enumRows_iff] at hmem
@@ -1016,7 +1145,7 @@ private theorem evalStepData_complete_go :
         have hd2 : fstepDepth s₂ ≤ d' := by simp [fstepDepth] at hd; omega
         apply evalStepSubData_env_mem
         apply List.mem_append_right
-        unfold evalChainData
+        simp only [evalChainData, Search.chain, collect]
         rw [List.mem_flatMap]
         refine ⟨(i.val, head, proj), (mem_enumRows_iff 0 _ _ _ _).mpr ⟨⟨Nat.zero_le _, i.isLt⟩, h⟩, ?_⟩
         rw [List.mem_flatMap]
@@ -1033,7 +1162,7 @@ private theorem evalStepData_complete_go :
       cases sf with
       | zero => omega
       | succ sf' =>
-        simp only [evalStepSubData]
+        simp only [evalStepSubData, Search.sub, Search.below, collect]
         apply List.mem_append_right
         rw [List.mem_flatMap]
         refine ⟨(k.val, l, r), (mem_enumRows_iff 0 _ _ _ _).mpr ⟨⟨Nat.zero_le _, k.isLt⟩, h⟩, ?_⟩
@@ -1045,13 +1174,13 @@ private theorem evalStepData_complete_go :
         have ih := evalStepData_complete_go s d sf' (pfx ++ [.rowL k.val])
           (if r = scopeKey then (pfx ++ [.rowL k.val]) :: stack else stack) hd (by omega)
         refine ⟨(_, fstepEvents _ _ s), ?_, rfl⟩
-        simpa [beq_iff_eq] using ih
+        simpa [beq_iff_eq] using! ih
   | env, body, _, .rowRight (l := l) (r := r) k h s, d, sf, pfx, stack, hd, hsf => by
       have hlt := (fnodeSize_getElem_lt body k).2
       cases sf with
       | zero => omega
       | succ sf' =>
-        simp only [evalStepSubData]
+        simp only [evalStepSubData, Search.sub, Search.below, collect]
         apply List.mem_append_right
         rw [List.mem_flatMap]
         refine ⟨(k.val, l, r), (mem_enumRows_iff 0 _ _ _ _).mpr ⟨⟨Nat.zero_le _, k.isLt⟩, h⟩, ?_⟩
@@ -1069,6 +1198,30 @@ theorem evalStepData_complete {env x out : FNode} (s : FStep env x out) (d : Nat
     (pfx : FScopePath) (stack : List FScopePath) (hd : fstepDepth s ≤ d) :
     (out, fstepEvents pfx stack s) ∈ evalStepData d pfx stack env x := by
   cases d <;> exact evalStepData_complete_go s _ (fnodeSize x) pfx stack hd (Nat.le_refl _)
+
+/-- Only chain increases derivation depth, and its two environments are
+strict subnodes. A finite workspace therefore needs no caller-supplied fuel. -/
+theorem fstepDepth_le_size {env x out : FNode} (s : FStep env x out) :
+    fstepDepth s ≤ fnodeSize env := by
+  induction s with
+  | hit | id => exact Nat.zero_le _
+  | rowLeft _ _ _ ih | rowRight _ _ _ ih => exact ih
+  | @chain env head proj x v out i h _ _ left right =>
+    have smaller := fnodeSize_getElem_lt env i
+    rw [h] at smaller
+    change fnodeSize head < fnodeSize env ∧ fnodeSize proj < fnodeSize env at smaller
+    simp only [fstepDepth]
+    omega
+
+def steps (env x : FNode) : List TraceOut :=
+  evalStepData (fnodeSize env) [] [] env x
+
+theorem mem_steps_iff {env x out : FNode} {events : List FHitEvent} :
+    (out, events) ∈ steps env x ↔ ∃ s : FStep env x out, fstepEvents [] [] s = events := by
+  constructor
+  · exact evalStepData_sound _ _ _ _ _ _
+  · rintro ⟨s,rfl⟩
+    exact evalStepData_complete s _ _ _ (fstepDepth_le_size s)
 
 /-- **Witness-Preserving Multi-Step Evaluator (`evalReachData`):**
     Enumerates ALL `(out, freachEvents [] [] r)` pairs up to `(d, fuel)` WITHOUT early output dedup! -/
@@ -1399,7 +1552,7 @@ theorem embedStep_events_exact {env₁ env₂ : FNode}
       fstepEvents pfx stack (embedStep ι hι s) =
       (fstepEvents pfx stack s).map (mapEventEnv env₁ env₂ ι)
   | pfx, stack, _, _, .hit i _, _ => by
-      simp [embedStep, fstepEvents, mapEventEnv, i.isLt]
+      simp [embedStep, fstepEvents, rowHit, mapEventEnv, i.isLt]
   | _, _, _, _, .id _ _, _ => by
       simp [embedStep, fstepEvents]
   | _, _, _, _, .chain _ _ _ _, hflat => by
@@ -2461,10 +2614,7 @@ def evalStepMode : EvalMode → FScopePath → List FScopePath → FNode → FNo
   | .opaqueLookup, _pfx, stack, env, x =>
     ((fRows env).zipIdx).filterMap fun ((l, r), i) =>
       if r == x then
-        let (act, slot) := match decodeVarSlot x with
-          | some (d, s) => (fResolveAct stack d, s)
-          | none        => (stack.headD [], x)
-        some (l, [⟨act, env, slot, i⟩])
+        some (l, [rowHit stack env x i (decodeVarSlot x)])
       else none
   | .structural, pfx, stack, env, x =>
     evalStepData 0 pfx stack env x
@@ -2476,10 +2626,7 @@ private theorem filterMap_zipIdx_fst {α : Type} [DecidableEq α]
     (rel : List (α × α)) (q : α) (env : FNode) (stack : List FScopePath) (idx : Nat) :
     ((rel.map fun (v, k) => (enc v, enc k)).zipIdx idx |>.filterMap fun ((l, r), i) =>
       if r == enc q then
-        let (act, slot) := match decodeVarSlot (enc q) with
-          | some (d, s) => (fResolveAct stack d, s)
-          | none        => (stack.headD [], enc q)
-        some (l, [(⟨act, env, slot, i⟩ : FHitEvent)])
+        some (l, [rowHit stack env (enc q) i (decodeVarSlot (enc q))])
       else none).map Prod.fst =
     rel.filterMap (fun (v, k) => if k == q then some (enc v) else none) := by
   induction rel generalizing idx with
@@ -2651,7 +2798,7 @@ private theorem evalStepSubData_mono
       w ∈ evalStepSubData f₂ env sf pfx stack x
   | 0, pfx, stack, x, w, hw => hmono pfx stack env x w hw
   | sf + 1, pfx, stack, x, w, hw => by
-    simp only [evalStepSubData, List.mem_append] at hw ⊢
+    simp only [evalStepSubData, Search.sub, Search.below, collect, List.mem_append] at hw ⊢
     rcases hw with htop | hsub
     · exact .inl (hmono pfx stack env x w htop)
     · right

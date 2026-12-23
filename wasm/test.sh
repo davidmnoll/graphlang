@@ -1,8 +1,483 @@
 #!/bin/bash
-# Checks the WebAssembly evaluator against the native one. Run wasm/build.sh first.
 set -euo pipefail
-HERE=$(cd "$(dirname "$0")" && pwd)
-expected=$(mktemp)
-trap 'rm -f "$expected"' EXIT
-(cd "$HERE/../server" && lake env lean --run "$HERE/tests/Native.lean" "$HERE/tests/cases.jsonl") > "$expected"
-node "$HERE/tests/test_wasm.mjs" "$expected"
+cd "$(dirname "$0")"
+node tests/test_wasm.mjs
+"${WASMTIME_PYTHON:-python3}" - <<'PY'
+import configparser, os, shutil, subprocess, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+exe = Path('../formal/.lake/build/bin/graphlang').resolve()
+with tempfile.TemporaryDirectory() as cwd:
+    tmp = Path(cwd)
+    store = tmp/'.graphlang'
+    cli = subprocess.Popen([exe],cwd=cwd,text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+    def raw(*args):
+        print(*args,file=cli.stdin,flush=True)
+        out = []
+        for line in cli.stdout:
+            if line == '.\n': return out
+            out.append(line.strip())
+        raise AssertionError(('CLI exited',args))
+    def run(*args):
+        out = raw(*args)
+        assert not any(l.startswith('error ') for l in out), (args,out)
+        return out
+    def single(*args):
+        [x] = run(*args)
+        return x
+    def make(*rows):
+        return single('make',*(w for row in rows for w in row))
+    def rows(h):
+        return [tuple(p.split()) for p in run('rows',h)]
+    z = make()
+    u = make((z,z))
+    ix = [z,u]
+    def index(n):
+        while len(ix)<=n: ix.append(make((z,ix[-1])))
+        return ix[n]
+    def record(*values):
+        return make(*[(v,index(i)) for i,v in enumerate(values)])
+    def at(h,n):
+        return single('lookup',h,index(n))
+    from functools import cache
+    @cache
+    def symbol(name): return single('symbol',name)
+    def named(**fields): return make(*[(v,symbol(k)) for k,v in fields.items()])
+    def app(name,h): return single('apply',lib,name,h)
+    def result(name,h): return at(single('run',app(name,h)),0)
+    assert single('put','-;0:0')==u
+    assert raw('put','-;0:9')[0].startswith('error')
+    assert raw('rows','../lock')[0].startswith('error')
+    assert raw('prefix',u,'nothex')[0].startswith('error')
+    assert raw('make',z)[0].startswith('error')
+    root = make((u,z),(z,u))
+    assert make((z,u),(u,z),(z,u))==root
+    assert single('put',single('get',root))==root
+    assert raw('rows',str(2**256))[0].startswith('error')
+    config = configparser.ConfigParser()
+    config.read('../formal/stdlib.conf')
+    lib = single('stdlib')
+    assert lib==config['stdlib']['bootstrap']
+    # The same slot is shadowed by an inner frame. The left node refers
+    # to both declarations, so neither a missing nor an ambiguous argument fits.
+    def pair(a,b): return make((a,b))
+    slot,ty = symbol('user'),symbol('identity')
+    alice,bob = symbol('alice'),symbol('bob')
+    def frame(args,outer=z,t=ty): return pair(pair(pair(t,slot),args),outer)
+    outer = frame(pair(alice,slot))
+    here,there = pair(z,slot),pair(u,slot)
+    left = make((ty,here),(ty,there))
+    bound = make((bob,here),(alice,there))
+    clause = pair(left,pair(root,bound))
+    def contextual(env):
+        return app('instantiate',named(scope=pair(clause,slot),term=slot,context=env))
+    scopedHit = contextual(frame(pair(bob,slot),outer))
+    assert at(at(single('run',scopedHit),0),0)==root
+    ambiguous = contextual(frame(make((alice,slot),(bob,slot)),outer))
+    assert not run('run',ambiguous)
+    for env in [outer,frame(z,outer),frame(pair(alice,slot),outer),frame(pair(bob,slot),outer,u)]:
+        assert not run('run',contextual(env))
+    print('Passed contextual binding, shadowing, declaration and uniqueness checks',flush=True)
+    def scoped(scope,op,arg):
+        return single('apply',single('resolve',lib,scope),op,arg)
+    branchKey = symbol('test.reference')
+    v1 = single('publishVersion',branchKey,named(state=z))
+    v2 = single('publishVersion',branchKey,named(state=u,previous=v1))
+    details = named(previous=v2,base=v1,state=root,author=root,message=z)
+    v3 = single('publishVersion',branchKey,details)
+    assert at(single('run',scoped('reference','details',v3)),0)==details
+    assert run('publishVersion',branchKey,details)==[]
+    assert single('head',branchKey)==v3
+    for name,expected in [('previous',v2),('base',v1),('state',root),('author',root),('message',z)]:
+        assert result(name,v3)==expected
+    def pathop(op,**fields):
+        return single('query',single('resolve',lib,'prefix'),op,named(**fields))
+    path=symbol('posts/2026')
+    trie=pathop('put',root=z,path=path,value=v3)
+    assert pathop('under',root=trie,path=symbol('posts/2'))==named(key=path,value=v3)
+    assert pathop('get',root=trie,path=path)==v3
+    assert pathop('remove',root=trie,path=path)==z
+    succ=scoped('nat','succ',named(value=u))
+    pred=scoped('nat','pred',index(2))
+    cons=scoped('list','cons',named(head=u,tail=z))
+    take=scoped('inventory','withdraw',named(stock=named(a=u,b=u),take=named(a=u)))
+    for req,expected in [(succ,index(2)),(pred,u),(cons,record(u,z)),(take,named(b=u))]:
+        assert at(single('run',req),0)==expected
+    assert run('query',single('resolve',lib,'nat'),'pred',z)==[]
+    siblings=make((z,z),(root,z))
+    level=run('query',lib,'rows',siblings)
+    assert [single('resolve',r,'witness') for r in level]==run('query',lib,'lookup',named(scope=siblings,term=z))
+    assert [(single('resolve',r,'value'),single('resolve',r,'key')) for r in level]==rows(siblings)
+    assert run('query',single('resolve',lib,'taskOutline'),'rows',named(children=siblings))==level
+    other_edge=make((root,z))
+    assert result('add',named(node=u,after=other_edge))==siblings
+    assert result('remove',named(node=siblings,before=u))==other_edge
+    assert result('change',named(node=siblings,before=u,after=root))==make(*rows(root),*rows(other_edge))
+    judgment=named(scope=u,term=z)
+    proofs=run('query',lib,'eval',judgment)
+    assert len(proofs)==2 and proofs==[at(event,0) for event in run('run',app('eval',judgment))]
+    assert 'unresolved' in raw('query',lib,'merge',named(base=z,local=u,incoming=root))[0]
+    # A live process observes schedule changes while still serving requests.
+    schedule,source,log=map(symbol,('cron','source','cron.log'))
+    value=single('resolve',lib,'value')
+    evaluate=single('resolve',lib,'eval')
+    cont=named(answer=make((z,value)))
+    job=named(query=evaluate,source=source,continuation=cont)
+    assert single('publish',source,'-',judgment)=='+'
+    def watch(kind,after=None):
+        deadline=time.monotonic()+60
+        while time.monotonic()<deadline:
+            for tip in run('head',log):
+                state=result('state',tip)
+                if tip!=after and single('resolve',state,'cron')==symbol(kind) and single('resolve',state,'pending')==z:
+                    return tip,state
+            time.sleep(.1)
+        raise AssertionError(('waiting for cron',kind))
+    # Guarded projection: project unixDay onto the task on today's UTC weekday.
+    mapping=make((symbol('unixDay'),job))
+    never=make((mapping,named(weekday=symbol('8'))))
+    assert single('publish',schedule,'-',never)=='+'
+    time.sleep(.6)
+    assert run('head',log)==[]
+    active=make((mapping,named(weekday=symbol(str(time.gmtime().tm_wday+1)))))
+    with subprocess.Popen([exe],cwd=cwd,text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE) as other:
+        assert single('publish',schedule,never,active)=='+'
+        tip,done=watch('done')
+        prev=tip
+        delivered,outputs,completed=[],[],[]
+        while True:
+            state=result('state',prev)
+            kind=single('resolve',state,'cron')
+            frame=single('resolve',state,'process')
+            [(waiting,origin)]=rows(frame)
+            [(continuation,request)]=rows(waiting)
+            [(arg,program)]=rows(request)
+            if kind==symbol('start'):
+                assert arg==judgment and continuation==cont and program==evaluate
+                assert single('resolve',state,'task')==job
+                assert single('resolve',state,'schedule')==active
+                assert single('resolve',state,'slot')==symbol(str(int(time.time()//86400)))
+                assert run('query',lib,'parents',prev)==[]
+                break
+            if kind==symbol('answer'):
+                answer=single('resolve',state,'answer')
+                if program==evaluate:
+                    if answer==proofs[0]: checkpoint=prev
+                    delivered.append(answer)
+                    delta=single('resolve',state,'pending')
+                    children=[f for cursor,f in rows(single('resolve',delta,'add')) if cursor==z]
+                    assert any(rows(rows(f)[0][0])==[(z,make((answer,value)))] for f in children)
+                else:
+                    assert program==value and continuation==z and answer==z
+                    outputs.append(arg)
+            else:
+                assert kind==symbol('done')
+                completed.append(frame)
+            prev=result('parents',prev)
+        assert delivered[::-1]==proofs and set(outputs)==set(proofs)
+        assert len(completed)==len(set(completed))==3
+        other.stdin.close()
+        assert other.wait(timeout=30)==0
+    # Simulate a restart from the version with one proof delivered and
+    # its child already queued. The first proof must not be sent twice.
+    assert single('publish',log,tip,checkpoint)=='+'
+    cli.stdin.close()
+    assert cli.wait(timeout=30)==0
+    cli=subprocess.Popen([exe],cwd=cwd,text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+    tip,_=watch('done')
+    prev=tip
+    replayed=[]
+    while prev!=checkpoint:
+        state=result('state',prev)
+        if single('resolve',state,'cron')==symbol('answer'):
+            replayed.append(single('resolve',state,'answer'))
+        prev=result('parents',prev)
+    assert sorted(replayed)==sorted([proofs[1],z,z]),replayed
+    # A new task is picked up without a restart. Reusing its occurrence is suppressed.
+    broken=named(query=single('resolve',lib,'eval'),source=symbol('absent'))
+    updated=make((make((symbol('unixDay'),broken)),z))
+    assert single('publish',schedule,active,updated)=='+'
+    failure,error=watch('error')
+    assert result('parents',failure)==tip
+    assert single('publish',source,judgment,z)=='+'
+    # Empty results still push completion to the next subquery.
+    converse=single('resolve',lib,'converse')
+    repeat_job=named(query=single('resolve',single('resolve',lib,'nat'),'pred'),
+                     source=source,continuation=named(done=make((z,converse))))
+    recurring=make((make((symbol('unixDay'),repeat_job)),z))
+    assert single('publish',schedule,updated,recurring)=='+'
+    last,_=watch('done',tip)
+    assert single('publish',schedule,recurring,z)=='+'
+    child=result('state',result('parents',last))
+    assert single('resolve',child,'answer')==z
+    waiting=rows(single('resolve',child,'process'))[0][0]
+    assert rows(waiting)==[(z,make((z,converse)))]
+    # Two distinct active waits on the same proof and token. Restore
+    # both together, as if interrupted before the first delivery.
+    grant=named(ticket=symbol('only-once'))
+    paid=named(take=grant)
+    request=app('eval',judgment)
+    wait=make((paid,request))
+    frames=[make((wait,origin)) for origin in (z,u)]
+    queue=named(base=z,add=make(*[(z,f) for f in frames]))
+    funded=result('commit',named(previous=last,state=named(stock=grant,pending=queue,cron=symbol('fund'))))
+    assert single('publish',log,last,funded)=='+'
+    cli.stdin.close()
+    assert cli.wait(timeout=30)==0
+    cli=subprocess.Popen([exe],cwd=cwd,text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+    # The winning commit retires only its own wait. Its competitor
+    # publishes a refusal when it tries to deliver against the new stock.
+    refused,loser=watch('unfunded')
+    spent=result('parents',refused)
+    receipt=result('state',spent)
+    assert result('parents',spent)==funded
+    winner=single('resolve',receipt,'process')
+    assert {winner,single('resolve',loser,'process')}==set(frames)
+    assert rows(single('resolve',receipt,'spent'))==[(winner,grant)]
+    assert run('lookup',loser,symbol('spent'))==[]
+    assert run('lookup',loser,symbol('answer'))==[]
+    change=single('resolve',receipt,'pending')
+    assert single('resolve',change,'base')==queue
+    assert single('resolve',change,'retire')==winner
+    assert single('resolve',change,'add')==z
+    assert single('resolve',receipt,'answer')==proofs[0]
+    assert single('resolve',receipt,'stock')==z
+    assert single('resolve',receipt,'take')==grant
+    memo=single('resolve',receipt,'reuse')
+    assert memo==named(application=request,prefix=z)
+    # The projection ignores an unrelated field but retains the actual
+    # scope and term. Reusing the witness cannot spend the token again.
+    context=named(scope=u,term=z,other=root)
+    assert single('publish',source,z,context)=='+'
+    deps=make((named(scope=symbol('scope'),term=symbol('term')),z))
+    def schedule_once(continuation,old):
+        job=named(query=evaluate,source=source,dependencies=deps,continuation=continuation)
+        plan=make((make((symbol('unixDay'),job)),z))
+        assert single('publish',schedule,old,plan)=='+'
+        return plan
+    denied_job=schedule_once(paid,z)
+    denied,refusal=watch('unfunded',refused)
+    assert single('resolve',refusal,'reuse')==memo
+    assert run('lookup',refusal,symbol('answer'))==[]
+    assert result('parents',result('parents',denied))==refused
+    # A different relevant premise gives a different request, with no hits.
+    assert single('publish',source,context,named(scope=z,term=z,other=root))=='+'
+    fresh=schedule_once(z,denied_job)
+    _,finished=watch('done',last)
+    assert single('resolve',finished,'done')==z
+    assert run('lookup',finished,symbol('reuse'))==[]
+    assert single('publish',schedule,fresh,z)=='+'
+    print('Passed conditional proof reuse and single-spend listener delivery',flush=True)
+    print('Passed in-process graph scheduling, concurrent claims, restart and proof logs',flush=True)
+    # Two valid withdrawals from one snapshot. Only publication serializes them.
+    account=symbol('account')
+    initial=result('commit',named(state=named(a=u,b=u)))
+    assert single('publish',account,'-',initial)=='+'
+    def debit(tokens):
+        req=scoped('inventory','withdraw',named(stock=result('state',initial),take=tokens))
+        remaining=at(single('run',req),0)
+        return result('commit',named(previous=initial,state=remaining))
+    partial,full=debit(named(a=u)),debit(named(a=u,b=u))
+    assert single('publish',account,initial,partial)=='+'
+    assert single('publish',account,initial,full)=='-'
+    assert result('state',single('head',account))==named(b=u)
+    commit = single('resolve',lib,'commit')
+    scope = result('bind',named(scope=z,binding=named(save=commit)))
+    assert single('resolve',scope,'save')==commit
+    assert result('bind',named(scope=scope,binding=named(save=commit)))==scope
+    refused = single('run',app('bind',named(scope=scope,binding=named(save=u))))
+    assert at(refused,1)==record(symbol('save'))
+    bad = make((u,symbol('save')),(z,symbol('save')))
+    assert 'ambiguous' in raw('resolve',bad,'save')[0]
+    current = result('commit',named(state=z))
+    other = result('commit',named(state=root,previous=current))
+    assert result('ancestor',named(tip=other,base=current))==u
+    assert result('ancestor',named(tip=current,base=other))==z
+    assert result('state',other)==root
+    a,b = make((u,z)),make((z,u))
+    family = named(base=z,local=a,incoming=b)
+    assert result('merge',family)==root
+    stream = [at(h,0) for h in run('run',app('changes',family))]
+    assert {at(h,0):at(at(h,1),0) for h in stream} == {z:u,u:z}
+    conflict = named(base=z,local=a,incoming=u)
+    assert at(single('run',app('merge',conflict)),1)==record(z)
+    assert result('merge',named(base=a,local=z,incoming=a))==z
+    def projection(plan,arg):
+        program=make((record(plan),z))
+        return at(single('run',make((arg,program))),0)
+    assert 'no handler in scope' in raw('run',make((z,make((record(z),symbol('custom'))))))[0]
+    # A damaged first leaf must be irrelevant to a seek near the far end.
+    keys = sorted([index(i) for i in range(63)],key=int)
+    wide = make(*[(u,k) for k in keys],(z,keys[-1]))
+    import runpy, io
+    locate = runpy.run_path('../formal/closure.py')['locate']
+    path = store/'graph.pack'
+    def span(h):
+        with path.open('rb') as f: return locate(f,int(h).to_bytes(32,'big'))
+    def blockBytes(h):
+        off,size = span(h)
+        with path.open('rb') as f:
+            f.seek(off)
+            return f.read(size)
+    start,_ = span(wide)
+    original = blockBytes(wide)
+    def restore():
+        with path.open('r+b') as f:
+            f.seek(start)
+            f.write(original)
+    # Interrupt a multi-page append, then keep using the same file.
+    with path.open('ab') as f: f.write(b'x'*303)
+    assert single('lookup',wide,keys[0])==u
+    assert rows(make((wide,wide)))==[(wide,wide)]
+    assert not any(p.name.isdecimal() for p in store.iterdir())
+    assert len(original)==64*128
+    def damage(i):
+        with path.open('r+b') as f:
+            f.seek(start+i*128)
+            f.write(bytes([original[i*128]^1]))
+    keyed=named(before=z,after=wide,keys=make((z,keys[-1])))
+    damage(0)
+    assert single('query',lib,'delta',keyed)==make((keys[-1],symbol('key')),(z,symbol('after')),(u,symbol('after')))
+    assert set(run('lookup',wide,keys[-1]))=={u,z}
+    for width in (1,3,8,64):
+        prefix = f'{int(keys[-1]):064x}'[:width]
+        want = {(u,k) for k in keys if f'{int(k):064x}'.startswith(prefix)} | {(z,keys[-1])}
+        assert {tuple(r.split()) for r in run('prefix',wide,prefix)}==want
+    assert raw('lookup',wide,keys[0])[-1].startswith('error')
+    assert raw('rows',wide)[-1].startswith('error')
+    assert projection(make((make((keys[-1],z)),z)),wide)==make((u,z),(z,z))
+    restore()
+    damage(63)
+    assert single('lookup',wide,keys[0])==u
+    assert len(run('first',app('eval',named(scope=wide,term=keys[0]))))==1
+    assert len(run('first',app('changes',named(base=z,local=wide,incoming=z))))==1
+    assert raw('rows',wide)[-1].startswith('error')
+    restore()
+    damage(32)
+    assert raw('lookup',wide,keys[-1])[-1].startswith('error')
+    restore()
+    # Atomic publication, writer races and invalid heads.
+    assert run('head',z)==[]
+    assert single('publish',z,'-',current)=='+'
+    assert single('publish',z,'-',root)=='-'
+    def publish(h):
+        return subprocess.check_output([exe],cwd=cwd,input=f'publish {z} {current} {h}\n',text=True,timeout=30)
+    with ThreadPoolExecutor(3) as pool:
+        assert list(pool.map(publish,[u,root,z])).count('+\n.\n')==1
+    ref = store/('ref-'+z)
+    ref.write_bytes(ref.read_bytes()[:-1])
+    assert raw('head',z)[0].startswith('error')
+    print('Passed authenticated range seeks, streamed search, merge and atomic publication',flush=True)
+
+    # Use the native store as the row provider for the import-free WASM reactor.
+    if os.getenv('WASMTIME_PYTHON'):
+        import wasmtime as w
+        cfg=w.Config()
+        cfg.wasm_exceptions=True
+        engine=w.Engine(cfg)
+        module=w.Module.from_file(engine,'dist/graphlang.wasm')
+        assert not module.imports
+        vm=w.Store(engine)
+        api=w.Instance(vm,module,[]).exports(vm)
+        api['_initialize'](vm)
+        assert api['graphlang_start'](vm)==0
+        memory=api['memory']
+        def call(text):
+            data=text.encode()+b'\0'
+            src=api['malloc'](vm,len(data))
+            memory.write(vm,data,src)
+            dst=api['graphlang_call'](vm,src,len(data)-1)
+            out=bytearray()
+            while True:
+                chunk=memory.read(vm,dst+len(out),dst+len(out)+256)
+                assert chunk
+                out.extend(chunk.split(b'\0')[0])
+                if 0 in chunk: break
+            for ptr in (src,dst):api['free'](vm,ptr)
+            return out.decode()
+        from hashlib import sha256
+        def reactor(req,first=False,block=None):
+            storage=req.startswith('store ')
+            data=req if storage else req.zfill(78)
+            results=[]
+            cursors={}
+            def cursor(h,key):
+                for i,(l,r) in enumerate(rows(h)):
+                    if not key or int(r)==int(key[0]):
+                        yield f'{i} {l.zfill(78)} {r.zfill(78)}'
+            while True:
+                op,*args=call('test '+data).split()
+                if op=='done': return results
+                if op=='open':
+                    h,*key=args
+                    data=str(len(cursors))
+                    cursors[data]=cursor(h,key)
+                elif op=='next': data=next(cursors[args[0]],'-')
+                elif op=='make': data=single('make',*args).zfill(78)
+                elif op=='sha256':
+                    data=sha256(b'' if args[0]=='-' else bytes.fromhex(args[0])).hexdigest()
+                elif op=='read':
+                    block.seek(int(args[0])*128)
+                    data=block.read(128).hex()
+                elif op=='result':
+                    results.append(args if storage else str(int(args[0])))
+                    if first:
+                        assert call('test ')=='done'
+                        return results
+                    data='+'
+                else: raise AssertionError((op,args))
+        [built]=reactor(f'store block {z} {u} {u} {z} {u} {z}')
+        assert built==[root,blockBytes(root).hex()]
+        with io.BytesIO(blockBytes(wide)) as block:
+            selected=reactor(f'store range {wide} {len(original)} {keys[-1]} {int(keys[-1])+1}',block=block)
+        assert {(v,k) for i,v,k in selected}=={(u,keys[-1]),(z,keys[-1])}
+        ref=(store/('ref-'+branchKey)).read_bytes().hex()
+        assert reactor(f'store decodeHead {branchKey} {ref}')==[[v3]]
+        assert reactor(f'store encodeHead {branchKey} {v3}')==[[ref]]
+        print('Passed Wasmtime store format and positional reads',flush=True)
+        cases=Path('tests/cases.rows').read_text().splitlines()
+        row=named(children=u)
+        previousLevel=named(children=z)
+        deep=scoped('taskOutline','changeAt',named(root=row,path=record(z),before=z,after=u))
+        delta=scoped('taskOutline','delta',named(before=previousLevel,after=row))
+        merge=scoped('taskOutline','merge',named(base=previousLevel,local=named(children=a),incoming=named(children=b)))
+        under=scoped('prefix','under',named(root=trie,path=symbol('posts/2')))
+        requests=(succ,pred,cons,take,deep,delta,merge,under,app('previous',v3),scopedHit,ambiguous)
+        for req in requests:
+            actual,expected=reactor(req),run('run',req)
+            assert actual==expected,(req,actual,expected)
+        for case in cases:
+            mode,packtext=case.split(' ',1)
+            h=single('put',packtext)
+            assert reactor(h,mode=='first')==run(mode,h),case
+        print('Passed',len(cases)+len(requests),'native/Wasmtime graph comparisons',flush=True)
+    branch=make((index(2),u))
+    assert branch==config['stdlib']['branch']
+    shutil.copy('../formal/stdlib.rows',tmp)
+    config['peers']={'local':'.graphlang','other':'other'}
+    with (tmp/'stdlib.conf').open('w') as f:config.write(f)
+    def sync():
+        return subprocess.check_output(['python3','../formal/closure.py','--stdlib',tmp],text=True,stderr=subprocess.PIPE).strip()
+    assert 'bootstrap' in sync()
+    assert single('publish',branch,'-',lib)=='+'
+    replica=tmp/'other'
+    replica.mkdir()
+    name='ref-'+branch
+    shutil.copy(store/name,replica/name)
+    assert sync()=='stdlib agreed '+lib
+    changed=make(*rows(lib),(z,symbol('other')))
+    assert single('publish',branch,lib,changed)=='+'
+    assert sync()=='stdlib cached '+lib
+    shutil.copy(store/name,replica/name)
+    assert sync()=='stdlib agreed '+changed
+    with path.open('r+b') as f:
+        f.seek(span(changed)[0])
+        f.write(b'broken')
+    assert sync()=='stdlib cached '+changed
+    (replica/name).unlink()
+    assert sync()=='stdlib cached '+changed
+    cli.stdin.close()
+    assert cli.wait()==0
+    print('Passed stdlib agreement, corruption and offline cache')
+PY

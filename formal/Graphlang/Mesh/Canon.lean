@@ -1,3 +1,4 @@
+import Std.Data.TreeMap.Basic
 import Graphlang.Mesh.Rows
 import Graphlang.Kernel.Finite
 
@@ -118,11 +119,11 @@ def rowOrder : Rows.StrictOrder (FNode × FNode) where
     have swap2 := cmp_swap p.2 q.2
     have swap1 := cmp_swap p.1 q.1
     cases h2 : cmp p.2 q.2 with
-    | lt => exact .inr (.inl (by simp [h2, Ordering.then]))
+    | lt => exact .inr (.inl (by simp [Ordering.then]))
     | gt => exact .inr (.inr (by simp [swap2, h2, Ordering.then]))
     | eq =>
       cases h1 : cmp p.1 q.1 with
-      | lt => exact .inr (.inl (by simp [h2, h1, Ordering.then]))
+      | lt => exact .inr (.inl (by simp [Ordering.then]))
       | gt => exact .inr (.inr (by simp [swap2, swap1, h2, h1, Ordering.then]))
       | eq => exact .inl (Prod.ext (cmp_eq h1) (cmp_eq h2))
 
@@ -196,8 +197,639 @@ theorem canon_zero : canon fZero = fZero := rfl
 /-- The same node. -/
 def same (a b : FNode) : Bool := canon a == canon b
 
+/-- Normalize nodes at the boundary, preserving every result and its hit events. -/
+def stepResults (env x : FNode) : List TraceOut :=
+  (steps (canon env) (canon x)).map fun (out, hits) => (canon out, hits)
+
+theorem mem_stepResults_iff {env x value : FNode} {hits : List FHitEvent} :
+    (value, hits) ∈ stepResults env x ↔
+      ∃ out, canon out = value ∧
+        ∃ s : FStep (canon env) (canon x) out, fstepEvents [] [] s = hits := by
+  constructor
+  · intro h
+    obtain ⟨⟨out, events⟩, hm, he⟩ := List.mem_map.mp h
+    obtain ⟨rfl,rfl⟩ := Prod.mk.inj he
+    exact ⟨out, rfl, mem_steps_iff.mp hm⟩
+  · rintro ⟨out, rfl, h⟩
+    exact List.mem_map.mpr ⟨(out,hits), mem_steps_iff.mpr h, rfl⟩
+
+/-- Only the host supplies implementations. A graph can select among those
+    in its lexical scope, never turn a node into authority by itself. -/
+abbrev Bindings (α : Type u) := List (FNode × α)
+
+def project (graph key : FNode) : List FNode :=
+  (evalStepMode .opaqueLookup [] [] graph key).map Prod.fst
+
+/-- A modality is the relation of permitted multiplicities to (environment, slot).
+    An absent dependency is unrestricted. In particular, zero is an observation. -/
+def discharge {N : Type} [DecidableEq N] (checks : List (Nat × N × N))
+    (events : List (Hit N)) : Bool :=
+  checks.all fun (_,e,t) => checks.contains (countEnvSlot events e t,e,t)
+
+theorem discharge_exact {N : Type} [DecidableEq N] (env slot : N) (n : Nat)
+    (events : List (Hit N)) :
+    discharge [(n,env,slot)] events = true ↔ countEnvSlot events env slot = n := by
+  simp [discharge]
+
+/-- An open root is the original judgment. Each grant is a graph projecting
+    requests for its own host endpoint. No endpoint runs during evaluation. -/
+structure Pending where
+  scope : FNode
+  term : FNode
+
+def Pending.requests (q : Pending) (grants : List FNode) (run := stepResults) : List (List TraceOut) :=
+  grants.map fun grant => run grant q.term
+
+def Pending.resume (q : Pending) (rows : FNode) (run := stepResults) : List TraceOut :=
+  run (ofFRows (fRows q.scope ++ fRows rows)) q.term
+
+def observe (q : Pending) (run := stepResults) : Sum Pending (List TraceOut) :=
+  match run q.scope q.term with
+  | [] => .inl q
+  | r :: rs => .inr (r :: rs)
+
+theorem observe_pending_iff (q : Pending) :
+    observe q = .inl q ↔ ∀ out, ¬ Nonempty (FStep (canon q.scope) (canon q.term) out) := by
+  constructor
+  · intro h out hs
+    obtain ⟨s⟩ := hs
+    have hm : (canon out, fstepEvents [] [] s) ∈ stepResults q.scope q.term :=
+      mem_stepResults_iff.mpr ⟨out, rfl, s, rfl⟩
+    unfold observe at h
+    split at h
+    · rename_i e
+      simp [e] at hm
+    · contradiction
+  · intro h
+    unfold observe
+    split
+    · rfl
+    · rename_i r rs e
+      obtain ⟨v, hits⟩ := r
+      have hm : (v, hits) ∈ stepResults q.scope q.term := by simp [e]
+      obtain ⟨out, _, s, _⟩ := mem_stepResults_iff.mp hm
+      exact (h out ⟨s⟩).elim
+
 example :
     canon (ofFRows [(fOne, fOne), (fZero, fOne), (fOne, fOne), (fOne, fZero)]) =
       ofFRows [(fOne, fZero), (fZero, fOne), (fOne, fOne)] := by decide
 
 end Graphlang.Mesh.Canon
+
+namespace Graphlang
+open Fos.Core.Finite Mesh.Canon
+
+/-- Postorder of the verified node closure. Offsets are local to this pack. -/
+def unpack {m : Type → Type} [Monad m] {α : Type}
+    (make : List (α × α) → m α) (text : String) : m (Option α) := do
+  let mut nodes := #[]
+  for line in text.trimAscii.toString.splitOn "
+" do
+    let mut rows := []
+    unless line == "-" do
+      for pair in line.splitOn " " do
+        let [l,r] := pair.splitOn ":" | return none
+        let some x := l.toNat?.bind (nodes[·]?) | return none
+        let some y := r.toNat?.bind (nodes[·]?) | return none
+        rows := (x,y) :: rows
+    nodes := nodes.push (← make rows)
+  return nodes.back?
+
+def installStdlib {m : Type → Type} [Monad m] {α : Type} (make : List (α × α) → m α) :=
+  unpack make (include_str ".." / ".." / ".lake" / "stdlib.rows")
+
+def stdlib : FNode :=
+  letI : Inhabited FNode := ⟨fZero⟩
+  (Id.run (installStdlib (m := Id) (ofFRows ∘ Mesh.Rows.canon rowOrder))).get!
+
+namespace Stdlib
+
+/-- Cursors traverse in key order, optionally restricted to a single key.
+    An index is the row's original position, including after a seek. -/
+structure Access (m : Type → Type) (α σ : Type) where
+  openRows : α → Option α → m σ
+  next : σ → m (Option ((Nat × α × α) × σ))
+  make : List (α × α) → m α
+  hit : List (α × α) → α → List α
+
+variable {m : Type → Type} [Monad m] {α σ : Type} [DecidableEq α]
+
+namespace Access
+
+def rows (s : Access m α σ) (h : α) : m (List (α × α)) := do
+  let mut cur ← s.openRows h none
+  let mut rs := []
+  while let some ((_,l,r),tail) ← s.next cur do
+    rs := (l,r) :: rs
+    cur := tail
+  return rs.reverse
+
+def fibre (s : Access m α σ) (h key : α) : m (List α) := do
+  let mut cur ← s.openRows h (some key)
+  let mut vs := []
+  while let some ((_,l,r),tail) ← s.next cur do
+    if r != key then break
+    vs := l :: vs
+    cur := tail
+  return vs.reverse
+
+def singleton? (s : Access m α σ) (h : α) : m (Option (α × α)) := do
+  let some ((_,v,k),tail) ← s.next (← s.openRows h none) | return none
+  if (← s.next tail).isSome then return none
+  return some (v,k)
+
+/-- The value projection of the kernel's hit-only mode, directly on links. -/
+def lookup (rs : List (α × α)) (key : α) : List α :=
+  rs.filterMap fun (v,k) => if k == key then some v else none
+
+theorem lookup_eq_kernel (enc : α → FNode) (inj : ∀ x y, enc x = enc y → x = y)
+    (rs : List (α × α)) (key : α) :
+    (evalStepMode .opaqueLookup [] []
+      (ofFRows (rs.map fun (v,k) => (enc v, enc k))) (enc key)).map Prod.fst =
+      (lookup rs key).map enc := by
+  rw [opaqueLookup_encoding_invariant enc inj]
+  induction rs with
+  | nil => rfl
+  | cons p rs ih =>
+    obtain ⟨v,k⟩ := p
+    by_cases hk : k = key <;> simp [lookup, hk] at ih ⊢ <;> exact ih
+
+/-- Only the singleton spine can be an index. No other descendants are read. -/
+partial def index? (s : Access m α σ) (zero n : α) : m (Option Nat) := do
+  if n == zero then return some 0
+  let some (l,r) ← s.singleton? n | return none
+  if l != zero then return none
+  return (← s.index? zero r).map Nat.succ
+
+def slot? (s : Access m α σ) (zero boundary n : α) : m (Option (Nat × α)) := do
+  if n == zero || n == boundary then return none
+  let some (d,k) ← s.singleton? n | return none
+  if k == zero || k == boundary then return none
+  let some depth ← s.index? zero d | return none
+  if (← s.index? zero k).isSome then return none
+  return some (depth,k)
+
+/-- Resolve Parallel.reference through Parallel.push frames. Like Bound,
+    require the declaration and a unique argument at the declaring depth.
+    Retain the relative address in the substitution, including shadowing. -/
+def bindings (s : Access m α σ) (zero env left : α) : m (Option α) := do
+  let mut bindings := []
+  let mut cur ← s.openRows left none
+  while let some ((_,ty,ref),tail) ← s.next cur do
+    cur := tail
+    let some (depth,slot) ← s.singleton? ref | return none
+    let some n ← s.index? zero depth | return none
+    let mut frame := env
+    for _ in [:n] do
+      let some (_,outer) ← s.singleton? frame | return none
+      frame := outer
+    let some (pair,_) ← s.singleton? frame | return none
+    let some (decls,args) ← s.singleton? pair | return none
+    unless (← s.fibre decls slot).contains ty do return none
+    let [value] ← s.fibre args slot | return none
+    bindings := (value,ref) :: bindings
+  return some (← s.make bindings)
+
+/-- A rewrite can temporarily duplicate or permute rows. Until the result
+    boundary, a chain must see precisely the list used by FStep.rowLeft/Right.
+    Original nodes remain opaque. Only changed spines need temporary frames. -/
+inductive Frame (α : Type) where
+  | link (id : α)
+  | edit (id : α) (rows : List (Frame α × Frame α))
+
+def Frame.id : Frame α → α
+  | .link h | .edit h _ => h
+
+def Frame.exact : Frame α → Bool
+  | .link _ => true
+  | .edit .. => false
+
+instance : BEq (Frame α) where
+  beq
+    | .link x, .link y => x == y
+    | .edit x _, .edit y _ => x == y
+    | _, _ => false
+
+private def rebuild (s : Access m α σ) (rows : List (Frame α × Frame α)) : m (Frame α) := do
+  let pairs := rows.map fun (l,r) => (l.id,r.id)
+  let h ← s.make pairs
+  if rows.all (fun (l,r) => l.exact && r.exact) then
+    if (← s.rows h) == pairs then return .link h
+  return .edit h rows
+
+partial def scan {β : Type} [Nonempty β] (s : Access m α σ) (cur : σ)
+    (visit : (Nat × α × α) → (Unit → m β) → m β) (done : Unit → m β) : m β := do
+  let some (row,tail) ← s.next cur | return ← done ()
+  visit row (fun _ => s.scan tail visit done)
+
+/-- Each row (premises, rule) enables one FOS introduction. Empty premises
+    recurse in this grammar. A nonempty child supplies its own rules. -/
+private partial def derive {β : Type} [Nonempty β] (s : Access m α σ)
+    (ops : Search (Pull (m β) (Frame α)) (Frame α))
+    (one left right : α) (rules : List (α × α)) (p : FScopePath) (st : List FScopePath)
+    (e x : Frame α) : Pull (m β) (Frame α) :=
+  if e == ops.zero then ops.emit [] else
+  let zero := ops.zero.id
+  let hit := !(s.hit rules zero).isEmpty
+  let identity := !(s.hit rules one).isEmpty
+  let direct := if hit || identity then
+    ops.bind (ops.direct p st e x) fun w =>
+      ops.emit (if (if w.2.isEmpty then identity else hit) then [w] else [])
+    else ops.emit []
+  let descend := fun (key : α) q t a b =>
+    (s.hit rules key).foldr (fun child rest =>
+      ops.both (fun send stop => do
+        let next ← if child == zero then pure rules else s.rows child
+        derive s ops one left right next q t a b send stop) fun _ => rest) (ops.emit [])
+  ops.both direct fun _ =>
+    let chain := if (s.hit rules ops.boundary.id).isEmpty then ops.emit []
+      else ops.chain (descend ops.boundary.id) p st e x
+    ops.both chain fun _ =>
+      if x == ops.zero || ((s.hit rules left).isEmpty && (s.hit rules right).isEmpty) then ops.emit []
+      else ops.below (fun q t =>
+        descend (match q.getLast? with | some (.rowL _) => left | _ => right) q t e) p st x
+
+/-- The consumer owns the continuation. Returning without calling it
+    neither schedules the next branch nor reads its dependencies. -/
+def search {β : Type} [Nonempty β] [Ord α] (s : Access m α σ) (embed : FNode → m α)
+    (program : α) (env term : α)
+    (yield : Trace α → (Unit → m β) → m β) (done : Unit → m β)
+    (fail : String → m β) : m β := do
+  let zero ← embed fZero
+  let boundary ← embed scopeKey
+  let one ← embed fOne
+  let left ← embed (scopeNode fZero)
+  let right ← embed (scopeNode fOne)
+  let ops : Search (Pull (m β) (Frame α)) (Frame α) := pullWith (.link zero) (.link boundary)
+    (fun h keys visit send stop => match h with
+      | .edit _ rows => (enumRows 0 rows).foldr (fun x rest _ => visit x send rest) stop ()
+      | .link n =>
+        let run := fun key rest => do
+          s.scan (← s.openRows n key) (fun (i,l,r) => visit (i,.link l,.link r) send) rest
+        match keys with
+        | none => run none stop
+        | some (x,z) =>
+          if !x.exact || x.id == z.id then run (some z.id) stop
+          else if compare x.id z.id == .lt then
+            run (some x.id) (fun _ => run (some z.id) stop)
+          else run (some z.id) (fun _ => run (some x.id) stop))
+    (fun hit h k => do
+      unless hit do return ← k none
+      k ((← s.slot? zero boundary h.id).map fun (d,n) => (d,.link n)))
+    (fun x i pair k => do
+      let rows ← match x with
+        | .edit _ rows => pure rows
+        | .link n => do pure ((← s.rows n).map fun (l,r) => (.link l,.link r))
+      s.rebuild (rows.set i pair) >>= k)
+  s.scan (← s.openRows program none) (fun (_,key,uses) rest => do
+    let rules ← s.rows key
+    let mut checks := []
+    if uses != zero then
+      let mut cur ← s.openRows uses none
+      while let some ((_,count,dep),tail) ← s.next cur do
+        let some n ← s.index? zero count | return ← fail "invalid multiplicity"
+        let some (e,t) ← s.singleton? dep | return ← fail "invalid dependency"
+        checks := (n,e,t) :: checks
+        cur := tail
+    derive s ops one left right rules [] [] (.link env) (.link term) (fun w next =>
+      let hits : List (Hit α) := w.2.map fun h => ⟨h.actPath,h.env.id,h.slot.id,h.rowIdx⟩
+      if discharge checks hits then
+        yield (w.1.id,hits) next
+      else next ()) rest) done
+
+abbrev Projection (m : Type → Type) (α : Type) :=
+  (α → m (List α)) → StateT (List (α × List (α × α))) m (Option (List (α × α)))
+
+/-- Guard before observing a mapping. Cache only the program rows demanded
+    by this traversal, never the data that flowed through them. -/
+def projection (s : Access m α σ) (relation : α) : m (Projection m α) := do
+  let graph ← s.rows relation
+  let clauses ← ((graph.map Prod.snd).eraseDups).mapM fun guard => do
+    return (s.hit graph guard, ← s.rows guard)
+  return fun input => do
+    let mut result := none
+    for (maps,deps) in clauses do
+      if ← liftM (deps.allM fun (a,b) => do
+        let x ← input a
+        let y ← input b
+        return x.all y.contains && y.all x.contains) then
+        for h in maps do
+          let mapping ← match (← get).lookup h with
+            | some rs => pure rs
+            | none => do
+              let rs ← liftM (s.rows h)
+              modify ((h,rs) :: ·)
+              pure rs
+          let rows ← liftM (mapping.flatMapM fun (a,b) => do return (← input a).map (·,b))
+          result := some (rows ++ result.getD [])
+    return result
+
+variable [Ord α]
+
+inductive GroupResult (α : Type) where
+  | streamed (more : Bool)
+  | built (node : α)
+  | missing (keys : List α)
+  deriving Nonempty
+
+/-- Merge the sorted input runs one key at a time. When consuming a stream
+    neither past results nor past conflicts are retained. -/
+def each (s : Access m α σ) (projectRows : Projection m α)
+    (family : List (α × α)) (output : α) (byPair : Bool)
+    (emit : Option (α → List (α × α) → Option (List α) → m Bool))
+    (resolve : α → List (α × α) → m (Option (List α)))
+    (only : Option α := none) : m (GroupResult α) := do
+  if let (some keys, some send) := (only,emit) then
+    let mut cache := []
+    let mut cur ← s.openRows keys none
+    let mut prev := none
+    while let some ((_,_,k),tail) ← s.next cur do
+      cur := tail
+      if prev == some k then continue
+      prev := some k
+      let mut input := []
+      for (source,col) in family do
+        input := (← s.fibre source k).map (·,col) ++ input
+      let (answer,loaded) ← projectRows (pure ∘ s.hit input) cache
+      cache := loaded
+      unless ← send k input (answer.map fun rs => (s.hit rs output).eraseDups) do
+        return .streamed false
+    return .streamed true
+  -- Exact edits group by both sides. A key may have multiple values.
+  let group := fun k v => (k, if byPair then v else k)
+  let mut runs ← family.mapM fun (source,column) => do
+    return (column,← s.next (← s.openRows source none))
+  let mut rows := []
+  let mut cache := []
+  let mut missing := []
+  repeat
+    let mut key : Option (α × α) := none
+    for (_,run) in runs do
+      if let some ((_,v,k),_) := run then
+        let g := group k v
+        if key.all (fun prev => (if g.1 == prev.1 then compare g.2 prev.2 else compare g.1 prev.1) == .lt) then key := some g
+    let some g := key | break
+    let k := g.1
+    let mut input := []
+    let mut tails := []
+    for (column,run) in runs do
+      let mut cur := run
+      while let some ((_,v,keyFound),rest) := cur do
+        if group keyFound v != g then break
+        input := (v,column) :: input
+        cur ← s.next rest
+      if cur.isSome then tails := (column,cur) :: tails
+    runs := tails
+    let (answer,loaded) ← projectRows (pure ∘ s.hit input) cache
+    cache := loaded
+    let values := answer.map (fun result => (s.hit result output).eraseDups)
+    if let some send := emit then
+      unless ← send k input values do return .streamed false
+    else
+      let selected ← match values with
+        | some vs => pure (some vs)
+        | none => resolve k input
+      match selected with
+      | none => missing := k :: missing
+      | some vs => rows := vs.map (·,k) ++ rows
+  if emit.isSome then return .streamed true
+  unless missing.isEmpty do return .missing missing.reverse
+  return .built (← s.make rows)
+
+partial def walk (s : Access m α σ) (projectRows : Projection m α)
+    (tip base : α) : m Bool := do
+  let mut cache := []
+  let mut todo := [tip]
+  let mut seen : Std.TreeMap α Unit := ∅
+  while let h :: rest := todo do
+    if h == base then return true
+    todo := rest
+    unless seen.contains h do
+      seen := seen.insert h ()
+      let (answer,loaded) ← projectRows (s.fibre h) cache
+      cache := loaded
+      if let some rows := answer then
+        todo := rows.map Prod.fst ++ todo
+  return false
+
+end Access
+end Stdlib
+namespace Store
+open Mesh
+private def number (bytes : ByteArray) : Nat :=
+  bytes.foldl (fun n b => (n <<< 8) + b.toNat) 0
+
+private def encode (rows : List (Nat × Nat)) : ByteArray := Id.run do
+  let mut bytes := ByteArray.emptyWithCapacity (64 * rows.length)
+  for (l, r) in rows do
+    for h in [l, r] do
+      for i in [:32] do bytes := bytes.push (h >>> (8 * (31-i))).toUInt8
+  return bytes
+
+variable {m : Type → Type} [Monad m]
+
+private def hashRow (digest : ByteArray → m ByteArray) (n : Nat) (record : ByteArray) : m Nat := do
+  let mut bytes := ByteArray.emptyWithCapacity 136
+  for i in [:8] do bytes := bytes.push (n >>> (8 * (7-i))).toUInt8
+  return number (← digest (bytes ++ record))
+
+/-- In-order, fixed-width Merkle tree. The size fixes all subtree boundaries. -/
+def tree (digest : ByteArray → m ByteArray) (rows : List (Nat × Nat)) : m (Nat × ByteArray) := do
+  let pairs := (Rows.canon Rows.pairOrder (rows.map Prod.swap)).toArray
+  let empty := number (← digest ByteArray.empty)
+  let rec build (lo hi : Nat) : StateT (Array ByteArray) m Nat := do
+    if hi ≤ lo then return empty
+    let i := (lo+hi)/2
+    let record := encode [pairs[i]!, (← build lo i, ← build (i+1) hi)]
+    modify (·.set! i record)
+    liftM (hashRow digest (hi-lo) record)
+  let (root,records) ← build 0 pairs.size (Array.replicate pairs.size ByteArray.empty)
+  return (root,records.foldl (· ++ ·) (ByteArray.emptyWithCapacity (128*pairs.size)))
+
+inductive Task where
+  | subtree (lo hi hash : Nat)
+  | row (i v k : Nat)
+
+
+abbrev Step := Option ((Nat × Nat × Nat) × List Task)
+
+/-- Both hosts supply just a digest and positional reads. Authenticate the
+    path to each answer before yielding it, leaving siblings suspended. -/
+def advance (digest : ByteArray → m ByteArray) (read : Nat → m ByteArray)
+    (bad : m Step) (empty lower upper : Nat) (stack : List Task) : m Step := do
+  let mut work := stack
+  while let task :: rest := work do
+    work := rest
+    match task with
+    | .row i v k => return some ((i,v,k),rest)
+    | .subtree lo hi hash =>
+      if hi == lo then
+        unless hash == empty do return ← bad
+        continue
+      let i := (lo+hi)/2
+      let bytes ← read i
+      unless bytes.size == 128 && (← hashRow digest (hi-lo) bytes) == hash do return ← bad
+      let word := fun j => number (bytes.extract j (j+32))
+      let k := word 0
+      if k < upper then work := .subtree (i+1) hi (word 96) :: work
+      if lower ≤ k && k < upper then work := .row i (word 32) k :: work
+      if lower ≤ k then work := .subtree lo i (word 64) :: work
+  return none
+
+def emptyHash (digest : ByteArray → m ByteArray) : m Nat := number <$> digest ByteArray.empty
+
+def encodeHead (digest : ByteArray → m ByteArray) (key next : Nat) : m ByteArray := do
+  let pair := encode [(key,next)]
+  return pair ++ (← digest pair)
+
+def decodeHead (digest : ByteArray → m ByteArray) (key : Nat) (bytes : ByteArray) : m (Option Nat) := do
+  let root := number (bytes.extract 32 64)
+  return if bytes.size == 96 && (← encodeHead digest key root) == bytes then some root else none
+
+-- Binary storage frames use hex only across the reactor's string boundary.
+def hex (bytes : ByteArray) : String := Id.run do
+  if bytes.isEmpty then return "-"
+  let digits := "0123456789abcdef".toUTF8
+  let mut out := ByteArray.emptyWithCapacity (2 * bytes.size)
+  for b in bytes do
+    out := (out.push digits[b.toNat / 16]!).push digits[b.toNat % 16]!
+  return String.fromUTF8! out
+
+def bytesOf? (text : String) : Option ByteArray := do
+  if text == "-" then return ByteArray.empty
+  let bytes := text.toUTF8
+  if bytes.size % 2 != 0 then return ← none
+  let mut out := ByteArray.emptyWithCapacity (bytes.size / 2)
+  let mut v := 1
+  for b in bytes do
+    let n := b.toNat
+    if 48 ≤ n && n ≤ 57 then v := v*16+n-48
+    else if 97 ≤ n && n ≤ 102 then v := v*16+n-87
+    else return ← none
+    if v ≥ 256 then
+      out := out.push v.toUInt8
+      v := 1
+  return out
+
+-- SQL is generated from validated addresses and hex bytes only. Every
+-- operation returns one scalar for both a libpq client and psql.
+namespace Postgres
+
+def init := "BEGIN; " ++
+  "DO $$ BEGIN PERFORM pg_advisory_xact_lock(hashtext('graphlang.init')); " ++
+  "IF to_regclass('graphlang_nodes') IS NULL THEN " ++
+  "CREATE TABLE graphlang_nodes (id numeric(78) PRIMARY KEY, data bytea NOT NULL CHECK(octet_length(data)%128=0)); " ++
+  "ALTER TABLE graphlang_nodes ALTER COLUMN data SET STORAGE EXTERNAL; END IF; " ++
+  "CREATE TABLE IF NOT EXISTS graphlang_heads (id numeric(78) PRIMARY KEY REFERENCES graphlang_nodes, " ++
+  "tip numeric(78) NOT NULL REFERENCES graphlang_nodes, data bytea NOT NULL CHECK(octet_length(data)=96)); " ++
+  "END $$; COMMIT; SELECT 'ok'"
+
+def size (h : Nat) := s!"SELECT COALESCE((SELECT octet_length(data)::text FROM graphlang_nodes WHERE id={h}),'-')"
+
+def read (h i : Nat) :=
+  s!"SELECT COALESCE((SELECT encode(substring(data FROM {128*i+1} FOR 128),'hex') FROM graphlang_nodes WHERE id={h}),'-')"
+
+def head (k : Nat) := s!"SELECT COALESCE((SELECT encode(data,'hex') FROM graphlang_heads WHERE id={k}),'-')"
+
+def bytes (b : ByteArray) := s!"decode('{if b.isEmpty then "" else hex b}','hex')"
+
+def put (h : Nat) (block : ByteArray) (rows : List (Nat × Nat)) : String :=
+  let children := String.intercalate "," ((rows.flatMap fun (l,r) => [toString l,toString r]))
+  let valid := if children.isEmpty then "TRUE" else
+    s!"NOT EXISTS (SELECT FROM unnest(ARRAY[{children}]::numeric[]) AS child(n) WHERE NOT EXISTS (SELECT FROM graphlang_nodes WHERE id=child.n))"
+  s!"WITH data AS (SELECT {bytes block} AS b), added AS (INSERT INTO graphlang_nodes SELECT {h},b FROM data WHERE {valid} ON CONFLICT DO NOTHING RETURNING id) SELECT CASE WHEN EXISTS(SELECT FROM added) THEN 'ok' WHEN EXISTS(SELECT FROM graphlang_nodes,data WHERE id={h} AND graphlang_nodes.data=data.b) THEN 'ok' ELSE 'check' END"
+
+def publish (key : Nat) (expected : Option ByteArray) (next : Nat) (data : ByteArray) :=
+  let action := match expected with
+    | none => s!"INSERT INTO graphlang_heads VALUES ({key},{next},{bytes data}) ON CONFLICT DO NOTHING"
+    | some old => s!"UPDATE graphlang_heads SET tip={next},data={bytes data} WHERE id={key} AND data={bytes old}"
+  s!"WITH changed AS ({action} RETURNING id) SELECT CASE WHEN EXISTS(SELECT FROM changed) THEN '+' ELSE '-' END"
+
+end Postgres
+
+/-- A pack appends a Merkle block, the changed path of a radix index, then a
+    footer. An odd pointer denotes a footer, an even pointer an index page.
+    The page before the last intact footer is the current root. -/
+private def word (n : Nat) := Id.run do
+  let mut b := ByteArray.empty
+  for i in [:8] do b := b.push (n >>> (8*(7-i))).toUInt8
+  return b
+
+private def footer (digest : ByteArray → m ByteArray) (h start count pos : Nat) : m ByteArray := do
+  let body := encode [(h,0)] ++ word start ++ word count ++ word pos ++ "GLPACK01".toUTF8
+  return body ++ (← digest body)
+
+private def leaf (digest : ByteArray → m ByteArray) (read : Nat → m ByteArray)
+    (pos : Nat) : m (Option (Nat × Nat × Nat)) := do
+  let b ← read pos
+  if b.extract 88 96 != "GLPACK01".toUTF8 then return none
+  let h := number (b.extract 0 32)
+  let start := number (b.extract 64 72)
+  let count := number (b.extract 72 80)
+  if start + count >= pos || b != (← footer digest h start count pos) then return none
+  return some (h,start,count)
+
+private def digit (h d : Nat) := (h >>> (252-4*d)) % 16
+
+def locate (digest : ByteArray → m ByteArray) (read : Nat → m ByteArray)
+    (pages h : Nat) (bad : m (Option (Nat × Nat))) : m (Option (Nat × Nat)) := do
+  let mut endPos := pages
+  while endPos > 0 do
+    if (← leaf digest read (endPos-1)).isSome then break
+    endPos := endPos-1
+  if endPos == 0 then return none
+  let mut page := endPos-2
+  for d in [:64] do
+    let b ← read page
+    let i := 8 * digit h d
+    let ptr := number (b.extract i (i+8))
+    if ptr == 0 then return none
+    if ptr % 2 == 1 then
+      if ptr/2 >= endPos then return ← bad
+      let some (key,start,count) ← leaf digest read (ptr/2) | return ← bad
+      return if h == key then some (start,count) else none
+    if ptr/2-1 >= page then return ← bad
+    page := ptr/2-1
+  bad
+
+def appendBlock (digest : ByteArray → m ByteArray) (read : Nat → m ByteArray)
+    (size h : Nat) (block : ByteArray) (bad : m ByteArray) : m ByteArray := do
+  let mut endPos := size / 128
+  while endPos > 0 do
+    if (← leaf digest read (endPos-1)).isSome then break
+    endPos := endPos-1
+  let blank := ByteArray.mk (Array.replicate 128 0)
+  let patch := fun (b : ByteArray) (d ptr : Nat) =>
+    let i := 8 * digit h d
+    b.extract 0 i ++ word ptr ++ b.extract (i+8) 128
+  let mut path := []
+  let mut ptr := if endPos == 0 then 0 else 2*(endPos-1)
+  for d in [:64] do
+    if ptr % 2 == 1 then
+      let some (old,_,_) ← leaf digest read (ptr/2) | return ← bad
+      if old == h then return ← bad
+      if digit old d != digit h d then
+        let i := 8 * digit old d
+        path := (blank.extract 0 i ++ word ptr ++ blank.extract (i+8) 128,d) :: path
+        break
+      path := (blank,d) :: path
+    else
+      let b ← if ptr == 0 then pure blank else read (ptr/2-1)
+      path := (b,d) :: path
+      let i := 8 * digit h d
+      ptr := number (b.extract i (i+8))
+      if ptr == 0 then break
+  let start := (size+127)/128
+  let count := block.size/128
+  let pos := start+count+path.length
+  let mut bytes := blank.extract 0 (128*start-size) ++ block
+  ptr := 2*pos+1
+  let mut page := start+count
+  for (b,d) in path do
+    bytes := bytes ++ patch b d ptr
+    ptr := 2*(page+1)
+    page := page+1
+  return bytes ++ (← footer digest h start count pos)
+
+end Store
+end Graphlang

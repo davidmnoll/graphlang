@@ -480,6 +480,27 @@ theorem bound_here :
     exact rest
   · exact fun h => ⟨_,_,_,_,rfl,.here,h⟩
 
+/-- With a fixed question and a workspace that only grows with its facts,
+    positive reachability cannot implement the uniqueness premise of Bound.
+    This does not rule out passing the entire argument graph as data. -/
+theorem bound_not_positive (ty slot x y : Node) (workspace : Node → Node)
+    (mono : ∀ a b, SubNode a b → SubNode (workspace a) (workspace b)) :
+    ¬ ∀ args, Bound (push (singleRow ty slot) args zero) (reference ty 0 slot) zero ↔
+      Nonempty (Reach (workspace args) x y) := by
+  intro represents
+  let small := singleRow zero slot
+  let big := ofRows [(zero,slot),(one,slot)]
+  have sub : SubNode small big := by
+    intro v k h
+    obtain ⟨rfl,rfl⟩ := (has_singleRow ..).mp h
+    exact (has_ofRows ..).mpr (by simp)
+  have unique : Bound (push (singleRow ty slot) small zero) (reference ty 0 slot) zero :=
+    bound_here.mpr ⟨(has_singleRow ..).mpr ⟨rfl,rfl⟩, (has_singleRow ..).mpr ⟨rfl,rfl⟩,
+      fun _ h => ((has_singleRow ..).mp h).1⟩
+  obtain ⟨s⟩ := (represents small).mp unique
+  have impossible := (represents big).mpr ⟨reach_mono (mono _ _ sub) s⟩
+  exact zero_ne_one ((bound_here.mp impossible).2.2 one ((has_ofRows ..).mpr (by simp))).symm
+
 theorem bound_outer :
     Bound (push d a env) (reference ty (n+1) slot) v ↔ Bound env (reference ty n slot) v := by
   constructor

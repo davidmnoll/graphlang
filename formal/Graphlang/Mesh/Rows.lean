@@ -8,8 +8,6 @@ the same members have the same stored form (`canon_ext`). This is the storage co
 
 Multiplicity is therefore not a property of storage. Where a count matters it has to be
 carried in the rows themselves.
-
-Decided 2026-12-18. `Mesh/Stored` applies it to the store's node hash.
 -/
 
 namespace Graphlang.Mesh.Rows
