@@ -49,6 +49,32 @@ def tree(keys):
         return sha256((hi-lo).to_bytes(8,'big') + keys[i] + visit(lo,i) + visit(i+1,hi)).digest()
     return visit(0,len(keys))
 
+def unpack_pages(records):
+    if not records or records[len(records)//2][:8] != b'GLBYTE01':
+        return [r[:64] for r in records]
+    header = records[len(records)//2][:16]
+    n = int.from_bytes(header[8:], 'big')
+    leaves = 1
+    while n//leaves > 112:
+        leaves *= 2
+    if n < 2 or len(records) != 2*leaves-1 or any(r[:16] != header for r in records):
+        raise ValueError('invalid packed rows')
+    indices = [tree([])]
+    while len(indices) < max(n,8):
+        indices.append(tree([indices[-1]+indices[0]]))
+    keys = sorted(indices[:n])
+    def visit(lo,hi,start,count):
+        mid = (lo+hi)//2
+        row = records[start+count//2]
+        if count == 1:
+            for k,b in zip(keys[lo:hi],row[16:]):
+                yield k+tree(sorted(indices[i]+indices[1] for i in range(8) if b & (1<<i)))
+        else:
+            yield from visit(lo,mid,start,count//2)
+            yield keys[mid][:16]+row[16:64]
+            yield from visit(mid+1,hi,start+count//2+1,count//2)
+    return list(visit(0,n,0,len(records)))
+
 def locate(file, key):
     def page(n):
         file.seek(128*n)
@@ -133,7 +159,8 @@ def sync_stdlib(directory):
                             if not row and remote: break
                             if len(row) != 128:
                                 raise ValueError('partial row')
-                            pairs.append(row[:64])
+                            pairs.append(row)
+                    pairs = unpack_pages(pairs)
                     if tree(pairs) == h:
                         break
                 except (OSError, URLError, ValueError):

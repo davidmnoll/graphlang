@@ -320,6 +320,28 @@ with tempfile.TemporaryDirectory() as cwd:
         with path.open('rb') as f:
             f.seek(off)
             return f.read(size)
+    # Byte records are still ordinary sets with exactly the same Merkle root.
+    codec = runpy.run_path('../formal/closure.py')
+    enc = lambda h: int(h).to_bytes(32,'big')
+    octets = [make(*[(u,index(i)) for i in range(8) if b & (1<<i)]) for b in range(256)]
+    for n,pages in [(2,1),(64,1),(112,1),(113,3),(225,3),(226,7),(256,7)]:
+        entries = sorted([(octets[i],index(i)) for i in range(n)],key=lambda r:int(r[1]))
+        packed = make(*reversed(entries),entries[0])
+        block = blockBytes(packed)
+        assert len(block)==128*pages and rows(packed)==entries
+        rawPairs = [enc(k)+enc(v) for v,k in entries]
+        assert codec['tree'](rawPairs)==enc(packed)
+        assert codec['unpack_pages']([block[i:i+128] for i in range(0,len(block),128)])==rawPairs
+    offset = span(packed)[0]
+    with path.open('r+b') as f:
+        f.seek(offset+16)
+        f.write(bytes([block[16]^1]))
+    assert single('lookup',packed,entries[-1][1])==entries[-1][0]
+    assert raw('lookup',packed,entries[0][1])[-1].startswith('error')
+    with path.open('r+b') as f:
+        f.seek(offset)
+        f.write(block)
+    print('Passed compact byte records, Merkle identity and lazy page verification',flush=True)
     start,_ = span(wide)
     original = blockBytes(wide)
     def restore():

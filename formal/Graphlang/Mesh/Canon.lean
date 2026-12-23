@@ -628,52 +628,168 @@ private def encode (rows : List (Nat × Nat)) : ByteArray := Id.run do
 
 variable {m : Type → Type} [Monad m]
 
-private def hashRow (digest : ByteArray → m ByteArray) (n : Nat) (record : ByteArray) : m Nat := do
-  let mut bytes := ByteArray.emptyWithCapacity 136
-  for i in [:8] do bytes := bytes.push (n >>> (8 * (7-i))).toUInt8
-  return number (← digest (bytes ++ record))
+private def word (n : Nat) := Id.run do
+  let mut b := ByteArray.empty
+  for i in [:8] do b := b.push (n >>> (8*(7-i))).toUInt8
+  return b
 
-/-- In-order, fixed-width Merkle tree. The size fixes all subtree boundaries. -/
-def tree (digest : ByteArray → m ByteArray) (rows : List (Nat × Nat)) : m (Nat × ByteArray) := do
-  let pairs := (Rows.canon Rows.pairOrder (rows.map Prod.swap)).toArray
-  let empty := number (← digest ByteArray.empty)
-  let rec build (lo hi : Nat) : StateT (Array ByteArray) m Nat := do
+/-- Hash the very same canonical rows for ordinary and compressed storage.
+    Keep hashes as bytes throughout the recursion. -/
+private def merkle (digest : ByteArray → m ByteArray) (empty : ByteArray)
+    (n : Nat) (pair : Nat → ByteArray) (keep : Bool) : m (Nat × Array ByteArray) := do
+  let rec build (lo hi : Nat) : StateT (Array ByteArray) m ByteArray := do
     if hi ≤ lo then return empty
     let i := (lo+hi)/2
-    let record := encode [pairs[i]!, (← build lo i, ← build (i+1) hi)]
-    modify (·.set! i record)
-    liftM (hashRow digest (hi-lo) record)
-  let (root,records) ← build 0 pairs.size (Array.replicate pairs.size ByteArray.empty)
+    let record := pair i ++ (← build lo i) ++ (← build (i+1) hi)
+    if keep then modify (·.set! i record)
+    liftM (digest (word (hi-lo) ++ record))
+  let (root,records) ← build 0 n (if keep then Array.replicate n ByteArray.empty else #[])
+  return (number root,records)
+
+/-- A dictionary of ordinary graph addresses, derived from the index and
+    bit-set constructors. No extra kind of value is introduced. -/
+structure Alphabet where
+  keys : Array (Nat × ByteArray) := #[]
+  values : Array Nat := #[]
+  codes : Std.TreeMap Nat UInt8 := ∅
+  encoded : Array ByteArray := #[]
+  deriving Inhabited
+
+def bitPositions (byte : Nat) := (List.range 8).filter byte.testBit
+
+private def alphabet (digest : ByteArray → m ByteArray) (n : Nat) (known : Alphabet) : m Alphabet := do
+  let empty ← digest ByteArray.empty
+  let mut keys := known.keys
+  if keys.isEmpty then keys := keys.push (number empty,empty)
+  while keys.size < max 8 n do
+    let key ← digest (word 1 ++ keys.back!.2 ++ empty ++ empty ++ empty)
+    keys := keys.push (number key,key)
+  if !known.values.isEmpty then return {known with keys}
+  let mut dict : Alphabet := {keys}
+  for b in [:256] do
+    let pairs := (bitPositions b).map (fun i => (keys[i]!.1,keys[1]!.1))
+    let rows := (Rows.canon Rows.pairOrder pairs).toArray
+    let (v,_) ← merkle digest empty rows.size (fun i => encode [rows[i]!]) false
+    dict := {dict with values := dict.values.push v, codes := dict.codes.insert v b.toUInt8,
+                       encoded := dict.encoded.push ((encode [(v,0)]).extract 0 32)}
+  return dict
+
+private initialize knownAlphabet : IO.Ref Alphabet ← IO.mkRef {}
+
+/-- Both the native process and the reactor memoize the same immutable
+    constructor addresses. No user data is cached here. -/
+def dictionary (digest : ByteArray → m ByteArray) (lift : BaseIO Alphabet → m Alphabet)
+    (n : Nat) : m Alphabet := do
+  let prior ← lift knownAlphabet.get
+  if prior.keys.size ≥ n then return prior
+  let dict ← alphabet digest n prior
+  lift (knownAlphabet.modifyGet fun current => (dict, if current.keys.size ≥ dict.keys.size then current else dict))
+
+private def marker := "GLBYTE01".toUTF8
+
+-- A page holds a 16-byte header and up to 112 byte values. Above that,
+-- retain the ordinary Merkle branch points to support authenticated seeks.
+private def pages (n : Nat) := Id.run do
+  let mut leaves := 1
+  while n / leaves > 112 do leaves := 2*leaves
+  return 2*leaves-1
+
+private def ordered (dict : Alphabet) (n : Nat) :=
+  (dict.keys.extract 0 n).qsort (fun a b => a.1 < b.1)
+
+private def pack? (pairs : Array (Nat × Nat)) (dict : Alphabet) : Option ByteArray := do
+  let keys := ordered dict pairs.size
+  let mut data := ByteArray.emptyWithCapacity pairs.size
+  for (key,v) in pairs, (k,_) in keys do
+    guard (key == k)
+    data := data.push (← dict.codes.get? v)
+  return data
+
+private def compact (data : ByteArray) (records : Array ByteArray) : ByteArray := Id.run do
+  let header := marker ++ word data.size
+  let rec emit (lo hi count : Nat) (out : ByteArray) : ByteArray :=
+    if count ≤ 1 then
+      out ++ header ++ data.extract lo hi ++ ByteArray.mk (Array.replicate (112-(hi-lo)) 0)
+    else
+      let i := (lo+hi)/2
+      let left := emit lo i (count/2) out
+      emit (i+1) hi (count/2) (left ++ header ++ records[i]!.extract 16 128)
+  return emit 0 data.size (pages data.size) (ByteArray.emptyWithCapacity (128*pages data.size))
+
+def tree (digest : ByteArray → m ByteArray) (rows : List (Nat × Nat))
+    (lookup : Nat → m Alphabet)
+    (keep := true) : m (Nat × ByteArray) := do
+  let pairs := (Rows.canon Rows.pairOrder (rows.map Prod.swap)).toArray
+  let (root,records) ← merkle digest (← digest ByteArray.empty) pairs.size (fun i => encode [pairs[i]!]) keep
+  if !keep then return (root,ByteArray.empty)
+  if pairs.size > 1 then
+    let small ← lookup 8
+    if small.codes.contains pairs[0]!.2 then
+      let dict ← lookup pairs.size
+      if let some data := pack? pairs dict then return (root,compact data records)
   return (root,records.foldl (· ++ ·) (ByteArray.emptyWithCapacity (128*pairs.size)))
 
-inductive Task where
-  | subtree (lo hi hash : Nat)
-  | row (i v k : Nat)
+structure Packed where
+  dict : Alphabet
+  keys : Array (Nat × ByteArray)
+  start : Nat
+  count : Nat
 
+inductive Task where
+  | subtree (lo hi hash : Nat) (packed : Option Packed := none)
+  | row (i v k : Nat)
 
 abbrev Step := Option ((Nat × Nat × Nat) × List Task)
 
 /-- Both hosts supply just a digest and positional reads. Authenticate the
     path to each answer before yielding it, leaving siblings suspended. -/
 def advance (digest : ByteArray → m ByteArray) (read : Nat → m ByteArray)
-    (bad : m Step) (empty lower upper : Nat) (stack : List Task) : m Step := do
+    (bad : m Step) (empty lower upper : Nat) (stack : List Task)
+    (lookup : Nat → m Alphabet) : m Step := do
   let mut work := stack
   while let task :: rest := work do
     work := rest
     match task with
     | .row i v k => return some ((i,v,k),rest)
-    | .subtree lo hi hash =>
-      if hi == lo then
+    | .subtree lo endPos hash layout =>
+      if endPos == lo then
         unless hash == empty do return ← bad
         continue
+      let pos := layout.elim ((lo+endPos)/2) (fun p => p.start+p.count/2)
+      let mut bytes ← read pos
+      unless bytes.size == 128 do return ← bad
+      let mut hi := endPos
+      let mut packed := layout
+      let normal ← if layout.isSome then pure false else pure (number (← digest (word (hi-lo) ++ bytes)) == hash)
+      unless normal do
+        unless bytes.extract 0 8 == marker do return ← bad
+        let n := number (bytes.extract 8 16)
+        if packed.isNone then
+          unless lo == 0 && n > 1 && pages n == hi do return ← bad
+          let dict ← lookup n
+          packed := some ⟨dict,ordered dict n,0,hi⟩
+          hi := n
+        let some p := packed | return ← bad
+        unless n == p.keys.size do return ← bad
+        if p.count == 1 then
+          let code := fun i => (bytes[16+i]!).toNat
+          let pair := fun i => p.keys[lo+i]!.2 ++ p.dict.encoded[code i]!
+          let (actual,_) ← merkle digest (← digest ByteArray.empty) (hi-lo) pair false
+          unless actual == hash && bytes.extract (16+hi-lo) 128 == ByteArray.mk (Array.replicate (112-(hi-lo)) 0) do return ← bad
+          for j in [:hi-lo] do
+            let i := hi-1-j
+            let k := p.keys[i]!.1
+            if lower ≤ k && k < upper then work := .row i p.dict.values[code (i-lo)]! k :: work
+          continue
+        let key := p.keys[(lo+hi)/2]!.2.extract 0 16
+        bytes := key ++ bytes.extract 16 128
+        unless number (← digest (word (hi-lo) ++ bytes)) == hash do return ← bad
       let i := (lo+hi)/2
-      let bytes ← read i
-      unless bytes.size == 128 && (← hashRow digest (hi-lo) bytes) == hash do return ← bad
-      let word := fun j => number (bytes.extract j (j+32))
-      let k := word 0
-      if k < upper then work := .subtree (i+1) hi (word 96) :: work
-      if lower ≤ k && k < upper then work := .row i (word 32) k :: work
-      if lower ≤ k then work := .subtree lo i (word 64) :: work
+      let field := fun j => number (bytes.extract j (j+32))
+      let k := field 0
+      if k < upper then work := .subtree (i+1) hi (field 96) (packed.map fun p => {p with start := pos+1, count := p.count/2}) :: work
+      if lower ≤ k && k < upper then work := .row i (field 32) k :: work
+      if lower ≤ k then work := .subtree lo i (field 64) (packed.map fun p => {p with count := p.count/2}) :: work
   return none
 
 def emptyHash (digest : ByteArray → m ByteArray) : m Nat := number <$> digest ByteArray.empty
@@ -737,7 +853,11 @@ def put (h : Nat) (block : ByteArray) (rows : List (Nat × Nat)) : String :=
   let children := String.intercalate "," ((rows.flatMap fun (l,r) => [toString l,toString r]))
   let valid := if children.isEmpty then "TRUE" else
     s!"NOT EXISTS (SELECT FROM unnest(ARRAY[{children}]::numeric[]) AS child(n) WHERE NOT EXISTS (SELECT FROM graphlang_nodes WHERE id=child.n))"
-  s!"WITH data AS (SELECT {bytes block} AS b), added AS (INSERT INTO graphlang_nodes SELECT {h},b FROM data WHERE {valid} ON CONFLICT DO NOTHING RETURNING id) SELECT CASE WHEN EXISTS(SELECT FROM added) THEN 'ok' WHEN EXISTS(SELECT FROM graphlang_nodes,data WHERE id={h} AND graphlang_nodes.data=data.b) THEN 'ok' ELSE 'check' END"
+  -- A freshly verified encoding of the same rows may occupy fewer pages.
+  -- Replace the representation atomically without moving any reference.
+  s!"WITH data AS (SELECT {bytes block} AS b), added AS (INSERT INTO graphlang_nodes SELECT {h},b FROM data WHERE {valid} " ++
+    "ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data WHERE octet_length(graphlang_nodes.data)>octet_length(EXCLUDED.data) RETURNING id) " ++
+    s!"SELECT CASE WHEN EXISTS(SELECT FROM added) THEN 'ok' WHEN EXISTS(SELECT FROM graphlang_nodes,data WHERE id={h} AND graphlang_nodes.data=data.b) THEN 'ok' ELSE 'check' END"
 
 def publish (key : Nat) (expected : Option ByteArray) (next : Nat) (data : ByteArray) :=
   let action := match expected with
@@ -750,11 +870,6 @@ end Postgres
 /-- A pack appends a Merkle block, the changed path of a radix index, then a
     footer. An odd pointer denotes a footer, an even pointer an index page.
     The page before the last intact footer is the current root. -/
-private def word (n : Nat) := Id.run do
-  let mut b := ByteArray.empty
-  for i in [:8] do b := b.push (n >>> (8*(7-i))).toUInt8
-  return b
-
 private def footer (digest : ByteArray → m ByteArray) (h start count pos : Nat) : m ByteArray := do
   let body := encode [(h,0)] ++ word start ++ word count ++ word pos ++ "GLPACK01".toUTF8
   return body ++ (← digest body)

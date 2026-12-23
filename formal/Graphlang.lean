@@ -23,6 +23,8 @@ namespace Store
 @[extern "graphlang_read_record"] private opaque readRecord
     (file : @& IO.FS.Handle) (index : UInt64) : IO ByteArray
 
+private def letters := dictionary digest (fun x => do x)
+
 private def findBlock (fd : IO.FS.Handle) (size root : Nat) :=
   locate digest (fun i => readRecord fd i.toUInt64) (size/128) root
     (throw (IO.userError "damaged pack index"))
@@ -39,7 +41,7 @@ private def cursor (root count lower upper : Nat) (read : Nat → IO ByteArray) 
   let empty ← emptyHash digest
   let work ← IO.mkRef [Store.Task.subtree 0 count root]
   return do
-    let step ← advance digest read (throw bad) empty lower upper (← work.get)
+    let step ← advance digest read (throw bad) empty lower upper (← work.get) letters
     work.set (step.map Prod.snd |>.getD [])
     return step.map Prod.fst
 
@@ -92,10 +94,10 @@ def directory (path : System.FilePath) (syncOnPublish : Bool := false) : Store :
     let some root ← decodeHead digest key bytes | throw (IO.userError "damaged root")
     discard (← openTree pack root 0 (2^256))
     return some root
-  { addressRows := fun rows => Prod.fst <$> tree digest rows
+  { addressRows := fun rows => Prod.fst <$> tree digest rows letters false
     range := openTree pack
     putRows := fun rows => do
-      let (h,bytes) ← tree digest rows
+      let (h,bytes) ← tree digest rows letters
       locked path do
         let fresh := !(← pack.pathExists)
         IO.FS.withFile pack .append fun out => do
@@ -144,10 +146,10 @@ def postgres (sql : String → IO String) : IO Store := do
     let cur ← range h 0 (2^256)
     while (← cur).isSome do pure ()
   return {
-    addressRows := fun rows => Prod.fst <$> tree digest rows
+    addressRows := fun rows => Prod.fst <$> tree digest rows letters false
     range
     putRows := fun rows => do
-      let (h,block) ← tree digest rows
+      let (h,block) ← tree digest rows letters
       let q := Postgres.put h block rows
       let mut result ← sql q
       -- ON CONFLICT may have waited for a concurrent insert not yet

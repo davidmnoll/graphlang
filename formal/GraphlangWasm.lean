@@ -8,7 +8,13 @@ variable {m : Type → Type} [Monad m] {N σ : Type} [DecidableEq N] [Ord N]
 /-- Record positions are ordinary structural indices. A sequence retains
     distinct occurrences even when values coincide. -/
 def record (s : Stdlib.Access m N σ) (put : FNode → m N) (xs : List N) : m N := do
-  s.make (← xs.zipIdx.mapM fun (x,i) => do return (x,← put (fIndex i)))
+  let zero ← put fZero
+  let mut index := zero
+  let mut rows := []
+  for x in xs do
+    unless rows.isEmpty do index ← s.make [(zero,index)]
+    rows := (x,index) :: rows
+  s.make rows.reverse
 
 private def witness (s : Stdlib.Access m N σ) (put : FNode → m N) (w : Trace N)
     (position : Nat → m N := fun i => put (fIndex i)) : m N := do
@@ -27,7 +33,7 @@ private def witness (s : Stdlib.Access m N σ) (put : FNode → m N) (w : Trace 
 def symbol (s : Stdlib.Access m N σ) (put : FNode → m N) (name : String) : m N := do
   let one ← put fOne
   let bytes ← name.toUTF8.data.toList.mapM fun byte => do
-    let bits := (List.range 8).filter (fun i => byte.toNat.testBit i)
+    let bits := Store.bitPositions byte.toNat
     s.make (← bits.mapM fun i => do return (one,← put (fIndex i)))
   record s put bytes
 
@@ -359,6 +365,7 @@ def publishVersion (s : Stdlib.Access IO N σ) (put : FNode → IO N) (lib input
     No graph is recursively serialized across the reactor boundary. -/
 private inductive Reply where
   | finish (status : String)
+  | memo (step : BaseIO Store.Alphabet) (resume : Store.Alphabet → Reply)
   | later (resume : Unit → Reply)
   | ask (request : String) (resume : String → Reply)
 
@@ -397,6 +404,8 @@ private def digest (bytes : ByteArray) : Host ByteArray := do
   unless result.size == 32 do return ← failed "invalid digest"
   return result
 
+private def letters := Store.dictionary digest (fun action k => .memo action k)
+
 private def storage (request : String) (send : String → Host Bool) : Host Unit := do
   let address := fun (arg : String) => do
     let some n := arg.toNat? | return ← failed "invalid address"
@@ -420,7 +429,7 @@ private def storage (request : String) (send : String → Host Bool) : Host Unit
       rows := (← address v,← address k) :: rows
       rest := tail
     unless rest.isEmpty do return ← failed "invalid pair"
-    let (h,bytes) ← Store.tree digest rows
+    let (h,bytes) ← Store.tree digest rows letters
     if request.startsWith "pgPut" then
       let query := Store.Postgres.put h bytes rows
       let mut result ← ask ("sql " ++ query)
@@ -442,7 +451,7 @@ private def storage (request : String) (send : String → Host Bool) : Host Unit
     let read := fun (i : Nat) => do bytesOf (← ask s!"read {i}")
     let empty ← Store.emptyHash digest
     let mut todo := [Store.Task.subtree 0 (n/128) root]
-    while let some ((i,v,k),tail) ← Store.advance digest read (failed "damaged node") empty lower upper todo do
+    while let some ((i,v,k),tail) ← Store.advance digest read (failed "damaged node") empty lower upper todo letters do
       unless ← send s!"{i} {v} {k}" do break
       todo := tail
   | ["encodeHead",k,h] =>
@@ -481,6 +490,7 @@ def eval (input : String) : IO String := do
     | none => start data (fun _ => .finish "done")
   repeat
     match current with
+    | .memo action resume => current := resume (← action)
     | .later resume => current := resume ()
     | .finish status => return status
     | .ask request resume =>
