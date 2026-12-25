@@ -710,7 +710,16 @@ def main (args : List String) : IO Unit := do
         delta=scoped('taskOutline','delta',named(before=previousLevel,after=row))
         merge=scoped('taskOutline','merge',named(base=previousLevel,local=named(children=a),incoming=named(children=b)))
         under=scoped('prefix','under',named(root=trie,path=symbol('posts/2')))
-        requests=(allocation,issue,demand,pay,template,instance,search,run_search,
+        launch=scoped('template','input',named(key=symbol('command')))
+        parent=named(agent=at(single('run',launch),0))
+        private=named(agent=z)
+        scopes=record(z,parent,private)
+        resolved=scoped('scope','resolve',named(scopes=scopes,key=symbol('agent')))
+        assert at(single('run',resolved),0)==named(source=parent,value=at(single('run',launch),0))
+        cmd=named(program=symbol('example'),args=record(symbol('literal')))
+        rendered=scoped('scope','render',named(scopes=scopes,key=symbol('agent'),inputs=named(command=cmd)))
+        assert at(single('run',rendered),0)==named(source=parent,command=cmd)
+        requests=(resolved,rendered,allocation,issue,demand,pay,template,instance,search,run_search,
                   group_start,group_vote,succ,pred,cons,increment,decrement,high,lsb,take,
                   deep,delta,merge,under,concat,ordered,app('previous',v3),scopedHit,ambiguous)
         for req in requests:

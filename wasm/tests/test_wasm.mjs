@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
-import {load,connectMcp,openProject,gitRepository} from '../dist/graphlang-wasm.mjs'
+import {load,connectMcp,openProject,gitRepository,subprocess} from '../dist/graphlang-wasm.mjs'
 
 const binary = readFileSync(new URL('../dist/graphlang.wasm',import.meta.url))
 assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(binary)),[])
@@ -185,14 +185,66 @@ console.log('Passed scoped graph aliases, callable exports and handler isolation
 }
 const within = async name => ({scope:await lookup(stdlib,name)})
 {
-  const templates = {scope:await lookup(stdlib,'template')}
-  const make = (op,input)=>call(op,input,templates)
-  const constant = value=>make('literal',{value})
-  const param = key=>make('input',{key})
-  const fields = async pairs=>{
-    let base = await lookup(templates.scope,'empty')
-    for (const [key,value] of pairs) base = await make('field',{base,key,value})
-    return base
+  async function templateTools({call,lookup,stdlib}) {
+    const templates = {scope:await lookup(stdlib,'template')}
+    const make = (op,input)=>call(op,input,templates)
+    const constant = value=>make('literal',{value})
+    const param = key=>make('input',{key})
+    const fields = async pairs=>{
+      let base = await lookup(templates.scope,'empty')
+      for (const [key,value] of pairs) base = await make('field',{base,key,value})
+      return base
+    }
+    return {templates,make,constant,param,fields}
+  }
+  const {templates,make,constant,param,fields} = await templateTools(graph)
+  // The graph resolves the nearest declaration before evaluating its template.
+  // The home frame stays outside the public project.
+  {
+    const graph = await load({indexedDB:new (await import('fake-indexeddb')).IDBFactory()})
+    const {symbol,named,record,call,index,lookup,stdlib,empty:z} = graph
+    const within = async name=>({scope:await lookup(stdlib,name)})
+    const {constant,param,fields} = await templateTools(graph)
+    const u = await index(1), left = await graph.text('home'), right = await graph.text('here')
+    const key = await symbol('agent'), prompt = await symbol('prompt'), mcp = await symbol('mcp')
+    const scopes = await within('scope')
+    const arg = await graph.text('two words; $(false) "quoted"')
+    const scope = await graph.text('project/item')
+    const inputs = await named({prompt:arg,mcp:scope})
+    const script = await graph.text('if (process.argv[1] !== '+JSON.stringify(await graph.readText(arg))+' || process.argv[2] !== "project/item") process.exit(2)')
+    const args = await fields([[z,await constant(await graph.text('-e'))],[u,await constant(script)],
+      [await index(2),await param(prompt)],[await index(3),await param(mcp)]])
+    const agent = await fields([[await symbol('program'),await constant(await graph.text(process.execPath))],
+      [await symbol('args'),args]])
+    const parent = await named({agent})
+    const fallback = await named({agent:await constant(left)})
+    const here = await named({title:right})
+    const request = {key,scopes:await record(here,parent,fallback),inputs}
+    const preview = await call('render',request,scopes)
+    assert.equal(await lookup(preview,'source'),parent)
+    const home = await call('render',{...request,scopes:await record(here,z,fallback)},scopes)
+    assert.equal(await lookup(home,'source'),fallback)
+    assert.equal(await lookup(home,'command'),left)
+    assert.equal(await call('resolve',{key,scopes:await record(z,here)},scopes),undefined)
+    await assert.rejects(call('render',{...request,inputs:z},scopes),/Unresolved/)
+    const conflict = await graph.store.make([[agent,key],[await constant(left),key]])
+    await assert.rejects(call('resolve',{key,scopes:await record(conflict,fallback)},scopes),/Unresolved/)
+    const malicious = await named({agent:await lookup(await lookup(stdlib,'subprocess'),'run')})
+    await assert.rejects(call('render',{...request,scopes:await record(malicious,parent)},scopes),/No handler/)
+    const command = await lookup(preview,'command')
+    await assert.rejects(call('run',command,await within('subprocess')),/No handler/)
+    const grant = await subprocess(graph,command)
+    assert.equal(grant.child,undefined)
+    assert.equal(grant.program,process.execPath)
+    assert.deepEqual(grant.args.slice(2),[await graph.readText(arg),'project/item'])
+    await assert.rejects(call('run',left,grant),/outside grant/)
+    const pid = await call('run',command,grant)
+    const child = grant.child
+    assert.equal(await graph.readText(pid),String(child.pid))
+    assert.equal(child.exitCode ?? await new Promise(resolve=>child.once('exit',resolve)),0)
+    await assert.rejects(call('run',command,grant),/outside grant/)
+    await graph.close()
+    console.log('Passed inherited graph commands, private defaults, literal argv and scoped subprocess grants')
   }
   const invoke = (fn,args)=>make('call',{fn,args})
   const method = await param(await symbol('method'))
@@ -1141,9 +1193,9 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
 {
   const {EventEmitter} = await import('node:events')
   const previous = globalThis.EventSource, originalFetch = globalThis.fetch
-  let source, allow = true, traffic = []
+  let source, openingSocket, allow = true, traffic = []
   globalThis.EventSource = class {
-    constructor(url) { this.url = url; source = this }
+    constructor(url) { this.url = url; source = this; openingSocket?.resolve() }
     close() { this.closed = true }
   }
   const response = (target=source) => Object.assign(new EventEmitter(), {
@@ -1168,51 +1220,242 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
     if (allow) return {user:'alice',client:'phone'}
   }}
   let hostRegister = (...args)=>server.register(...args)
+  const both = (id,user)=>({writes:[[user,id],[id,user]]})
   const routes = new Map()
   const route = url=>routes.get(new URL(url).pathname) ?? host
   const post = async (url,{body,headers})=>{
     const res = response()
     traffic.push(body.split(' ')[0])
-    await hostRegister(Object.assign([body],{method:'POST',socket:{},url:url.href,
+    await (routes.get(url.pathname)?.register ?? hostRegister)(Object.assign([body],{method:'POST',socket:{},url:url.href,
       headers:{host:'localhost',origin:'http://localhost',authorization:headers.Authorization,
         'x-graphlang-session':headers['X-Graphlang-Session'],'x-graphlang-link':headers['X-Graphlang-Link']}}),res,route(url))
     return {ok:res.status===200,status:res.status,text:async()=>res.body}
   }
   globalThis.fetch = post
   async function connect(credentials,asImport=false,options={},app) {
-    const endpoint = 'http://localhost/graphlang'+(app ? '/'+app : '')
+    const destination = options.to ?? server
+    const endpoint = 'http://localhost/graphlang'+(options.to ? '/'+crypto.randomUUID() : app ? '/'+app : '')
+    const register = options.to ? destination.register : hostRegister
+    if (options.to) routes.set(new URL(endpoint).pathname,{...host,register})
     if (app) routes.set('/graphlang/'+app,{app})
-    const client = asImport ? await server.importStore(endpoint,{credentials}) :
-      await load({endpoint,credentials,name:join(dir,crypto.randomUUID()),...options})
+    openingSocket = Promise.withResolvers()
+    const opening = asImport ? (options.into ?? server).importStore(endpoint,{credentials}) :
+      options.checkout ? openProject(options.checkout,{endpoint,credentials,create:options.create}) :
+      load({endpoint,credentials,name:join(dir,crypto.randomUUID()),...options})
+    await Promise.race([openingSocket.promise,opening])
     const req = {method:'GET',url:source.url.href,socket:{},
       headers:{host:'localhost',accept:'text/event-stream',origin:'https://elsewhere.invalid'}}
     const denied = response()
-    await hostRegister(req,denied,route(req.url))
+    await register(req,denied,route(req.url))
     assert.equal(denied.status,403)
     req.headers.origin = 'http://localhost'
     const advertised = new URL(req.url)
-    advertised.searchParams.set('stdlib','FOREIGN-'+server.stdlib.split('-')[1])
+    advertised.searchParams.set('stdlib','FOREIGN-'+destination.stdlib.split('-')[1])
     req.url = advertised.href
     const res = response()
-    await hostRegister(req,res,route(req.url))
+    await register(req,res,route(req.url))
     assert.equal(res.status,200)
     await res.delivered
+    const client = await opening
     if (asImport) return {client,close(){client.close();res.end()}}
     const socket = source, peer = await client.connected()
-    const [[,entry]] = await Array.fromAsync(server.store.seek(await server.peers(),peer))
-    assert.equal(await server.lookup(entry,'dataVersion'),await server.text('FOREIGN'))
+    const [[,entry]] = await Array.fromAsync(destination.store.seek(await destination.peers(),peer))
+    assert.equal(await destination.lookup(entry,'dataVersion'),await destination.text('FOREIGN'))
     assert.notEqual(await client.peers(),client.empty)
     const sid = client.identity(peer)?.session
-    return {client,peer,sid,slot:sid && await server.text(sid),close:async()=>{
+    return {client,peer,sid,slot:sid && await destination.text(sid),close:async()=>{
       res.end()
       socket.onerror()
       assert.equal(await client.peers(),client.empty)
-      assert.deepEqual(await Array.fromAsync(server.store.seek(await server.peers(),peer)),[])
-      client.close()
+      assert.deepEqual(await Array.fromAsync(destination.store.seek(await destination.peers(),peer)),[])
+      await client.close()
       assert.ok(socket.closed)
     }}
   }
   try {
+    {
+      const checkout = join(dir,'outbound')
+      const login = ()=>({user:'alice',client:'phone',token:'verified-token'})
+      const writer = ()=>({user:'bob',client:'laptop',token:'second'})
+      const denied = await connect(login)
+      await assert.rejects(denied.client.createProject())
+      await server.grantProjectCreation('alice')
+      await server.grantProjectCreation('bob')
+      await denied.close()
+      const publisher = await connect(login,false,{checkout,create:{ref:'main'}})
+      const id = publisher.client.projectId
+      const principal = await publisher.client.lookup(await publisher.client.project(),'owner')
+      assert.equal(await publisher.client.lookup(principal,'user'),await publisher.client.text('alice'))
+      await server.revokeProjectCreation('alice')
+      await assert.rejects(publisher.client.createProject())
+      const consumer = join(dir,'dependent')
+      const dependencies = {upstream:await publisher.client.readText(id)}
+      const reader = await connect(writer,false,{checkout:consumer,create:{ref:'main',dependencies}})
+      const remote = reader.client.remoteProject(id,{peer:reader.peer,submit:true})
+      const dependency = reader.client.peerProject('upstream',undefined,{submit:true})
+      const bob = await publisher.client.text('bob')
+      await assert.rejects(remote.project())
+      await publisher.client.exposeProject({writes:[[bob,id]]})
+      await assert.rejects(remote.project())
+      const blind = await remote.submitProject(await reader.client.text('blind submission'))
+      const status = await remote.receipt(blind)
+      assert.equal(await reader.client.lookup(status,'snapshot'),reader.client.empty)
+      const revoke = await publisher.client.exposeProject({writes:[[id,bob]]})
+      const initial = await publisher.client.project()
+      assert.equal(await remote.project(),initial)
+      await assert.rejects(remote.submitProject(reader.client.empty))
+      const update = Promise.withResolvers()
+      const stop = await dependency.depend(null,v=>{if(v && v.root!==initial) update.resolve(v.root)},{live:true})
+      const next = await publisher.client.bind(initial,'todos',await publisher.client.text('new'))
+      assert.ok(await publisher.client.publishProject(initial,next))
+      assert.equal(await update.promise,next)
+      await stop()
+      await publisher.client.exposeProject(both(id,bob))
+      await revoke()
+      await publisher.close()
+      const item = await reader.client.named({title:await reader.client.text('queued'),user:await reader.client.text('alice')})
+      const ticket = await dependency.submitProject(item)
+      assert.equal(await remote.receipt(ticket),ticket)
+      await reader.close()
+      const originalServer = server
+      server = await load({name:join(dir,'server')})
+      try {
+        const back = await connect(login,false,{checkout})
+        const project = back.client
+        const hide = await project.exposeProject(both(id,await project.text('bob')))
+        assert.equal(await project.projectStatus(ticket),ticket)
+        assert.equal(await project.lookup(await project.lookup(ticket,'actor'),'user'),bob)
+        assert.equal(await project.lookup(ticket,'snapshot'),next)
+        const stranger = project.remoteProject(id,{peer:back.peer})
+        assert.equal(await stranger.receipt(ticket),undefined)
+        await assert.rejects(stranger.project())
+        const again = await connect(writer,false,{checkout:consumer})
+        const peer = again.client.peerProject('upstream',undefined,{submit:true})
+        const final = Promise.withResolvers()
+        const cancel = await peer.watchReceipt(ticket,h=>{if (h!==ticket) final.resolve(h)})
+        const reply = await project.replyProject(ticket,await project.text('approved'))
+        assert.equal(await final.promise,reply)
+        assert.equal(await peer.receipt(ticket),reply)
+        await cancel()
+        const arrived = Promise.withResolvers()
+        const done = await project.depend(project.inbox,v=>{if(v && v.root!==ticket && v.root!==blind) arrived.resolve(v.root)},{live:true})
+        const live = await peer.submitProject(again.client.empty)
+        assert.equal(await arrived.promise,live)
+        await done()
+        await hide()
+        await assert.rejects(peer.submitProject(item))
+        await assert.rejects(again.client.remoteProject(id,{peer:again.peer}).project())
+        await again.close()
+        await back.close()
+        console.log('Passed outbound routing, offline delivery across restart, live replies and remote dependencies')
+      } finally { await server.close(); server = originalServer }
+    }
+    {
+      const login = ()=>({user:'alice',client:'phone',token:'verified-token'})
+      const writer = ()=>({user:'bob',client:'laptop',token:'second'})
+      await server.grantProjectCreation('alice')
+      const services = {scope:await server.lookup(server.stdlib,'services')}
+      const self = (await server.localPrincipal()).user
+      const choose = (prior,candidate)=>server.call('choose',{self,prior,candidate},services)
+      const path = await server.store.make([[server.empty,self]])
+      const loop = await server.named({path})
+      assert.equal(await choose(server.empty,loop),server.empty)
+      const creator = await connect(login,false,{checkout:join(dir,'mesh-origin'),create:{ref:'main'}})
+      const origin = creator.client, id = origin.projectId
+      const bob = await origin.text('bob')
+      const a = await connect(writer)
+      const hide = await origin.exposeProject(both(id,bob))
+      const disconnectA = await a.client.routeProject(id,both(id,await a.client.text('alice')))
+      const b = await load({name:join(dir,'independent-store')})
+      const sourceB = await connect(login,true,{to:a.client,into:b})
+      const disconnectB = await b.routeProject(id,both(id,await b.text('bob')))
+      const c = await connect(writer,false,{to:b})
+      const remote = c.client.remoteProject(id,{peer:c.peer,submit:true})
+      // Import a direct path after the indirect one, then drop it. No
+      // caller selects a peer or supplies an authorization classification.
+      const direct = await connect(writer,true,{into:b})
+      const automatic = b.remoteProject(id,{submit:true})
+      assert.equal(await automatic.project(),await origin.project())
+      const first = Promise.withResolvers()
+      const unwatch = await origin.depend(origin.inbox,v=>{if(v) first.resolve(v.root)},{live:true})
+      const sent = await automatic.submitProject(await b.text('direct'))
+      assert.equal(await first.promise,sent)
+      await unwatch()
+      await origin.replyProject(sent,await origin.text('ack'))
+      await direct.close()
+      assert.equal(await automatic.project(),await origin.project())
+      const base = await origin.project()
+      assert.equal(await remote.project(),base)
+      const next = await origin.bind(base,'version',await origin.text('live update'))
+      const updated = Promise.withResolvers(), revoked = Promise.withResolvers()
+      let seen = false
+      const stop = await remote.depend(null,v=>{
+        if (v?.root===next) updated.resolve()
+        if (!v && seen) revoked.resolve()
+      },{live:true})
+      assert.ok(await origin.publishProject(base,next))
+      await updated.promise
+      seen = true
+      const arrived = Promise.withResolvers()
+      const unsub = await origin.depend(origin.inbox,v=>{if(v && v.root!==sent)arrived.resolve(v.root)},{live:true})
+      const value = await c.client.text('from a remote store')
+      const local = await remote.submitProject(value)
+      const forwarded = await arrived.promise
+      assert.equal(await origin.lookup(forwarded,'input'),value)
+      const hop = await origin.lookup(forwarded,'actor')
+      const middle = await origin.lookup(hop,'origin')
+      const sender = await origin.lookup(middle,'origin')
+      assert.equal(await origin.lookup(hop,'user'),bob)
+      assert.equal(await origin.lookup(middle,'user'),await origin.text('alice'))
+      assert.equal(await origin.lookup(sender,'session'),await origin.text(c.sid))
+      const replied = Promise.withResolvers()
+      const cancel = await remote.watchReceipt(local,h=>{ if(h!==local) replied.resolve(h) })
+      await origin.replyProject(forwarded,await origin.text('returned'))
+      assert.equal(await c.client.readText(await c.client.lookup(await replied.promise,'answer')),'returned')
+      await cancel(); await unsub()
+      // Withdrawal propagates independently for each direction.
+      const closed = Promise.withResolvers()
+      const terms = await c.client.call('paths',{id},{scope:await c.client.lookup(c.client.stdlib,'services')})
+      const watch = await c.client.depend(await c.client.lookup(terms,'incoming'),v=>{
+        if (!v) closed.resolve()
+      },{peer:c.peer,live:true})
+      await hide()
+      await Promise.all([revoked.promise,closed.promise])
+      await watch()
+      await assert.rejects(remote.project())
+      await assert.rejects(remote.submitProject(value))
+      await stop()
+      await c.close()
+      await disconnectB(); await sourceB.close(); await b.close()
+      await disconnectA(); await a.close()
+      await creator.close()
+      console.log('Passed independent stores, recursive grants, multi-hop provenance, live views, replies and withdrawal')
+    }
+    {
+      const team = await server.symbol('project team')
+      const head = await server.call('commit',{state:server.empty})
+      const members = await server.record(await server.text('alice'))
+      const group = await server.mount(team,await server.lookup(server.stdlib,'group'),{members,head})
+      const other = await connect(()=>({user:'bob',client:'laptop',token:'second'}))
+      await assert.rejects(other.client.createProject({group:await other.client.symbol('project team')}))
+      await other.close()
+      const owner = await connect(()=>({user:'alice',client:'phone',token:'verified-token'}),false,
+        {checkout:join(dir,'team'),create:{ref:'main',group:'project team'}})
+      const g = owner.client
+      const rights = {writes:[[g.projectId,await g.text('bob')]]}
+      assert.equal(await g.lookup(await g.lookup(await g.project(),'owner'),'group'),team)
+      await assert.rejects(g.exposeProject(rights))
+      const state = await g.projectOffer(rights)
+      const post = async (role,value)=>g.submit(owner.peer,await g.subpeer(team,await g.symbol(role)),value)
+      const candidate = await post('propose',await g.named({previous:await g.call('commit',{state:g.empty}),state}))
+      await g.depend(team,v=>g.adopt(v,v.root),{peer:owner.peer})
+      await post('approve',candidate)
+      await g.exposeProject(rights)
+      await assert.rejects(g.exposeProject({writes:[[await g.text('bob'),g.projectId]]}))
+      await owner.close()
+      group.close()
+      console.log('Passed group creator membership and exact publication approval')
+    }
     const down = await load({endpoint:'http://localhost/down',name:join(dir,'down')})
     const retry = down.reconnect()
     source.onerror()
@@ -1233,7 +1476,7 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
         const project = alice.client.remoteProject(address,{peer:alice.peer,submit:true})
         const reader = bob.client.remoteProject(address,{peer:bob.peer,submit:true})
         await assert.rejects(project.project())
-        const hide = await server.exposeProject({readers:[await server.text('bob')],writers:[await server.text('alice')]})
+        const hide = await server.exposeProject({writes:[[address,await server.text('bob')],...both(address,await server.text('alice')).writes]})
         const original = await server.project()
         assert.equal(await project.project(),original)
         assert.equal(await reader.project(),original)
@@ -1258,7 +1501,7 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
         assert.equal(await project.receipt(receipt),reply)
         assert.equal(await reader.receipt(receipt),undefined)
         assert.equal(await alice.client.readText(await alice.client.lookup(reply,'answer')),'done')
-        const stopReading = await server.exposeProject({readers:[await server.text('alice')]})
+        const stopReading = await server.exposeProject({writes:[[address,await server.text('alice')]]})
         await hide()
         assert.equal(await project.project(),next)
         await assert.rejects(project.submitProject(submission))
@@ -1267,6 +1510,20 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
         await during
         await assert.rejects(project.project())
         await assert.rejects(project.submitProject(submission))
+        const withdraw = await server.exposeProject(both(address,await server.text('bob')))
+        const unroute = await bob.client.routeProject(address,both(address,await bob.client.text('alice')))
+        const downstream = await connect(()=>({user:'alice',client:'phone',token:'verified-token'}),false,{to:bob.client})
+        const through = downstream.client.remoteProject(address,{peer:downstream.peer,submit:true})
+        assert.equal(await through.project(),next)
+        const delivered = Promise.withResolvers()
+        const unsubscribe = await server.depend(server.inbox,v=>{if (v && v.root!==receipt) delivered.resolve(v.root)},{live:true})
+        const item = await through.submitProject(downstream.client.empty)
+        const ticket = await delivered.promise
+        const result = Promise.withResolvers()
+        const end = await through.watchReceipt(item,value=>{if (value!==item) result.resolve(value)})
+        await server.replyProject(ticket,await server.text('from local checkout'))
+        assert.equal(await downstream.client.readText(await downstream.client.lookup(await result.promise,'answer')),'from local checkout')
+        await end(); await unsubscribe(); await downstream.close(); await unroute(); await withdraw()
         await alice.close()
         await bob.close()
         console.log('Passed remote projects, read and submit grants, live snapshots and isolated replies')
@@ -1413,6 +1670,29 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
       const {credentials:bob} = await signup('bob','phone')
       assert.notEqual(alice.user,bob.user)
       const B = await login(bob)
+      {
+        const publishing = await login(alice,{checkout:join(dir,'directory-project'),create:{ref:'main'}})
+        const owner = publishing.client, id = owner.projectId
+        const hide = await owner.exposeProject(both(id,await owner.text(bob.user)))
+        const remote = B.client.remoteProject(id,{peer:B.peer,submit:true})
+        const snapshot = await remote.project()
+        assert.equal(snapshot,await owner.project())
+        const hijack = await B.client.named({id,snapshot,writes:B.client.empty})
+        const route = await B.client.subpeer(await B.client.symbol('relay'),await B.client.symbol('offer'))
+        await assert.rejects(B.client.submit(B.peer,route,hijack))
+        const delivered = Promise.withResolvers()
+        const stop = await owner.depend(owner.inbox,v=>{if(v) delivered.resolve(v.root)},{live:true})
+        const ticket = await remote.submitProject(await B.client.named({actor:await B.client.text(alice.user)}))
+        assert.equal(await delivered.promise,ticket)
+        const author = await owner.lookup(ticket,'actor')
+        assert.equal(await owner.lookup(author,'user'),await owner.text(bob.user))
+        assert.equal(await owner.lookup(author,'client'),await owner.text(bob.client))
+        assert.equal(await owner.lookup(author,'session'),await owner.text(B.sid))
+        await stop()
+        await hide()
+        await publishing.close()
+        console.log('Passed directory-bound relay ownership and authenticated submission identity')
+      }
       {
         const hosts = new Map()
         const stop = server.onPeer((peer,id,signal,account)=>hosts.set(peer,account))
@@ -1648,6 +1928,12 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
       await assert.rejects(signup('carol','web',crypto.randomUUID()),/denied/)
       const carol = await signup('carol','web',pending.activation)
       assert.equal(carol.credentials.user,pending.user)
+      const activated = await login(carol.credentials)
+      await assert.rejects(activated.client.createProject())
+      await server.grantProjectCreation(pending.user)
+      const created = await activated.client.createProject()
+      assert.equal(await activated.client.lookup(created.owner,'user'),await activated.client.text(pending.user))
+      await activated.close()
       await assert.rejects(signup('carol','web',pending.activation),/denied/)
       await first.denyProvision(fos)
       await assert.rejects(api.provision('dan',machine),/denied/)
