@@ -1,0 +1,13 @@
+{
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "eventsource": "3.0.7",
+    "jose": "6.3.1",
+    "oidc-provider": "9.16.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.4",
+    "fake-indexeddb": "6.2.9"
+  }
+}

@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+
+binary = Path(__file__).resolve().parents[2] / "formal/.lake/build/bin/graphlang"
+if not binary.is_file():
+    raise SystemExit("Run make build in the Graphlang checkout first.")
+os.execv(binary, [str(binary), *sys.argv[1:]])

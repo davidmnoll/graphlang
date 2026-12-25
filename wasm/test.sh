@@ -1,0 +1,761 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+node tests/test_wasm.mjs
+"${WASMTIME_PYTHON:-python3}" - <<'PY'
+import configparser, os, shutil, subprocess, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+exe = Path('../formal/.lake/build/bin/graphlang').resolve()
+with tempfile.TemporaryDirectory() as cwd:
+    tmp = Path(cwd)
+    # Exercise the native library directly, including when no peer or JS host exists.
+    probe = tmp/'Imports.lean'
+    probe.write_text('''import Graphlang
+open Graphlang Fos.Core.Finite
+def checkRelative (src dest next : Store) (lib title live : Nat) (path root : System.FilePath) : IO Unit := do
+  let some remoteLib ← installStdlib src.putRows | throw (IO.userError "missing source library")
+  let nested ← src.importNode remoteLib "scl" (.inl "section") (some "remote")
+  assert! ← dest.compareExchange (← dest.symbol "section") none title
+  let outer ← dest.importNode lib "scl" (.inr nested)
+  let scopedKey ← dest.importKey lib "scl" (some "remote")
+  let scopedCatalog ← dest.putRows [(← dest.symbol path.toString,← dest.symbol "scl"),
+    (← dest.symbol (root / "dmn").toString,scopedKey)]
+  let relative ← dest.withImports lib scopedCatalog
+  assert! (← relative.readSymbol outer) == "title"
+  assert! (← relative.readSymbol live) == "two"
+  let hidden ← try discard (next.readSymbol outer); pure false catch _ => pure true
+  assert! hidden
+  IO.println "Passed nested imports with distinct bindings of the same alias"
+
+def checkComputed (src dest : Store) (lenses index source ref new catalog empty lib : Nat)
+    (make : String → List (String × Nat) → IO Nat) : IO Unit := do
+  let some remoteLens ← src.query? lenses "field" (← src.putRows [(index,← src.symbol "key")])
+    | throw (IO.userError "missing remote lens")
+  let lensRef ← dest.importNode lib "scl" (.inr remoteLens)
+  let getter ← make "input" [("key",← dest.symbol "get")]
+  let select ← make "call" [("fn",getter),("args",← make "literal" [("value",lensRef)])]
+  let params ← make "field" [("base",empty),("key",source),("value",← make "literal" [("value",ref)])]
+  let query ← make "apply" [("fn",select),("args",params)]
+  let book ← dest.putRows [(query,← dest.symbol "select")]
+  let linked ← dest.withImports lib catalog
+  assert! (← linked.query? book "select" index) == some new
+  IO.println "Passed computed getter from a remote lens on an imported document"
+
+def checkCaching (dest : Store) (inputs title source lib catalog : Nat) : IO Unit := do
+  let probes ← IO.mkRef 0
+  let counted := {dest with range := fun h lo hi => do
+    if h == inputs then probes.modify (·+1)
+    dest.range h lo hi}
+  let cached ← counted.withImports lib catalog
+  assert! (← cached.getRows inputs) == [(title,title)]
+  let once ← probes.get
+  assert! once == 1
+  assert! (← cached.resolveNode inputs) == inputs
+  assert! (← cached.getRows inputs) == [(title,title)]
+  assert! (← probes.get) == once
+  for _ in [:2] do
+    assert! (← cached.access.fibre inputs title) == [title]
+    assert! (← cached.access.fibre inputs source).isEmpty
+  assert! (← probes.get) == once + 2
+  let many ← dest.putRows [(source,title),(title,title)]
+  discard (← cached.range many 0 (2^256))
+  for _ in [:2] do
+    assert! (← cached.getRows many).length == 2
+    assert! (← cached.access.fibre many title).length == 2
+
+def main (args : List String) : IO Unit := do
+  let root : System.FilePath := args.head!
+  let path := root / "scl"
+  let src := Store.directory path true
+  let dest := Store.directory (root / "dmn") true
+  let some lib ← installStdlib dest.putRows | throw (IO.userError "bad library")
+  let catalog ← dest.putRows [(← dest.symbol path.toString, ← dest.symbol "scl")]
+  let live ← dest.importNode lib "scl" (.inl "section")
+  let post ← dest.putRows [(live,← dest.symbol "slot")]
+  let opens ← IO.mkRef 0
+  let view ← dest.withImports lib catalog fun location => do
+    opens.modify (·+1)
+    return Store.directory location
+  let [item] ← view.access.fibre post (← view.symbol "slot") | throw (IO.userError "missing slot")
+  assert! item == live && (← opens.get) == 0
+  assert! !(← path.pathExists)
+  let head ← src.symbol "section"
+  let old ← src.symbol "one"
+  let new ← src.symbol "two"
+  assert! ← src.compareExchange head none old
+  let pin ← dest.importNode lib "scl" (.inr old)
+  assert! (← view.readSymbol item) == "one"
+  assert! ← src.compareExchange head (some old) new
+  assert! (← view.readSymbol item) == "one"
+  assert! (← opens.get) == 1
+  let next ← dest.withImports lib catalog
+  assert! (← next.readSymbol item) == "two"
+  assert! (← next.readSymbol pin) == "one"
+  assert! (← next.resolveNode live) == new
+  assert! (← next.resolveNode pin) == old
+  let state ← src.putRows [(new,← src.putRows [])]
+  let ref ← dest.importNode lib "scl" (.inr state)
+  let results ← IO.mkRef #[]
+  discard <| Wasm.query next.access next.put lib "value" ref (fun v => do
+    results.modify (·.push v)
+    return true)
+  assert! (← results.get) == #[new]
+  let lenses ← Wasm.resolve next.access next.put lib "lens"
+  let index ← next.putRows []
+  let some field ← next.query? lenses "field" (← next.putRows [(index,← next.symbol "key")])
+    | throw (IO.userError "missing field lens")
+  let source ← next.symbol "source"
+  assert! (← next.query? field "get" (← next.putRows [(ref,source)])) == some new
+  let edit ← next.putRows [(ref,source),(old,← next.symbol "value")]
+  let some changed ← next.query? field "put" edit | throw (IO.userError "lens write failed")
+  assert! (← next.getRows changed) == [(old,index)]
+  assert! (← src.getRows state) == [(new,index)]
+  IO.println "Passed lens read and immutable edit through an imported value"
+  let templates ← Wasm.resolve dest.access dest.put lib "template"
+  let make := fun op (fields : List (String × Nat)) => do
+    let input ← dest.putRows (← fields.mapM fun (k,v) => do pure (v,← dest.symbol k))
+    let some result ← dest.query? templates op input | throw (IO.userError "template failed")
+    pure result
+  let title ← dest.symbol "title"
+  let header ← make "input" [("key",title)]
+  let body ← make "literal" [("value",live)]
+  let empty ← Wasm.resolve dest.access dest.put templates "empty"
+  let start ← make "field" [("base",empty),("key",title),("value",header)]
+  let page ← make "field" [("base",start),("key",source),("value",body)]
+  let pages ← dest.putRows [(page,← dest.symbol "page")]
+  let inputs ← dest.putRows [(title,title)]
+  for (reader,expected) in [(view,old),(next,new)] do
+    let some result ← reader.query? pages "page" inputs | throw (IO.userError "missing page")
+    assert! (← reader.access.fibre result title) == [title]
+    let [link] ← reader.access.fibre result source | throw (IO.userError "missing body")
+    assert! (← reader.resolveNode link) == expected
+  IO.println "Passed parameterized templates over two imported snapshots"
+  checkCaching dest inputs title source lib catalog
+  let denied ← dest.withImports lib (← dest.putRows [])
+  let rejected ← try discard (denied.readSymbol live); pure false catch _ => pure true
+  assert! rejected
+  let loop ← dest.importNode lib "local" (.inl "self")
+  assert! ← dest.compareExchange (← dest.symbol "self") none loop
+  let here ← dest.putRows [(← dest.symbol (root / "dmn").toString,← dest.symbol "local")]
+  let cyclic ← dest.withImports lib here
+  let defaults ← dest.putRows [(source,title)]
+  let fragment ← dest.putRows [(header,← dest.symbol "body"),(defaults,← dest.symbol "frontmatter")]
+  let sectionRef ← dest.importNode lib "local" (.inr fragment)
+  let callSite := fun params => do
+    let arg ← dest.putRows [(sectionRef,← dest.symbol "block"),(params,← dest.symbol "params")]
+    cyclic.query? templates "include" arg
+  assert! (← callSite index) == some source
+  assert! (← callSite inputs) == some title
+  assert! (← callSite index) == some source
+  IO.println "Passed independent frontmatter defaults on a pinned template"
+  let failed ← try discard (cyclic.getRows loop); pure false catch e => pure (e.toString.contains "cyclic import")
+  assert! failed
+  let missing ← dest.importNode lib "scl" (.inl "missing")
+  let absent ← try discard (next.getRows missing); pure false catch _ => pure true
+  assert! absent
+  let types ← dest.constructors lib dest.symbol
+  let q ← dest.scratch
+  let c : Store.Codec := ⟨q,types,fun i => q.put (fIndex i),q.symbol⟩
+  let lists ← Wasm.resolve q.access q.put lib "list"
+  let strings ← Wasm.resolve q.access q.put lib "string"
+  let xs := Array.replicate (types.layout.width+1) title
+  let long ← c.encode (.seq xs)
+  let bundle ← c.encode (.seq #[long,← c.encode (.seq #[source])])
+  assert! (← q.query? lists "flatten" bundle) == some (← c.encode (.seq (xs.push source)))
+  let raw := String.ofList (List.replicate (types.layout.width-1) 'x')
+  let parts ← c.encode (.seq #[← c.encode (.str raw),← c.encode (.str "λ")])
+  let some payload ← q.query? strings "concat" parts | throw (IO.userError "missing concat")
+  assert! payload == (← c.encode (.str (raw ++ "λ")))
+  IO.println "Passed page boundary CIDs for typed lists and UTF-8"
+  checkRelative src dest next lib title live path root
+  checkComputed src dest lenses index source ref new catalog empty lib make
+  let mut indices := #[]
+  for _ in [:types.blobLayout.width] do
+    indices := indices.push (← src.putRows (if indices.isEmpty then [] else [(indices[0]!,indices.back!)]))
+  let codec : Store.Codec := ⟨src,types,fun i => pure indices[i]!,src.symbol⟩
+  discard <| src.symbol "blob"
+  discard <| src.symbol "pages"
+  discard <| src.symbol "height"
+  let bytes := ByteArray.mk (Array.range (types.blobLayout.width+1) |>.map Nat.toUInt8)
+  let tiny := {codec with types := {types with blobLayout := {types.blobLayout with width := 3}}}
+  for n in [0,1,3,4,9,10,28] do
+    let sample := bytes.extract 0 n
+    assert! (← tiny.decodeBlob (← tiny.encodeBlob sample)) == sample
+  let image ← codec.encodeBlob bytes
+  let imageRef ← dest.importNode lib "scl" (.inr image)
+  assert! (← {codec with store := next}.decodeBlob imageRef) == bytes
+  IO.println "Passed lazy imports, live snapshots, pinned CIDs, missing grants and binary pages"
+''')
+    libs = Path('../formal/.lake/build/lib').resolve()
+    suffix = 'dylib' if os.uname().sysname == 'Darwin' else 'so'
+    flags = [f'--load-dynlib={libs}/libgraphlang_{stem}.{suffix}' for stem in ('io','Graphlang')]
+    subprocess.run(['lake','env','lean',*flags,'--run',probe,tmp],cwd='../formal',check=True)
+    store = tmp/'.graphlang'
+    cli = subprocess.Popen([exe],cwd=cwd,text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+    def raw(*args):
+        print(*args,file=cli.stdin,flush=True)
+        out = []
+        for line in cli.stdout:
+            if line == '.\n': return out
+            out.append(line.strip())
+        raise AssertionError(('CLI exited',args))
+    def run(*args):
+        out = raw(*args)
+        assert not any(l.startswith('error ') for l in out), (args,out)
+        return out
+    def single(*args):
+        [x] = run(*args)
+        return x
+    def make(*rows):
+        return single('make',*(w for row in rows for w in row))
+    def rows(h):
+        return [tuple(p.split()) for p in run('rows',h)]
+    tag = Path('../formal/data.version').read_text().strip()+'-'
+    def number(h):
+        assert h.startswith(tag) and len(h)==len(tag)+78
+        return int(h[len(tag):])
+    z = make()
+    assert raw('rows',z[len(tag):])[0].startswith('error')
+    assert raw('make',z,'FOREIGN-'+z[len(tag):])[0].startswith('error')
+    u = make((z,z))
+    ix = [z,u]
+    def index(n):
+        while len(ix)<=n: ix.append(make((z,ix[-1])))
+        return ix[n]
+    def record(*values):
+        return make(*[(v,index(i)) for i,v in enumerate(values)])
+    def at(h,n):
+        return single('lookup',h,index(n))
+    from functools import cache
+    @cache
+    def symbol(name): return single('symbol',name)
+    def named(**fields): return make(*[(v,symbol(k)) for k,v in fields.items()])
+    def app(name,h): return single('apply',lib,name,h)
+    def result(name,h): return at(single('run',app(name,h)),0)
+    assert single('put','-;0:0')==u
+    assert raw('put','-;0:9')[0].startswith('error')
+    assert raw('rows','../lock')[0].startswith('error')
+    assert raw('prefix',u,'nothex')[0].startswith('error')
+    assert raw('make',z)[0].startswith('error')
+    root = make((u,z),(z,u))
+    assert make((z,u),(u,z),(z,u))==root
+    assert single('put',single('get',root))==root
+    assert raw('rows',str(2**256))[0].startswith('error')
+    config = configparser.ConfigParser()
+    config.read('../formal/stdlib.conf')
+    lib = single('stdlib')
+    assert lib==config['stdlib']['bootstrap']
+    # The same slot is shadowed by an inner frame. The left node refers
+    # to both declarations, so neither a missing nor an ambiguous argument fits.
+    def pair(a,b): return make((a,b))
+    slot,ty = symbol('user'),symbol('identity')
+    alice,bob = symbol('alice'),symbol('bob')
+    def frame(args,outer=z,t=ty): return pair(pair(pair(t,slot),args),outer)
+    outer = frame(pair(alice,slot))
+    here,there = pair(z,slot),pair(u,slot)
+    left = make((ty,here),(ty,there))
+    bound = make((bob,here),(alice,there))
+    clause = pair(left,pair(root,bound))
+    def contextual(env):
+        return app('instantiate',named(scope=pair(clause,slot),term=slot,context=env))
+    scopedHit = contextual(frame(pair(bob,slot),outer))
+    assert at(at(single('run',scopedHit),0),0)==root
+    ambiguous = contextual(frame(make((alice,slot),(bob,slot)),outer))
+    assert not run('run',ambiguous)
+    for env in [outer,frame(z,outer),frame(pair(alice,slot),outer),frame(pair(bob,slot),outer,u)]:
+        assert not run('run',contextual(env))
+    print('Passed contextual binding, shadowing, declaration and uniqueness checks',flush=True)
+    def scoped(scope,op,arg):
+        return single('apply',single('resolve',lib,scope),op,arg)
+    branchKey = symbol('test.reference')
+    v1 = single('publishVersion',branchKey,named(state=z))
+    v2 = single('publishVersion',branchKey,named(state=u,previous=v1))
+    details = named(previous=v2,base=v1,state=root,author=root,message=z)
+    v3 = single('publishVersion',branchKey,details)
+    assert at(single('run',scoped('reference','details',v3)),0)==details
+    assert run('publishVersion',branchKey,details)==[]
+    assert single('head',branchKey)==v3
+    committee=symbol('committee')
+    group_start=scoped('group','start',named(term=committee,scope=z,input=named(head=v3,members=record(alice,bob))))
+    assert single('resolve',at(single('run',group_start),0),'receipt')==committee
+    machine=single('resolve',lib,'group')
+    ports=single('resolve',machine,'ports')
+    yes=symbol('approve')
+    snapshot=named(head=v2,members=make((yes,alice),(yes,bob)),requests=pair(pair(yes,alice),v3))
+    group_vote=single('apply',ports,'approve',named(term=committee,scope=z,program=machine,
+        snapshot=snapshot,input=v3,actor=named(user=bob,client=u,session=v1)))
+    assert single('resolve',at(single('run',group_vote),0),'receipt')==v3
+    # One typed grant goes into a bank, pays an exact demand, and leaves a witness.
+    def outline(op,**fields): return scoped('taskOutline',op,named(**fields))
+    def outline_answer(req): return at(single('run',req),0)
+    unit,asset=symbol('USD'),symbol('account')
+    allocation=outline('allocation',title=alice,unit=unit,resource=asset,amount=record(u))
+    grant=outline_answer(allocation)
+    wanted=single('resolve',grant,'content')
+    issue=outline('issue',title=bob,unit=unit,resource=asset,key=alice,allocation=grant)
+    demand=outline('requirement',title=alice,context=z,goal=wanted)
+    pay=outline('pay',bank=outline_answer(issue),requirement=outline_answer(demand),key=alice)
+    receipt=outline_answer(pay)
+    assert single('resolve',receipt,'bank')==outline_answer(outline('bank',title=bob,unit=unit,resource=asset))
+    assert result('value',single('resolve',receipt,'proof'))==wanted
+    template=outline('template',title=bob,children=pair(outline_answer(demand),alice))
+    instance=outline('instantiate',template=outline_answer(template),title=alice,request=named(scope=z,term=bob))
+    assert single('resolve',outline_answer(instance),'children')==pair(outline_answer(demand),alice)
+    search=outline('query',title=alice,context=pair(grant,bob),goal=bob,
+                   evaluator=single('resolve',single('resolve',lib,'taskOutline'),'manual'))
+    run_search=scoped('taskOutline','run',outline_answer(search))
+    assert result('value',outline_answer(run_search))==grant
+    for name,expected in [('previous',v2),('base',v1),('state',root),('author',root),('message',z)]:
+        assert result(name,v3)==expected
+    def pathop(op,**fields):
+        return single('query',single('resolve',lib,'prefix'),op,named(**fields))
+    path=symbol('posts/2026')
+    trie=pathop('put',root=z,path=path,value=v3)
+    assert pathop('under',root=trie,path=symbol('posts/2'))==named(key=path,value=v3)
+    assert pathop('get',root=trie,path=path)==v3
+    assert pathop('remove',root=trie,path=path)==z
+    succ=scoped('nat','succ',named(value=record(u)))
+    pred=scoped('nat','pred',record(z,u))
+    concat=scoped('list','concat',record(record(u,z),z,record(u,z)))
+    assert at(single('run',concat),0)==record(u,z,u,z)
+    ordered=scoped('list','each',record(u,z,u))
+    assert [at(w,0) for w in run('run',ordered)]==[u,z,u]
+    cons=scoped('list','cons',named(head=u,tail=z))
+    negative=record(record(z,u,z),u)  # -6, followed by ones
+    increment=scoped('int','succ',named(value=negative))
+    decrement=scoped('int','pred',record(z,z))
+    high=scoped('int','bitAt',named(value=negative,index=index(20)))
+    lsb=scoped('int','head',record(z,u))
+    for req,expected in [(increment,record(record(u,u,z),u)),(decrement,record(z,u)),(high,u),(lsb,u)]:
+        assert at(single('run',req),0)==expected
+    take=scoped('inventory','withdraw',named(stock=named(a=u,b=u),take=named(a=u)))
+    for req,expected in [(succ,record(z,u)),(pred,record(u)),(cons,record(u)),(take,named(b=u))]:
+        assert at(single('run',req),0)==expected
+    assert run('query',single('resolve',lib,'nat'),'pred',z)==[]
+    siblings=make((z,z),(root,z))
+    level=run('query',lib,'rows',siblings)
+    assert [single('resolve',r,'witness') for r in level]==run('query',lib,'lookup',named(scope=siblings,term=z))
+    assert [(single('resolve',r,'value'),single('resolve',r,'key')) for r in level]==rows(siblings)
+    assert run('query',single('resolve',lib,'taskOutline'),'rows',named(children=siblings))==level
+    other_edge=make((root,z))
+    assert result('add',named(node=u,after=other_edge))==siblings
+    assert result('remove',named(node=siblings,before=u))==other_edge
+    assert result('change',named(node=siblings,before=u,after=root))==make(*rows(root),*rows(other_edge))
+    judgment=named(scope=u,term=z)
+    proofs=run('query',lib,'eval',judgment)
+    assert len(proofs)==2 and proofs==[at(event,0) for event in run('run',app('eval',judgment))]
+    assert 'unresolved' in raw('query',lib,'merge',named(base=z,local=u,incoming=root))[0]
+    # A live process observes schedule changes while still serving requests.
+    schedule,source,log=map(symbol,('cron','source','cron.log'))
+    value=single('resolve',lib,'value')
+    evaluate=single('resolve',lib,'eval')
+    cont=named(answer=make((z,value)))
+    job=named(query=evaluate,source=source,continuation=cont)
+    assert single('publish',source,'-',judgment)=='+'
+    def watch(kind,after=None):
+        deadline=time.monotonic()+60
+        while time.monotonic()<deadline:
+            for tip in run('head',log):
+                state=result('state',tip)
+                if tip!=after and single('resolve',state,'cron')==symbol(kind) and single('resolve',state,'pending')==z:
+                    return tip,state
+            time.sleep(.1)
+        raise AssertionError(('waiting for cron',kind))
+    # Guarded projection: project unixDay onto the task on today's UTC weekday.
+    mapping=make((symbol('unixDay'),job))
+    never=make((mapping,named(weekday=symbol('8'))))
+    assert single('publish',schedule,'-',never)=='+'
+    time.sleep(.6)
+    assert run('head',log)==[]
+    active=make((mapping,named(weekday=symbol(str(time.gmtime().tm_wday+1)))))
+    with subprocess.Popen([exe],cwd=cwd,text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE) as other:
+        assert single('publish',schedule,never,active)=='+'
+        tip,done=watch('done')
+        prev=tip
+        delivered,outputs,completed=[],[],[]
+        while True:
+            state=result('state',prev)
+            kind=single('resolve',state,'cron')
+            frame=single('resolve',state,'process')
+            [(waiting,origin)]=rows(frame)
+            [(continuation,request)]=rows(waiting)
+            [(arg,program)]=rows(request)
+            if kind==symbol('start'):
+                assert arg==judgment and continuation==cont and program==evaluate
+                assert single('resolve',state,'task')==job
+                assert single('resolve',state,'schedule')==active
+                assert single('resolve',state,'slot')==symbol(str(int(time.time()//86400)))
+                assert run('query',lib,'parents',prev)==[]
+                break
+            if kind==symbol('answer'):
+                answer=single('resolve',state,'answer')
+                if program==evaluate:
+                    if answer==proofs[0]: checkpoint=prev
+                    delivered.append(answer)
+                    delta=single('resolve',state,'pending')
+                    children=[f for cursor,f in rows(single('resolve',delta,'add')) if cursor==z]
+                    assert any(rows(rows(f)[0][0])==[(z,make((answer,value)))] for f in children)
+                else:
+                    assert program==value and continuation==z and answer==z
+                    outputs.append(arg)
+            else:
+                assert kind==symbol('done')
+                completed.append(frame)
+            prev=result('parents',prev)
+        assert delivered[::-1]==proofs and set(outputs)==set(proofs)
+        assert len(completed)==len(set(completed))==3
+        other.stdin.close()
+        assert other.wait(timeout=30)==0
+    # Simulate a restart from the version with one proof delivered and
+    # its child already queued. The first proof must not be sent twice.
+    assert single('publish',log,tip,checkpoint)=='+'
+    cli.stdin.close()
+    assert cli.wait(timeout=30)==0
+    cli=subprocess.Popen([exe],cwd=cwd,text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+    tip,_=watch('done')
+    prev=tip
+    replayed=[]
+    while prev!=checkpoint:
+        state=result('state',prev)
+        if single('resolve',state,'cron')==symbol('answer'):
+            replayed.append(single('resolve',state,'answer'))
+        prev=result('parents',prev)
+    assert sorted(replayed)==sorted([proofs[1],z,z]),replayed
+    # A new task is picked up without a restart. Reusing its occurrence is suppressed.
+    broken=named(query=single('resolve',lib,'eval'),source=symbol('absent'))
+    updated=make((make((symbol('unixDay'),broken)),z))
+    assert single('publish',schedule,active,updated)=='+'
+    failure,error=watch('error')
+    assert result('parents',failure)==tip
+    assert single('publish',source,judgment,z)=='+'
+    # Empty results still push completion to the next subquery.
+    converse=single('resolve',lib,'converse')
+    repeat_job=named(query=single('resolve',single('resolve',lib,'nat'),'pred'),
+                     source=source,continuation=named(done=make((z,converse))))
+    recurring=make((make((symbol('unixDay'),repeat_job)),z))
+    assert single('publish',schedule,updated,recurring)=='+'
+    last,_=watch('done',tip)
+    assert single('publish',schedule,recurring,z)=='+'
+    child=result('state',result('parents',last))
+    assert single('resolve',child,'answer')==z
+    waiting=rows(single('resolve',child,'process'))[0][0]
+    assert rows(waiting)==[(z,make((z,converse)))]
+    # Two distinct active waits on the same proof and token. Restore
+    # both together, as if interrupted before the first delivery.
+    grant=named(ticket=symbol('only-once'))
+    paid=named(take=grant)
+    request=app('eval',judgment)
+    wait=make((paid,request))
+    frames=[make((wait,origin)) for origin in (z,u)]
+    queue=named(base=z,add=make(*[(z,f) for f in frames]))
+    funded=result('commit',named(previous=last,state=named(stock=grant,pending=queue,cron=symbol('fund'))))
+    assert single('publish',log,last,funded)=='+'
+    cli.stdin.close()
+    assert cli.wait(timeout=30)==0
+    cli=subprocess.Popen([exe],cwd=cwd,text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+    # The winning commit retires only its own wait. Its competitor
+    # publishes a refusal when it tries to deliver against the new stock.
+    refused,loser=watch('unfunded')
+    spent=result('parents',refused)
+    receipt=result('state',spent)
+    assert result('parents',spent)==funded
+    winner=single('resolve',receipt,'process')
+    assert {winner,single('resolve',loser,'process')}==set(frames)
+    assert rows(single('resolve',receipt,'spent'))==[(winner,grant)]
+    assert run('lookup',loser,symbol('spent'))==[]
+    assert run('lookup',loser,symbol('answer'))==[]
+    change=single('resolve',receipt,'pending')
+    assert single('resolve',change,'base')==queue
+    assert single('resolve',change,'retire')==winner
+    assert single('resolve',change,'add')==z
+    assert single('resolve',receipt,'answer')==proofs[0]
+    assert single('resolve',receipt,'stock')==z
+    assert single('resolve',receipt,'take')==grant
+    memo=single('resolve',receipt,'reuse')
+    assert memo==named(application=request,prefix=z)
+    # The projection ignores an unrelated field but retains the actual
+    # scope and term. Reusing the witness cannot spend the token again.
+    context=named(scope=u,term=z,other=root)
+    assert single('publish',source,z,context)=='+'
+    deps=make((named(scope=symbol('scope'),term=symbol('term')),z))
+    def schedule_once(continuation,old):
+        job=named(query=evaluate,source=source,dependencies=deps,continuation=continuation)
+        plan=make((make((symbol('unixDay'),job)),z))
+        assert single('publish',schedule,old,plan)=='+'
+        return plan
+    denied_job=schedule_once(paid,z)
+    denied,refusal=watch('unfunded',refused)
+    assert single('resolve',refusal,'reuse')==memo
+    assert run('lookup',refusal,symbol('answer'))==[]
+    assert result('parents',result('parents',denied))==refused
+    # A different relevant premise gives a different request, with no hits.
+    assert single('publish',source,context,named(scope=z,term=z,other=root))=='+'
+    fresh=schedule_once(z,denied_job)
+    _,finished=watch('done',last)
+    assert single('resolve',finished,'done')==z
+    assert run('lookup',finished,symbol('reuse'))==[]
+    assert single('publish',schedule,fresh,z)=='+'
+    print('Passed conditional proof reuse and single-spend listener delivery',flush=True)
+    print('Passed in-process graph scheduling, concurrent claims, restart and proof logs',flush=True)
+    # Two valid withdrawals from one snapshot. Only publication serializes them.
+    account=symbol('account')
+    initial=result('commit',named(state=named(a=u,b=u)))
+    assert single('publish',account,'-',initial)=='+'
+    def debit(tokens):
+        req=scoped('inventory','withdraw',named(stock=result('state',initial),take=tokens))
+        remaining=at(single('run',req),0)
+        return result('commit',named(previous=initial,state=remaining))
+    partial,full=debit(named(a=u)),debit(named(a=u,b=u))
+    assert single('publish',account,initial,partial)=='+'
+    assert single('publish',account,initial,full)=='-'
+    assert result('state',single('head',account))==named(b=u)
+    commit = single('resolve',lib,'commit')
+    scope = result('bind',named(scope=z,binding=named(save=commit)))
+    assert single('resolve',scope,'save')==commit
+    assert result('bind',named(scope=scope,binding=named(save=commit)))==scope
+    refused = single('run',app('bind',named(scope=scope,binding=named(save=u))))
+    assert at(refused,1)==record(symbol('save'))
+    bad = make((u,symbol('save')),(z,symbol('save')))
+    assert 'ambiguous' in raw('resolve',bad,'save')[0]
+    current = result('commit',named(state=z))
+    other = result('commit',named(state=root,previous=current))
+    assert result('ancestor',named(tip=other,base=current))==u
+    assert result('ancestor',named(tip=current,base=other))==z
+    assert result('state',other)==root
+    a,b = make((u,z)),make((z,u))
+    family = named(base=z,local=a,incoming=b)
+    assert result('merge',family)==root
+    stream = [at(h,0) for h in run('run',app('changes',family))]
+    assert {at(h,0):at(at(h,1),0) for h in stream} == {z:u,u:z}
+    conflict = named(base=z,local=a,incoming=u)
+    assert at(single('run',app('merge',conflict)),1)==record(z)
+    assert result('merge',named(base=a,local=z,incoming=a))==z
+    def projection(plan,arg):
+        program=make((record(plan),z))
+        return at(single('run',make((arg,program))),0)
+    assert 'no handler in scope' in raw('run',make((z,make((record(z),symbol('custom'))))))[0]
+    # A damaged first leaf must be irrelevant to a seek near the far end.
+    keys = sorted([index(i) for i in range(63)],key=number)
+    wide = make(*[(u,k) for k in keys],(z,keys[-1]))
+    import runpy, io
+    locate = runpy.run_path('../formal/closure.py')['locate']
+    path = store/'graph.pack'
+    def span(h):
+        with path.open('rb') as f: return locate(f,number(h).to_bytes(32,'big'))
+    def blockBytes(h):
+        off,size = span(h)
+        with path.open('rb') as f:
+            f.seek(off)
+            return f.read(size)
+    # Byte records are still ordinary sets with exactly the same Merkle root.
+    codec = runpy.run_path('../formal/closure.py')
+    enc = lambda h: number(h).to_bytes(32,'big')
+    octets = [record(*(u if b & (1<<i) else z for i in range(8))) for b in range(256)]
+    assert symbol('AΔ')==record(octets[65],octets[0xce],octets[0x94])
+    for n,pages in [(2,1),(64,1),(112,1),(113,3),(225,3),(226,7),(256,7)]:
+        entries = sorted([(octets[i],index(i)) for i in range(n)],key=lambda r:number(r[1]))
+        packed = make(*reversed(entries),entries[0])
+        block = blockBytes(packed)
+        assert len(block)==128*pages and rows(packed)==entries
+        rawPairs = [enc(k)+enc(v) for v,k in entries]
+        assert codec['tree'](rawPairs)==enc(packed)
+        assert codec['unpack_pages']([block[i:i+128] for i in range(0,len(block),128)])==rawPairs
+    offset = span(packed)[0]
+    with path.open('r+b') as f:
+        f.seek(offset+16)
+        f.write(bytes([block[16]^1]))
+    assert single('lookup',packed,entries[-1][1])==entries[-1][0]
+    assert raw('lookup',packed,entries[0][1])[-1].startswith('error')
+    with path.open('r+b') as f:
+        f.seek(offset)
+        f.write(block)
+    print('Passed compact byte records, Merkle identity and lazy page verification',flush=True)
+    start,_ = span(wide)
+    original = blockBytes(wide)
+    def restore():
+        with path.open('r+b') as f:
+            f.seek(start)
+            f.write(original)
+    # Interrupt a multi-page append, then keep using the same file.
+    with path.open('ab') as f: f.write(b'x'*303)
+    assert single('lookup',wide,keys[0])==u
+    assert rows(make((wide,wide)))==[(wide,wide)]
+    assert not any(p.name.isdecimal() for p in store.iterdir())
+    assert len(original)==64*128
+    def damage(i):
+        with path.open('r+b') as f:
+            f.seek(start+i*128)
+            f.write(bytes([original[i*128]^1]))
+    keyed=named(before=z,after=wide,keys=make((z,keys[-1])))
+    damage(0)
+    assert single('query',lib,'delta',keyed)==make((keys[-1],symbol('key')),(z,symbol('after')),(u,symbol('after')))
+    assert set(run('lookup',wide,keys[-1]))=={u,z}
+    for width in (1,3,8,64):
+        prefix = f'{number(keys[-1]):064x}'[:width]
+        want = {(u,k) for k in keys if f'{number(k):064x}'.startswith(prefix)} | {(z,keys[-1])}
+        assert {tuple(r.split()) for r in run('prefix',wide,prefix)}==want
+    assert raw('lookup',wide,keys[0])[-1].startswith('error')
+    assert raw('rows',wide)[-1].startswith('error')
+    assert projection(make((make((keys[-1],z)),z)),wide)==make((u,z),(z,z))
+    restore()
+    damage(63)
+    assert single('lookup',wide,keys[0])==u
+    assert len(run('first',app('eval',named(scope=wide,term=keys[0]))))==1
+    assert len(run('first',app('changes',named(base=z,local=wide,incoming=z))))==1
+    assert raw('rows',wide)[-1].startswith('error')
+    restore()
+    damage(32)
+    assert raw('lookup',wide,keys[-1])[-1].startswith('error')
+    restore()
+    # Atomic publication, writer races and invalid heads.
+    assert run('head',z)==[]
+    assert single('publish',z,'-',current)=='+'
+    assert single('publish',z,'-',root)=='-'
+    def publish(h):
+        return subprocess.check_output([exe],cwd=cwd,input=f'publish {z} {current} {h}\n',text=True,timeout=30)
+    with ThreadPoolExecutor(3) as pool:
+        assert list(pool.map(publish,[u,root,z])).count('+\n.\n')==1
+    ref = store/('ref-'+z)
+    from hashlib import sha256
+    data = ref.read_bytes()
+    version = Path('../formal/data.version').read_bytes().strip()
+    assert data.startswith(version) and len(data)==96+len(version)
+    # Neither a valid old checksum nor a checksum over a foreign version is sufficient.
+    for foreign in (b'', b'X'*len(version)):
+        body = foreign+data[-96:-32]
+        wrong = body+sha256(body).digest()
+        ref.write_bytes(wrong)
+        assert 'damaged root' in raw('head',z)[0]
+        assert raw('publish',z,'-',current)[0].startswith('error')
+        assert ref.read_bytes()==wrong
+    ref.write_bytes(data[:-1])
+    assert raw('head',z)[0].startswith('error')
+    print('Passed authenticated range seeks, streamed search, merge and atomic publication',flush=True)
+
+    # Use the native store as the row provider for the import-free WASM reactor.
+    if os.getenv('WASMTIME_PYTHON'):
+        import wasmtime as w
+        cfg=w.Config()
+        cfg.wasm_exceptions=True
+        engine=w.Engine(cfg)
+        module=w.Module.from_file(engine,'dist/graphlang.wasm')
+        assert not module.imports
+        vm=w.Store(engine)
+        api=w.Instance(vm,module,[]).exports(vm)
+        api['_initialize'](vm)
+        assert api['graphlang_start'](vm)==0
+        memory=api['memory']
+        def call(text):
+            data=text.encode()+b'\0'
+            src=api['malloc'](vm,len(data))
+            memory.write(vm,data,src)
+            dst=api['graphlang_call'](vm,src,len(data)-1)
+            out=bytearray()
+            while True:
+                chunk=memory.read(vm,dst+len(out),dst+len(out)+256)
+                assert chunk
+                out.extend(chunk.split(b'\0')[0])
+                if 0 in chunk: break
+            for ptr in (src,dst):api['free'](vm,ptr)
+            return out.decode()
+        from hashlib import sha256
+        def reactor(req,first=False,block=None,offset=0):
+            storage=req.startswith('store ')
+            ticket='storage ' if storage else 'test '
+            data=req
+            results=[]
+            cursors={}
+            def cursor(h,key):
+                start,size=span(h)
+                lo,hi=(number(key[0]),number(key[0])+1) if key else (0,2**256)
+                with path.open('rb') as f:
+                    for i,l,r in reactor(f'store range {h} {size} {lo} {hi}',block=f,offset=start):
+                        yield f'{i} {l} {r}'
+            while True:
+                op,*args=call(ticket+data).split()
+                if op=='done': return results
+                if op=='open':
+                    h,*key=args
+                    data=str(len(cursors))
+                    cursors[data]=cursor(h,key)
+                elif op=='next': data=next(cursors[args[0]],'-')
+                elif op=='make': data=single('make',*args)
+                elif op=='sha256':
+                    data=sha256(b'' if args[0]=='-' else bytes.fromhex(args[0])).hexdigest()
+                elif op=='read':
+                    block.seek(offset+int(args[0])*128)
+                    data=block.read(128).hex()
+                elif op=='result':
+                    results.append(args if storage else args[0])
+                    if first:
+                        assert call(ticket)=='done'
+                        return results
+                    data='+'
+                else: raise AssertionError((op,args))
+        [built]=reactor(f'store block {z} {u} {u} {z} {u} {z}')
+        assert built==[root,blockBytes(root).hex()]
+        with io.BytesIO(blockBytes(wide)) as block:
+            selected=reactor(f'store range {wide} {len(original)} {number(keys[-1])} {number(keys[-1])+1}',block=block)
+        assert {(v,k) for i,v,k in selected}=={(u,keys[-1]),(z,keys[-1])}
+        ref=(store/('ref-'+branchKey)).read_bytes().hex()
+        assert reactor(f'store decodeHead {branchKey} {ref}')==[[v3]]
+        assert reactor(f'store encodeHead {branchKey} {v3}')==[[ref]]
+        print('Passed Wasmtime store format and positional reads',flush=True)
+        cases=Path('tests/cases.rows').read_text().splitlines()
+        row=named(children=u)
+        previousLevel=named(children=z)
+        deep=scoped('taskOutline','changeAt',named(root=row,path=record(z),before=z,after=u))
+        delta=scoped('taskOutline','delta',named(before=previousLevel,after=row))
+        merge=scoped('taskOutline','merge',named(base=previousLevel,local=named(children=a),incoming=named(children=b)))
+        under=scoped('prefix','under',named(root=trie,path=symbol('posts/2')))
+        launch=scoped('template','input',named(key=symbol('command')))
+        parent=named(agent=at(single('run',launch),0))
+        private=named(agent=z)
+        scopes=record(z,parent,private)
+        resolved=scoped('scope','resolve',named(scopes=scopes,key=symbol('agent')))
+        assert at(single('run',resolved),0)==named(source=parent,value=at(single('run',launch),0))
+        cmd=named(program=symbol('example'),args=record(symbol('literal')))
+        rendered=scoped('scope','render',named(scopes=scopes,key=symbol('agent'),inputs=named(command=cmd)))
+        assert at(single('run',rendered),0)==named(source=parent,command=cmd)
+        requests=(resolved,rendered,allocation,issue,demand,pay,template,instance,search,run_search,
+                  group_start,group_vote,succ,pred,cons,increment,decrement,high,lsb,take,
+                  deep,delta,merge,under,concat,ordered,app('previous',v3),scopedHit,ambiguous)
+        for req in requests:
+            actual,expected=reactor(req),run('run',req)
+            assert actual==expected,(req,actual,expected)
+        for case in cases:
+            mode,packtext=case.split(' ',1)
+            h=single('put',packtext)
+            assert reactor(h,mode=='first')==run(mode,h),case
+        print('Passed',len(cases)+len(requests),'native/Wasmtime graph comparisons',flush=True)
+    branch=make((index(2),u))
+    assert branch==config['stdlib']['branch']
+    shutil.copy('../formal/stdlib.rows',tmp)
+    config['peers']={'local':'.graphlang','other':'other'}
+    with (tmp/'stdlib.conf').open('w') as f:config.write(f)
+    def sync():
+        return subprocess.check_output(['python3','../formal/closure.py','--stdlib',tmp],text=True,stderr=subprocess.PIPE).strip()
+    assert 'bootstrap' in sync()
+    assert single('publish',branch,'-',lib)=='+'
+    replica=tmp/'other'
+    replica.mkdir()
+    name='ref-'+branch
+    shutil.copy(store/name,replica/name)
+    assert sync()=='stdlib agreed '+lib
+    changed=make(*rows(lib),(z,symbol('other')))
+    assert single('publish',branch,lib,changed)=='+'
+    assert sync()=='stdlib cached '+lib
+    shutil.copy(store/name,replica/name)
+    assert sync()=='stdlib agreed '+changed
+    with path.open('r+b') as f:
+        f.seek(span(changed)[0])
+        f.write(b'broken')
+    assert sync()=='stdlib cached '+changed
+    (replica/name).unlink()
+    assert sync()=='stdlib cached '+changed
+    cli.stdin.close()
+    assert cli.wait()==0
+    print('Passed stdlib agreement, corruption and offline cache')
+PY
