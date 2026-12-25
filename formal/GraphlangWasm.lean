@@ -16,6 +16,82 @@ def record (s : Stdlib.Access m N σ) (put : FNode → m N) (xs : List N) : m N 
     rows := (x,index) :: rows
   s.make rows.reverse
 
+structure PageLayout (N : Type) where
+  pages : N
+  height : N
+  width : Nat
+
+def pageLayout? (s : Stdlib.Access m N σ) (key : Nat → m N) (spec : N) :
+    m (Option (PageLayout N)) := do
+  let [pages] ← s.fibre spec (← key 0) | return none
+  let [height] ← s.fibre spec (← key 1) | return none
+  let [size] ← s.fibre spec (← key 2) | return none
+  let bits ← s.rows size
+  if pages == height then return none
+  let zero ← key 0
+  let one ← key 1
+  let mut width := 0
+  for i in [:bits.length] do
+    let [b] := s.hit bits (← key i) | return none
+    if b == one then width := width + 2^i
+    else unless b == zero do return none
+  if width < 2 then return none
+  return some ⟨pages,height,width⟩
+
+def PageLayout.packFrom (t : PageLayout N) (make : List (N × N) → m N)
+    (index : Nat → m N) (encode : Array N → m N) (size : Nat)
+    (leaf : Nat → Nat → m N) : m N := do
+  if size ≤ t.width then return ← leaf 0 size
+  let mut level := #[]
+  let mut count := size
+  let mut depth := 0
+  while count > t.width do
+    let mut next := #[]
+    for i in [:(count - 1) / t.width + 1] do
+      let start := i*t.width
+      let stop := min count (start+t.width)
+      if depth == 0 then next := next.push (← leaf start stop)
+      else
+        let r ← encode (level.extract start stop)
+        next := next.push (← make [(r,t.pages),(← index depth,t.height)])
+    level := next
+    count := level.size
+    depth := depth + 1
+  make [(← encode level,t.pages),(← index depth,t.height)]
+
+def PageLayout.pack (t : PageLayout N) (make : List (N × N) → m N)
+    (index : Nat → m N) (encode : Array N → m N) (xs : Array N) : m N :=
+  t.packFrom make index encode xs.size fun start stop => encode (xs.extract start stop)
+
+/-- A pending child carries the height its parent requires. Only open the
+    next spine when the consumer requests another leaf. -/
+abbrev PendingPages (N : Type) := List (N × Option N)
+
+def PageLayout.next? (t : PageLayout N) (s : Stdlib.Access m N σ)
+    (index : Nat → m N) (pending : PendingPages N) :
+    m (Option (N × PendingPages N)) := do
+  let zero ← index 0
+  let mut stack := pending
+  while let (h,expected) :: rest := stack do
+    if expected == some zero then return some (h,rest)
+    let links ← s.fibre h t.pages
+    if links.isEmpty && expected.isNone then return some (h,rest)
+    let [pages] := links | return none
+    let fields ← s.rows h
+    let [height] := s.hit fields t.height | return none
+    unless fields.length == 2 && expected.getD height == height do return none
+    let some (v,childHeight) ← s.singleton? height | return none
+    unless v == zero do return none
+    let children ← s.rows pages
+    let n := children.length
+    unless n ≥ (if expected.isNone then 2 else 1) && n ≤ t.width &&
+        (rest.isEmpty || n == t.width) do return none
+    stack := rest
+    for i in [:n] do
+      let [child] := s.hit children (← index (n-1-i)) | return none
+      stack := (child,some childHeight) :: stack
+  return none
+
 private def witness (s : Stdlib.Access m N σ) (put : FNode → m N) (w : Trace N)
     (position : Nat → m N := fun i => put (fIndex i)) : m N := do
   let hits ← w.2.mapM fun h => do
@@ -29,14 +105,17 @@ private def witness (s : Stdlib.Access m N σ) (put : FNode → m N) (w : Trace 
     record s put [← record s put path,h.env,h.slot,← position h.rowIdx]
   record s put [w.1,← record s put hits]
 
-/-- A UTF-8 record. Each byte is an eight-slot record, least significant bit first. -/
-def symbol (s : Stdlib.Access m N σ) (put : FNode → m N) (name : String) : m N := do
+/-- Each byte is an eight-slot record, least significant bit first. -/
+def byteRecord (s : Stdlib.Access m N σ) (put : FNode → m N) (raw : ByteArray) : m N := do
   let zero ← put fZero
   let one ← put fOne
   let positions ← (List.range 8).mapM fun i => put (fIndex i)
-  let bytes ← name.toUTF8.data.toList.mapM fun byte =>
+  let bytes ← raw.data.toList.mapM fun byte =>
     s.make (Store.byteRows positions zero one byte)
   record s put bytes
+
+def symbol (s : Stdlib.Access m N σ) (put : FNode → m N) (name : String) : m N :=
+  byteRecord s put name.toUTF8
 
 /-- A grouped projection can delegate an unresolved key to another
     projection in its scope. Only functional columns can be opened this way.
@@ -142,9 +221,11 @@ private def focus (s : Stdlib.Access m N σ) (put : FNode → m N) (input config
     here ← replace parent k (if !payload.isEmpty && here == z then [] else [here])
   emit 0 here
 
+private abbrev Stack (N : Type) := List (Except (Nat × N) (List (N × N)))
+
 /-- An application pairs the argument with a callable graph. The graph
     binds a plan, an optional input projection and an optional output key. -/
-private partial def dispatch (s : Stdlib.Access m N σ) (put : FNode → m N) (request : N)
+private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m N σ) (put : FNode → m N) (request : N)
     (emit : Nat → N → m Bool) (fail : String → m Bool)
     (external : Option (N → N → N → m (Option N)) := none) : m Bool := do
   let some (input,program) ← s.singleton? request | return ← fail "expected one application"
@@ -164,7 +245,7 @@ private partial def dispatch (s : Stdlib.Access m N σ) (put : FNode → m N) (r
         for layout in ← s.fibre config (← key 8) do
           let (some captured,_) ← (← s.projection layout) (s.fibre input) [] | return true
           argument ← s.make (captured ++ (← s.rows argument))
-        return ← dispatch s put (← s.make [(argument,callee)]) emit fail external
+        return ← dispatchCore s put (← s.make [(argument,callee)]) emit fail external
     emit tag value
   let evaluate := fun (plan args : N) (_ : Option N) => do
     let field := fun (i : Nat) => do s.fibre args (← key i)
@@ -211,6 +292,7 @@ private partial def dispatch (s : Stdlib.Access m N σ) (put : FNode → m N) (r
     for v in (s.hit rs k).eraseDups do
       unless ← emit 0 v do return false
     return true
+  let layout := fun spec => pageLayout? s key spec
   -- Scan an indexed record in position order, independent of physical key
   -- order. A projection carries arbitrary columns to the next step. Column
   -- zero supplies the item, one marks the last position, two emits a value.
@@ -228,27 +310,71 @@ private partial def dispatch (s : Stdlib.Access m N σ) (put : FNode → m N) (r
       let [items] ← s.fibre args k | return ← emit 1 input
       seq := items
       state := (← s.rows args).filter (·.2 != k)
+    -- A scan may yield its outputs to its continuation in index order.
+    let specs ← s.fibre config (← key 9)
+    let mut pages := none
+    unless specs.isEmpty do
+      let [spec] := specs | return ← fail "ambiguous scan layout"
+      let some t ← layout spec | return ← fail "invalid scan layout"
+      pages := some t
+    -- An input relation can supply a column by looking up the current item.
+    let mut joins := []
+    for fields in ← s.fibre config (← key 10) do
+      for (field,column) in ← s.rows fields do
+        let [table] := s.hit state field | return ← emit 1 input
+        joins := (table,column) :: joins
+    let positions ← s.fibre config (← key 11)
+    let mut position := z
+    let streaming := pages.isSome
     let mut values := (s.hit state out).reverse
+    if streaming then
+      for v in values.reverse do unless ← emit 0 v do return false
     let mut cache := []
-    let mut pos := z
-    let mut cur ← s.next (← s.openRows seq none)
-    while let some (_,tail) := cur do
-      let [x] ← s.fibre seq pos | return ← emit 1 input
-      cur ← s.next tail
-      let cols := (x,z) :: ((if cur.isNone then last else z),last) :: state ++ fixed
-      let (some next,loaded) ← step (pure ∘ s.hit cols) cache | return ← emit 1 input
-      cache := loaded
-      state := next
-      match (s.hit state out).eraseDups with
-      | [] => pure ()
-      | [v] => values := v :: values
-      | _ => return ← emit 1 input
-      pos ← s.make [(z,pos)]
+    let mut pending := [(seq,none)]
+    repeat
+      let mut leaf := seq
+      if let some t := pages then
+        let some (h,rest) ← t.next? s key pending | return ← emit 1 input
+        leaf := h
+        pending := rest
+      else pending := []
+      let mut pos := z
+      let mut count := 0
+      let mut cur ← s.next (← s.openRows leaf none)
+      while let some (_,tail) := cur do
+        let [x] ← s.fibre leaf pos | return ← emit 1 input
+        cur ← s.next tail
+        let mut cols := (x,z) :: ((if cur.isNone && pending.isEmpty then last else z),last) :: state ++ fixed
+        for column in positions do cols := (position,column) :: cols
+        for (table,column) in joins do
+          for value in ← s.fibre table x do cols := (value,column) :: cols
+        let (some next,loaded) ← step (pure ∘ s.hit cols) cache | return ← emit 1 input
+        cache := loaded
+        state := next
+        match (s.hit state out).eraseDups with
+        | [] => pure ()
+        | [v] =>
+          if streaming then
+            unless ← emit 0 v do return false
+          else values := v :: values
+        | _ => return ← emit 1 input
+        count := count + 1
+        let colsPosition := pos
+        pos ← s.make [(z,pos)]
+        unless positions.isEmpty do
+          position ← if position == colsPosition then pure pos else s.make [(z,position)]
+      if let some t := pages then
+        if leaf != seq && (count == 0 || count > t.width || (!pending.isEmpty && count != t.width)) then
+          return ← emit 1 input
+      if pending.isEmpty then break
     let (some final,_) ← (← s.projection finish) (pure ∘ s.hit (state ++ fixed)) cache | return true
     match (s.hit final out).eraseDups with
     | [] => pure ()
-    | [v] => values := v :: values
+    | [v] =>
+      if streaming then return ← emit 0 v
+      values := v :: values
     | _ => return ← emit 1 input
+    if streaming then return true
     let result ← record s put values.reverse
     match ← s.fibre config (← key 6) with
     | [] => emit 0 result
@@ -350,7 +476,46 @@ private partial def dispatch (s : Stdlib.Access m N σ) (put : FNode → m N) (r
     let some bound ← s.bindings (← key 0) env refs | return true
     let some k := output | return ← emit 0 bound
     emit 0 (← s.make [(bound,k)])
+  -- A row of callables contributes the Cartesian product of their answers.
+  -- Only explicit collection materializes answers. Other calls still stream.
+  let collect := fun (plan args : N) (literal : Option N) => do
+    if let some h := literal then return ← emit 0 h
+    let push := fun row => modifyThe (Stack N) fun
+      | .ok rows :: rest => .ok (row :: rows) :: rest
+      | stack => stack
+    let eachAnswer := fun fn (yield : N → m Bool) => do
+      dispatchCore s put (← s.make [(args,fn)]) (fun tag v => do
+        if tag == 0 then return ← yield v
+        modifyThe (Stack N) fun stack => .error (tag,v) :: stack.drop 1
+        return false) fail external
+    modifyThe (Stack N) (.ok [] :: ·)
+    -- Indexed collection preserves order and repeated answers.
+    let specs ← s.fibre config (← key 9)
+    if !specs.isEmpty then
+      discard <| eachAnswer plan fun v => do push (v,plan); return true
+    else
+      let mut cur ← s.openRows plan none
+      while let some ((_,left,right),tail) ← s.next cur do
+        let more ← eachAnswer right fun k =>
+          eachAnswer left fun v => do
+            push (v,k)
+            return true
+        unless more do break
+        cur := tail
+    let result :: rest ← getThe (Stack N) | return ← fail "missing collection"
+    set rest
+    match result with
+    | .error (tag,v) => emit tag v
+    | .ok rows =>
+      if specs.isEmpty then return ← emit 0 (← s.make rows)
+      let [spec] := specs | return ← fail "ambiguous collection layout"
+      let some t ← layout spec | return ← fail "invalid collection layout"
+      emit 0 (← t.pack s.make key (fun xs => record s put xs.toList) (rows.reverse.map Prod.fst).toArray)
   let handlers : Bindings (N → N → Option N → m Bool) := [
+    -- Evaluate an application produced by another graph program.
+    (scopeNode (scopeNode (scopeNode (scopeNode fZero))),fun _ args _ =>
+      dispatchCore s put args emit fail external),
+    (scopeNode (scopeNode (scopeNode scopeKey)),collect),
     (scopeNode (scopeNode scopeKey),scan),
     (scopeNode (scopeNode (scopeNode fOne)),bindFrame),
     (scopeKey,evaluate), (fZero,image), (fOne,each false false),
@@ -373,6 +538,17 @@ private partial def dispatch (s : Stdlib.Access m N σ) (put : FNode → m N) (r
     let some result ← invoke cap config args | return true
     return ← emit 0 result
   fail "no handler in scope for capability"
+
+private def dispatch (s : Stdlib.Access m N σ) (put : FNode → m N) (request : N)
+    (emit : Nat → N → m Bool) (fail : String → m Bool)
+    (external : Option (N → N → N → m (Option N))) : m Bool := do
+  let access : Stdlib.Access (StateT (Stack N) m) N σ :=
+    { openRows := fun h k => liftM (s.openRows h k), next := fun c => liftM (s.next c),
+      make := fun rows => liftM (s.make rows), hit := s.hit }
+  let run := dispatchCore access (fun n => liftM (put n)) request
+    (fun i v => liftM (emit i v)) (fun msg => liftM (fail msg))
+    (external.map fun f a b c => liftM (f a b c))
+  return (← run []).1
 
 /-- Encode events only for consumers of the raw transport protocol. -/
 def serve (s : Stdlib.Access m N σ) (put : FNode → m N) (request : N)
@@ -471,16 +647,25 @@ private def storage (request : String) (send : String → Host Bool) : Host Unit
     let some n := arg.toNat? | return ← failed "invalid size"
     return n
   let sql := fun q => do discard (send (← ask ("sql " ++ q)))
-  match request.splitOn " " with
+  let (owner,parts) ← match request.splitOn " " with
+    | "account" :: account :: rest => do pure ((← address account) + 1, rest)
+    | rest => pure (0,rest)
+  match parts with
+  | ["bytes",data] => discard (send (← byteRecord remote intern (← bytesOf data)))
+  | ["octets",h] =>
+    let rows ← (← remote.rows h).mapM fun (v,k) => do return (← address v,← address k)
+    let dict ← letters (max 8 rows.length)
+    let some bytes := (dict.ordered? rows).bind dict.octets? | failed "expected a byte record"
+    discard (send (hex bytes))
   | ["pgInit"] => sql Store.Postgres.init
-  | ["pgSize",h] => sql (Store.Postgres.size (← address h))
-  | ["pgRead",h,i] => sql (Store.Postgres.read (← address h) (← sizeOfField i))
-  | ["pgHead",k] => sql (Store.Postgres.head (← address k))
+  | ["pgSize",h] => sql (Store.Postgres.size (← address h) owner)
+  | ["pgRead",h,i] => sql (Store.Postgres.read (← address h) (← sizeOfField i) owner)
+  | ["pgHead",k] => sql (Store.Postgres.head (← address k) owner)
   | ["pgPublish",k,prior,h] =>
     let key ← address k
     let next ← address h
     let old ← if prior == "-" then pure none else some <$> Store.encodeHead digest key (← address prior)
-    sql (Store.Postgres.publish key old next (← Store.encodeHead digest key next))
+    sql (Store.Postgres.publish key old next (← Store.encodeHead digest key next) owner)
   | "block" :: words | "pgPut" :: words =>
     let mut rows := []
     let mut rest := words
@@ -489,8 +674,8 @@ private def storage (request : String) (send : String → Host Bool) : Host Unit
       rest := tail
     unless rest.isEmpty do return ← failed "invalid pair"
     let (h,bytes) ← Store.tree digest rows letters
-    if request.startsWith "pgPut" then
-      let query := Store.Postgres.put h bytes rows
+    if parts.head? == some "pgPut" then
+      let query := Store.Postgres.put h bytes rows owner
       let mut result ← ask ("sql " ++ query)
       if result == "check" then result ← ask ("sql " ++ query)
       if result != "ok" then return ← failed "unknown child or damaged node"

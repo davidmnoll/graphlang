@@ -1,3 +1,4 @@
+const optional = name => import(/* @vite-ignore */ name)
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
@@ -11,7 +12,84 @@ async function read(url) {
 
 const hex = bytes => bytes.length ? bytes.toHex() : '-'
 const unhex = data => Uint8Array.fromHex(data === '-' ? '' : data)
-async function indexed(name) {
+const digestTextBytes = async bytes=>hex(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)))
+const digestText = value=>digestTextBytes(encoder.encode(value))
+const encodeField = value=>hex(encoder.encode(value))
+const nativePrefix = 'gl1.', visitorPrefix = 'glv1.'
+const deviceCredential = login => [nativePrefix,visitorPrefix].some(prefix=>login?.token?.startsWith(prefix))
+async function credential(client,user,app,prefix=nativePrefix) {
+  if (typeof client !== 'string' || !client || client.includes('\0')) throw Error('Expected a client identifier')
+  const secret = hex(crypto.getRandomValues(new Uint8Array(32)))
+  const token = [prefix.slice(0,-1),encodeField(user),encodeField(client),encodeField(app ?? ''),secret].join('.')
+  return {user,client,...(app ? {app} : {}),token}
+}
+function issuerOrigin(issuer) {
+  const url = new URL(issuer)
+  if (url.origin !== issuer || !(url.protocol === 'https:' ||
+    (url.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(url.hostname))))
+    throw Error('Expected HTTPS issuer origin or local development server')
+  return issuer
+}
+export function authClient(issuer,{request=fetch}={}) {
+  issuerOrigin(issuer)
+  async function post(path,fields,token) {
+    const response = await request(issuer+path,{method:'POST',redirect:'error',credentials:'omit',
+      headers:token ? {Authorization:'Bearer '+token} : {},body:new URLSearchParams(fields)})
+    if (!response.ok) throw Error('Account request denied')
+    return response.json()
+  }
+  function passwordFields({password,confirmPassword}) {
+    if (!password || password!==confirmPassword) throw Error('Passwords must match')
+    return {password,confirmPassword}
+  }
+  return {
+    async register({username,activation,...fields}) {
+      return post('/register',{username,...passwordFields(fields),...(activation ? {activation} : {})})
+    },
+    login:({username,password,client})=>post('/login',{username,password,client}),
+    guest:(client=crypto.randomUUID())=>post('/guest',{client}),
+    promote:(token,{username,...fields})=>post('/promote',{username,...passwordFields(fields)},token),
+    changePassword:(token,{currentPassword,...fields})=>post('/change-password',
+      {currentPassword,...passwordFields(fields)},token),
+    resetPassword:(token,fields)=>post('/reset-password',passwordFields(fields),token),
+    deleteAccount:(token,currentPassword)=>post('/delete-account',{currentPassword},token),
+    createLink:(name,token,{once=false,readOnly=false,expiresAt}={})=>post('/links',
+      {name,once:String(once),readOnly:String(readOnly),...(expiresAt===undefined ? {} : {expiresAt:String(expiresAt)})},token),
+    redeem:(link,client=crypto.randomUUID())=>post('/redeem',{link,client}),
+    revokeLink:(link,token)=>post('/revoke-link',{link},token),
+    provision:(username,token)=>post('/accounts',{username},token),
+    // Use the verified ID token subject. The opaque bearer identifies this client.
+    appCredentials:async (app,user,token)=>({app,user,client:await digestText(token),token})
+  }
+}
+
+
+async function browserKeys(secret,name) {
+  const material = await crypto.subtle.importKey('raw',secret,'HKDF',false,['deriveKey'])
+  const derive = (label,algorithm,usages)=>crypto.subtle.deriveKey({
+    name:'HKDF',hash:'SHA-256',salt:encoder.encode(name),info:encoder.encode(label)
+  },material,algorithm,false,usages)
+  return {
+    index:await derive('graphlang.index',{name:'HMAC',hash:'SHA-256',length:256},['sign']),
+    data:await derive('graphlang.records',{name:'AES-GCM',length:256},['encrypt','decrypt'])
+  }
+}
+
+async function indexed(name,indexedDB,keys) {
+  // Encrypt independently seekable records. Authenticate their position too.
+  const slot = async id => keys
+    ? hex(new Uint8Array(await crypto.subtle.sign('HMAC',keys.index,encoder.encode(id)))) : id
+  const params = (id,iv)=>({name:'AES-GCM',iv,additionalData:encoder.encode(JSON.stringify(id))})
+  async function seal(id,value) {
+    if (!keys) return value
+    const iv = crypto.getRandomValues(new Uint8Array(12))
+    const ciphertext = await crypto.subtle.encrypt(params(id,iv),keys.data,value)
+    return new Uint8Array([...iv,...new Uint8Array(ciphertext)])
+  }
+  async function open(id,value) {
+    if (!keys || value === undefined) return value
+    return new Uint8Array(await crypto.subtle.decrypt(params(id,value.slice(0,12)),keys.data,value.slice(12)))
+  }
   const request = req => new Promise((resolve,reject) => {
     req.onsuccess = () => resolve(req.result)
     req.onerror = () => reject(req.error)
@@ -22,13 +100,46 @@ async function indexed(name) {
   db.onversionchange = () => db.close()
   const get = key => request(db.transaction('blocks').objectStore('blocks').get(key))
   return {
-    head: key => get('ref-'+key),
+    async device(identity,value) {
+      const id = await slot('device')
+      if (value === undefined) return open([id,identity],await get(id))
+      const wrapped = value && await seal([id,identity],value)
+      const tx = db.transaction('blocks','readwrite',{durability:'strict'})
+      const target = tx.objectStore('blocks')
+      if (wrapped) target.put(wrapped,id)
+      else target.delete(id)
+      await new Promise((resolve,reject)=>{
+        tx.oncomplete = resolve
+        tx.onabort = ()=>reject(tx.error)
+      })
+    },
+    async head(key) {
+      const id = await slot('ref-'+key)
+      return open(id,await get(id))
+    },
     async open(h) {
+      h = await slot(h)
       const size = await get(h)
       if (size === undefined) throw new Error('Unknown node '+h)
-      return {size,read:i=>get([h,i])}
+      return {size,read:async i=>open([h,i],await get([h,i]))}
     },
     async write(batch,ref) {
+      const records = []
+      for (const [node,{bytes}] of batch) {
+        const h = await slot(node)
+        records.push([h,bytes.length])
+        for (let i=0;i<bytes.length;i+=128) {
+          const id = [h,i/128]
+          records.push([id,await seal(id,bytes.slice(i,i+128))])
+        }
+      }
+      // Crypto awaits cannot run inside an IDB transaction. Compare the
+      // exact ciphertext we authenticated before entering the write.
+      const k = ref && await slot('ref-'+ref.key)
+      const prior = ref && await get(k)
+      const matches = ref && (prior === undefined ? ref.old === undefined :
+        ref.old && hex(await open(k,prior)) === hex(ref.old))
+      const next = ref && await seal(k,ref.bytes)
       const tx = db.transaction('blocks','readwrite',{durability:'strict'})
       const target = tx.objectStore('blocks')
       let moved = false
@@ -36,17 +147,13 @@ async function indexed(name) {
         tx.oncomplete = () => resolve(moved)
         tx.onabort = () => reject(tx.error ?? new Error('Storage transaction aborted'))
       })
-      for (const [h,{bytes}] of batch) {
-        target.put(bytes.length,h)
-        for (let i=0;i<bytes.length;i+=128) target.put(bytes.slice(i,i+128),[h,i/128])
-      }
-      if (ref) {
-        const k = 'ref-'+ref.key
+      for (const [id,data] of records) target.put(data,id)
+      if (matches) {
         const current = target.get(k)
         current.onsuccess = () => {
           const old = current.result
-          if (old === undefined ? ref.old === undefined : ref.old && hex(old) === hex(ref.old)) {
-            target.put(ref.bytes,k)
+          if (old === undefined ? prior === undefined : prior && hex(old) === hex(prior)) {
+            target.put(next,k)
             moved = true
           }
         }
@@ -59,15 +166,29 @@ async function indexed(name) {
 
 // The native store owns the file lock, fsync and atomic directory updates.
 // A single batch runs without starting an application or its scheduler.
+async function executable() {
+  const fs = await import('node:fs/promises')
+  const {fileURLToPath} = await import('node:url')
+  const local = fileURLToPath(new URL('../../formal/.lake/build/bin/graphlang',import.meta.url))
+  return await fs.access(local).then(()=>local,()=>'graphlang')
+}
+
 async function directory(path,exchange) {
   const fs = await import('node:fs/promises')
   const {resolve,join} = await import('node:path')
   const {spawn} = await import('node:child_process')
-  const {fileURLToPath} = await import('node:url')
-  const local = fileURLToPath(new URL('../../formal/.lake/build/bin/graphlang',import.meta.url))
-  const exe = await fs.access(local).then(()=>local,()=>'graphlang')
+  const exe = await executable()
   path = resolve(path)
+  const {watch} = await import('node:fs')
   return {
+    async watch(key,notify) {
+      await fs.mkdir(path,{recursive:true})
+      const watcher = watch(path,(_,file)=>{
+        if (!file || file==='ref-'+key) notify()
+      })
+      watcher.on('error',error=>console.error('Graphlang file notifications stopped',error))
+      return ()=>watcher.close()
+    },
     async head(key) {
       try { return await fs.readFile(join(path,'ref-'+key)) }
       catch (e) { if (e.code !== 'ENOENT') throw e }
@@ -114,7 +235,7 @@ async function directory(path,exchange) {
 }
 // The caller owns the PostgreSQL pool. Only the storage reactor receives
 // this capability. Evaluated programs and peer messages cannot submit SQL.
-async function postgresStore(pool,exchange) {
+async function postgresStore(pool,exchange,owner) {
   if (!globalThis.process?.versions?.node || typeof pool?.query !== 'function')
     throw Error('Expected a server-side PostgreSQL client or pool')
   const sql = async statement => {
@@ -125,7 +246,7 @@ async function postgresStore(pool,exchange) {
     return value
   }
   async function run(command) {
-    for await (const [answer] of exchange('store pg'+command,{sql})) return answer
+    for await (const [answer] of exchange('store '+(owner ? 'account '+owner+' ' : '')+'pg'+command,{sql})) return answer
     throw Error('Missing PostgreSQL response')
   }
   if (await run('Init') !== 'ok') throw Error('PostgreSQL initialization failed')
@@ -150,7 +271,10 @@ async function postgresStore(pool,exchange) {
   }
 }
 
+const hosting = Symbol('trusted local mount')
 const provider = Symbol('storage')
+const workspace = Symbol('account')
+const connections = new WeakMap()
 const storage = new WeakMap()
 const reactors = new WeakMap()
 
@@ -184,7 +308,9 @@ async function adopt(target,from,root,migrate=false) {
   const missing = async h => {
     if (seen.has(h)) return false
     seen.add(h)
-    if (migrate) return true
+    // A peer must supply a complete answer even if its addresses happen
+    // to exist locally. Otherwise a guessed private child becomes readable.
+    if (pull || migrate) return true
     const open = storage.get(target)
     if (!open) return true
     try {
@@ -306,9 +432,10 @@ function persistent(io,exchange,symbol,address,reader) {
       const n = address(key)
       return range(h,n,n+1n)
     },
+    watch:io.watch,
     save(h) { return write([h]) },
     async head(name) {
-      const key = await symbol(name), bytes = await io.head(key)
+      const key = typeof name==='string' ? await symbol(name) : name.key, bytes = await io.head(key)
       if (bytes === undefined) return
       const [h] = await first('decodeHead '+key+' '+hex(bytes))
       const file = await io.open(h)
@@ -316,7 +443,7 @@ function persistent(io,exchange,symbol,address,reader) {
       return h
     },
     async publish(name,expected,next) {
-      const key = await symbol(name)
+      const key = typeof name==='string' ? await symbol(name) : name.key
       const encode = async h => {
         address(h)
         return unhex((await first('encodeHead '+key+' '+h))[0])
@@ -330,9 +457,10 @@ function persistent(io,exchange,symbol,address,reader) {
   return store
 }
 
-export async function load({bytes,store,postgres,versions=new Map(),name='.graphlang',endpoint,credentials,[provider]:source}={}) {
+export async function load({bytes,store,postgres,versions=new Map(),name='.graphlang',endpoint,credentials,indexedDB=globalThis.indexedDB,[provider]:source,[workspace]:access}={}) {
   bytes ??= await read(new URL('./graphlang.wasm', import.meta.url))
   const {instance} = await WebAssembly.instantiate(bytes,{})
+  const check = ()=>access?.signal.throwIfAborted()
   const wasm = instance.exports
   wasm._initialize()
   if (wasm.graphlang_start() !== 0) throw new Error('Lean initialization failed')
@@ -369,15 +497,17 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
   }
   const emptyDigest = crypto.subtle.digest('SHA-256',new Uint8Array()).then(b=>hex(new Uint8Array(b)))
   async function* exchange(request, {handlers, signal, file, sql} = {}) {
+    check()
     const token = crypto.randomUUID()
     const cursors = new Map()
     let data = request
     try {
       for (;;) {
+        check()
         signal?.throwIfAborted()
         const [op,...args] = call(token + ' ' + data).split(' ')
         if (op === 'done') return
-        if (op === 'sql' && sql && request.startsWith('store pg')) {
+        if (op === 'sql' && sql && request.startsWith('store ')) {
           data = await sql(args.join(' '))
         } else if (op === 'sha256') {
           data = args[0] === '-' ? await emptyDigest : hex(new Uint8Array(await crypto.subtle.digest('SHA-256',unhex(args[0]))))
@@ -427,6 +557,7 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
   }
   const reader = h => versionOf(h) === dataVersion ? store : handler(h).store
   function address(h) {
+    check()
     if (versionOf(h) !== dataVersion) {
       handler(h)
       throw Error('Migrate the foreign node before using it in a local row')
@@ -435,31 +566,61 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
   }
   if (postgres !== undefined) {
     if (store || source) throw Error('Multiple storage handlers')
-    store = persistent(await postgresStore(postgres,exchange),exchange,symbol,address,reader)
+    store = persistent(await postgresStore(postgres,exchange,access?.owner),exchange,symbol,address,reader)
   }
   if (!store) {
-    const io = source ?? (globalThis.process?.versions?.node ? await directory(name,exchange) : await indexed(name))
+    const io = (typeof source === 'function' ? await source(exchange) : source) ??
+      (indexedDB ? await indexed(name,indexedDB,access?.key) : await directory(name,exchange))
     store = persistent(io,exchange,symbol,address,reader)
   }
+  // A shared reference lives in the owner's store. Its keys cannot alias
+  // ordinary branch names. Proposals use one owner-wide relation.
+  if (access?.changes) {
+    const write = store.publish
+    store.publish = async (branch,expected,next)=>{
+      const moved = await write(branch,expected,next)
+      if (moved) {
+        const key = typeof branch==='string' ? await symbol(branch) : branch.key
+        for (const notify of access.changes) notify(access.owner,key)
+      }
+      return moved
+    }
+  }
+  const durable = {head:store.head,publish:store.publish}
+  const proposals = 'graphlang.proposals'
+  if (access?.shared) {
+    const head = store.head
+    const branch = key=>'graphlang.share.'+access.shared+'.'+key
+    store.head = key=>head(branch(key))
+    store.publish = (key,...args)=>durable.publish(branch(key),...args)
+  }
   const stdlib = await firstOf(exchange('stdlib'))
+  const byteRecord = async raw=>(await firstOf(exchange('store bytes '+hex(raw))))[0]
+  const octets = async h=>unhex((await firstOf(exchange('store octets '+handle(h))))[0])
+  const readText = async h=>new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(await octets(h))
   const symbols = new Map()
   function text(value) {
     if (typeof value !== 'string') throw new Error('Expected a string')
     return firstOf(exchange('symbol ' + value))
   }
   function symbol(name) {
+    check()
     if (typeof name !== 'string' || !name || name.includes('\0')) throw new Error('Invalid alias')
     if (!symbols.has(name)) symbols.set(name,text(name))
     return symbols.get(name)
   }
   // A scope is just a relation. Only its demanded alias has to be functional.
-  async function lookup(scope, name) {
+  async function bindingIn(scope, name) {
     const term = await symbol(name)
     let found
     for await (const witness of evaluate(wholeKey, {scope,term})) {
       if (found !== undefined) throw new Error('Ambiguous binding ' + name)
       found = await at(witness,0)
     }
+    return found
+  }
+  async function lookup(scope, name) {
+    const found = await bindingIn(scope,name)
     if (found === undefined) throw new Error('Missing binding ' + name)
     return found
   }
@@ -574,6 +735,76 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
     }]])
     return {scope,handlers}
   }
+  // Keep a path, never a cached CID. Only the root reference is mutable.
+  function aliases(branch,path=[]) {
+    function locate(name) {
+      const names = [...path,name]
+      async function snapshot(version) {
+        const root = version === undefined ? empty : await invoke('state',version)
+        if (root === undefined) throw Error('Expected a versioned root for '+branch)
+        const parents = []
+        let cid = root
+        for (const key of names) {
+          if (cid === undefined) break
+          parents.push(cid)
+          cid = await bindingIn(cid,key)
+        }
+        return {version,root,cid,parents}
+      }
+      function required({cid,parents}) {
+        if (cid === undefined) throw Error('Missing binding '+names[parents.length-1])
+        return cid
+      }
+      async function edit(transform,{author,message}={},initial) {
+        const publication = await reference(branch)
+        for (;;) {
+          const current = await snapshot(await store.head(branch))
+          const {version,root,parents} = current
+          if (parents.length !== names.length) required(current)
+          const cid = transform ? await transform(required(current)) : handle(initial)
+          if (cid === current.cid) return cid
+          let state = cid
+          for (let i=names.length-1; i>=0; i--) {
+            const node = parents[i], key = names[i]
+            if (i===names.length-1 && !transform) state = await bind(node,key,state)
+            else {
+              const prior = i===names.length-1 ? current.cid : parents[i+1]
+              state = await invoke('change',{node,before:await named({[key]:prior}),after:await named({[key]:state})})
+            }
+          }
+          if (state===root || await invoke('publish',{previous:version,state,author,message},publication)) return cid
+        }
+      }
+      const ref = {
+        ...aliases(branch,names),
+        cid:async ()=>required(await snapshot(await store.head(branch))),
+        addRow:(left,right,meta)=>edit(async node=>invoke('add',{node,after:await pair(left,right)}),meta),
+        removeRow:(left,right,meta)=>edit(async node=>invoke('remove',{node,before:await pair(left,right)}),meta),
+        changeRow:(left,right,nextLeft,nextRight,meta)=>edit(async node=>invoke('change',{
+          node,before:await pair(left,right),after:await pair(nextLeft,nextRight)}),meta),
+        async *history() {
+          const scope = await lookup(stdlib,'reference')
+          let current = await snapshot(await store.head(branch))
+          while (current.version !== undefined) {
+            const {version,root,cid} = current
+            current = await snapshot(await invoke('previous',version,{scope}))
+            if (current.cid!==cid) yield {version,root,cid}
+          }
+        }
+      }
+      return {ref,edit}
+    }
+    return {
+      fromAlias:name=>locate(name).ref,
+      async intern(name,initial=empty,meta) {
+        const {ref,edit} = locate(name)
+        await edit(undefined,meta,initial)
+        return ref
+      }
+    }
+  }
+  const fromAlias = (name,{branch='main'}={})=>aliases(branch).fromAlias(name)
+  const intern = (name,initial=empty,{branch='main',...meta}={})=>aliases(branch).intern(name,initial,meta)
   // Parallel.push, declaration and reference are ordinary rows. The HTTP
   // boundary constructs its own frame and never accepts one from a caller.
   const pair = (v,k) => store.make([[handle(v),handle(k)]])
@@ -586,15 +817,20 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
     }
     return pair(await pair(await store.make(declarations),await store.make(args)),outer)
   }
-  // Session identity is independent of the principal's local graph encoding.
-  const sessionIdentity = identity => identity
-    ? encodeURIComponent(identity.user)+'/'+encodeURIComponent(identity.device ?? '') : '-'
-  async function principalFor(role,{user,device}) {
-    if (typeof user !== 'string' || !user ||
-        device !== undefined && (typeof device !== 'string' || !device)) throw Error('Invalid principal')
-    const fields = {role:await symbol(role),user:await text(user)}
-    if (device !== undefined) fields.device = await text(device)
-    return frame(fields)
+  // The public session is minted by the server. The ticket is never graph data.
+  function sessionIdentity(identity,id) {
+    if (!identity) return '-'
+    const parts = [identity.user,identity.client,id]
+    if (identity.app !== undefined) parts.push(identity.app)
+    if (parts.some(v=>typeof v !== 'string' || !v || v.includes('\0'))) throw Error('Invalid principal')
+    return parts.map(encodeURIComponent).join('/')
+  }
+  async function principalFor(ch,side,{user,client,app,visitor,workspace}) {
+    const session = ch.sid
+    const ids = {user:await text(user),client:await text(client),session:await text(session)}
+    if (app) ids.app = await text(app)
+    const fields = {...ids,side:await symbol(side)}
+    return {identity:Object.freeze({user,client,session,...(ch.sessionNode ? {sessionNode:ch.sessionNode} : {}),...(visitor ? {visitor:true} : {}),...(workspace ? {workspace} : {}),...(app ? {app} : {})}),actor:await named(ids),fields,principal:await frame(fields)}
   }
   async function clause(fields,value) {
     const left = [], bound = []
@@ -606,11 +842,46 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
     return pair(await store.make(left),await pair(value,await store.make(bound)))
   }
   const contextHead = 'graphlang.context'
-  const contextScope = async () => (await store.head(contextHead)) ?? empty
+  // Offers are capabilities of this connection. Disconnect drops their
+  // entire scope, including on process termination.
+  let offers
+  const references = new Map()
+  const contextScope = async term => {
+    if (offers && term) for await (const _ of scan(offers,term)) return offers
+    return (await store.head(contextHead)) ?? empty
+  }
+  async function announce(term,root,contexts) {
+    contexts ??= [{session:await text(access.sid)}]
+    const after = await store.make(await Promise.all(contexts.map(async fields=>[await clause(fields,root),term])))
+    return updateScope(async node=>{
+      const prior = []
+      for await (const [,value] of scan(node,term)) prior.push([value,term])
+      return {before:await store.make(prior),after}
+    },'session',transient)
+  }
+  const transient = {
+    head:()=>offers,
+    publish:(_,prior,next)=>{
+      if (prior!==offers) return false
+      offers = next
+      return true
+    }
+  }
   const local = {demands:new Map(), sinks:new Map()}
   const denied = () => { throw Error('Object unavailable in this modality') }
   async function runIn(scope,term,context,emit) {
     return query('instantiate',{scope,term,context},async proof=>emit(await invoke('value',proof),proof))
+  }
+  // Resolve the session binding against the same scope as the demand or write.
+  async function contextFor(scope,ch,base=ch.principal ?? empty) {
+    if (!ch.actor) return base
+    let role
+    await runIn(scope,ch.actor,base,value=>{
+      if (role !== undefined) return denied()
+      role = value
+    })
+    if (role === undefined) return base
+    return frame({...ch.fields,role})
   }
   // A subscription belongs to the authenticated channel. Only transport
   // continuations are ephemeral. Definitions survive reopening the store.
@@ -622,7 +893,10 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
         if (sub.active && await sub.emit(value,old) === false) sub.active = false
         return sub.active
       }
-      await runIn(await scope,sub.term,sub.context,async (root,proof)=>{
+      scope = await (scope ?? contextScope(sub.term))
+      if (!sub.active || sub.scope===scope) return
+      sub.scope = scope
+      await runIn(scope,sub.term,await contextFor(scope,sub.ch,sub.context),async (root,proof)=>{
         if (sub.live) results.push([root,proof])
         return sub.results === undefined ? deliver(root) : sub.active
       })
@@ -645,6 +919,15 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
   // the live endpoints and outstanding deliveries for each identity.
   let listeners = Promise.resolve(empty)
   const endpoints = new Map()
+  let watching
+  function wake() {
+    for (const {ch,id,sub} of endpoints.values()) {
+      if (sub.queued) continue
+      sub.queued = true
+      sub.pending = sub.pending.then(()=>{sub.queued=false})
+      refresh(sub).then(()=>{if (!sub.active) stop(ch,id)},()=>stop(ch,id))
+    }
+  }
   function editListener(edit) {
     const pending = listeners.then(node=>invoke('change',{node,...edit}))
     const prior = listeners
@@ -653,20 +936,24 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
   }
   async function listen(ch,id,term,context,emit,live) {
     if (ch.demands.has(id)) return denied()
-    const sub = {term,context,emit,live,active:true,pending:Promise.resolve()}
+    const sub = {ch,term,context,emit,live,active:true,pending:Promise.resolve()}
     ch.demands.set(id,sub)
     try {
       if (live) {
         const token = await text(crypto.randomUUID())
-        const row = await pair(token,term)
+        const row = await store.make(ch.actor ? [[token,term],[token,ch.actor]] : [[token,term]])
         if (!sub.active) return
         await editListener({after:row})
         if (!sub.active) { await editListener({before:row}); return }
         sub.token = token
         sub.row = row
         endpoints.set(token,{ch,id,sub})
+        if (store.watch) {
+          watching ??= symbol(contextHead).then(key=>store.watch(key,wake))
+          await watching
+        }
       }
-      await refresh(sub,contextScope())
+      await refresh(sub)
     } catch (e) { sub.active = false; throw e }
     finally { if ((!live || !sub.active) && ch.demands.get(id) === sub) stop(ch,id) }
   }
@@ -676,6 +963,10 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
     if (sub) sub.active = false
     if (sub?.row) {
       endpoints.delete(sub.token)
+      if (!endpoints.size && watching) {
+        watching.then(stop=>stop(),()=>{})
+        watching = undefined
+      }
       editListener({before:sub.row})
     }
     ch.demands.delete(id)
@@ -689,19 +980,30 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
   async function rewrite(term,before,after) {
     if (!before && !after) throw Error('Expected a rewrite')
     const prior = before && await pair(before,term), next = after && await pair(after,term)
+    return (await updateScope(()=>({before:prior,after:next}))).scope
+  }
+  async function updateScope(edit,branch=contextHead,refs=store) {
     for (;;) {
-      const head = await store.head(contextHead)
-      const scope = await invoke('change',
-        {node:head ?? empty,before:prior,after:next})
-      if (!await store.publish(contextHead,head,scope)) continue
-      await query('route',{scope:await listeners,term},token=>{
+      const head = await refs.head(branch)
+      const node = head ?? empty
+      const effect = await edit(node)
+      const {before,after} = effect
+      if (!before && !after) return denied()
+      const scope = await invoke('change',{node,before,after})
+      if (scope === head) return {...effect,scope}
+      if (!await refs.publish(branch,head,scope)) continue
+      if (branch !== contextHead && refs !== transient) return {...effect,scope}
+      const keys = new Set()
+      for (const delta of [before,after]) if (delta)
+        for await (const [,k] of await store.rows(delta)) keys.add(k)
+      for (const key of keys) await query('route',{scope:await listeners,term:key},token=>{
         const target = endpoints.get(token)
         if (!target) return
         const {ch,id,sub} = target
         const retire = () => { if (ch.demands.get(id) === sub) stop(ch,id) }
         refresh(sub,scope).then(()=>{if (!sub.active) retire()},retire)
       })
-      return scope
+      return {...effect,scope}
     }
   }
   async function depend(term,onResult,{peer,live=false,context,signal}={}) {
@@ -731,9 +1033,148 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
       return cancel
     } catch (e) { await cancel(); throw e }
   }
+  // A sub-peer names an exact path. No prefix or ancestor confers authority.
+  const subpeer = (parent,role) => invoke('subpeer',{parent,role})
+  const receivers = new Map()
+  function accept(term,receive,{grant=term,resident=false}={}) {
+    if (receivers.has(term)) throw Error('Handler already in scope')
+    const entry = {grant,receive,resident}
+    receivers.set(term,entry)
+    return () => { if (receivers.get(term) === entry) receivers.delete(term) }
+  }
+  // Only this delivery authorizes pulling the submitted graph. Neither the
+  // destination program nor an arbitrary store operation comes from the wire.
+  async function offer(ch,root,send,sub) {
+    const token = crypto.randomUUID()
+    const copy = {allowed:new Set([root])}
+    if (sub) sub.delivery = token
+    ch.copies ??= new Map()
+    ch.copies.set(token,copy)
+    try { return await send(token) }
+    finally {
+      if (sub) delete sub.delivery
+      ch.copies.delete(token)
+      await copy.stream?.return()
+    }
+  }
+  async function submit(peer,term,root) {
+    const ch = channels.get(peer)
+    if (!ch) throw Error('Peer is not connected')
+    address(root)
+    handler(term)
+    return offer(ch,root,token=>ch.send(['submit',term,root,token].join(' ')))
+  }
+  async function deliver(ch,term,root,token) {
+    const entry = receivers.get(term)
+    if (!entry) return denied()
+    const permit = async scope => {
+      if (references.has(entry.grant)) scope = await contextScope(entry.grant)
+      let grant
+      await runIn(scope,entry.grant,await contextFor(scope,ch),value=>{
+        if (grant !== undefined) return denied()
+        grant = value
+      })
+      if (!grant || ch.lifetime.signal.aborted || receivers.get(term) !== entry) return denied()
+      return grant
+    }
+    if (entry.resident) await references.get(entry.grant)?.()
+    await permit(await contextScope(entry.grant))
+    const incoming = await view(ch.send,term,root,token)
+    try {
+      const value = entry.resident ? root : await adopt(store,incoming,root)
+      const grant = await permit(await contextScope(entry.grant))
+      const receipt = await entry.receive(value,grant,{peer:ch.key,identity:ch.identity,actor:ch.actor,signal:ch.lifetime.signal,permit})
+      if (receipt === undefined || receipt === 'ok') return 'ok'
+      address(receipt)
+      return receipt
+    } finally { incoming.close() }
+  }
+  async function effectOf(fn,args,signal) {
+    let effect
+    for await (const answer of evaluate(fn,args)) {
+      if (effect !== undefined) return denied()
+      effect = answer
+    }
+    if (!effect || signal?.aborted) return denied()
+    const fields = {}
+    for (const name of ['before','after','receipt','spawn']) {
+      for await (const [,value] of scan(effect,await symbol(name))) {
+        if (fields[name] !== undefined) return denied()
+        fields[name] = value
+      }
+    }
+    return fields
+  }
+  // A mounted graph maps roles to callables. Each invocation describes a
+  // conditional rewrite. Re-evaluate against the winning scope after a race.
+  let filesystem
+  // A private store owns one structural member identity. Its clients cannot
+  // supply that identity as a username, a vote field or a session claim.
+  function localPrincipal() {
+    return filesystem ??= (async()=>{
+      if (access || source || endpoint || !store.publish) return denied()
+      const key = 'graphlang.filesystem'
+      let user = await store.head(key)
+      if (!user) {
+        const fresh = await named({filesystem:await text(crypto.randomUUID())})
+        user = await store.publish(key,undefined,fresh) ? fresh : await store.head(key)
+      }
+      const actor = await named({user,client:await symbol('local'),session:await text(crypto.randomUUID())})
+      return Object.freeze({user,actor})
+    })()
+  }
+  async function localResult(term,scope,context) {
+    let answer
+    await runIn(scope,term,context,root=>{
+      if (answer!==undefined) return denied()
+      answer = root
+    })
+    return answer
+  }
+  async function mount(term,program,initial,{grant=term,read}={}) {
+    const stops = []
+    let active = true
+    const close = () => { active=false; stops.splice(0).forEach(stop=>stop()) }
+    async function run(fn,input,source) {
+      const actor = source?.actor
+      const edit = await updateScope(async scope=>{
+        const snapshot = await source?.permit(scope)
+        const effect = await effectOf(fn,{term,scope,input,actor,snapshot,program},source?.signal)
+        if (!active) return denied()
+        return effect
+      })
+      if (edit.spawn) {
+        const child = await mount(edit.spawn,program)
+        if (active) stops.push(child.close)
+        else child.close()
+      }
+      return edit.receipt
+    }
+    try {
+      for await (const [fn,role] of await store.rows(await lookup(program,'ports'))) {
+        const key = await subpeer(term,role)
+        stops.push(accept(key,(input,_,source)=>run(fn,input,source),{grant}))
+      }
+      if (initial !== undefined)
+        await run(await lookup(program,'start'),typeof initial === 'string' ? initial : await named(initial))
+      const dispatch = async (role,input,actor)=>{
+        const fn = await lookup(await lookup(program,'ports'),role)
+        const context = await frame({local:empty})
+        const permit = read ?? (async scope=>await localResult(term,scope,context) ?? denied())
+        return run(fn,typeof input==='string' ? input : await named(input),{actor,permit})
+      }
+      return {term,close,local:async (role,input)=>dispatch(role,input,(await localPrincipal()).actor),
+        [hosting]:dispatch}
+    } catch (error) { close(); throw error }
+  }
   async function supply(message,ch) {
+    if (message.startsWith('account ') && !access && !source) {
+      const privateGraph = await accountFor(ch)
+      return connections.get(privateGraph).supply(message.slice(8))
+    }
     const [op,alias,root,offset,...path] = message.split(' ')
     const context = ch.principal ?? empty
+    if (op === 'submit') return deliver(ch,alias,root,offset)
     if (op === 'cancel') { stop(ch,alias); return 'ok' }
     if (op === 'pull') {
       const copy = ch.copies?.get(alias)
@@ -762,21 +1203,12 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
     if (op === 'listen' || op === 'query') {
       if (!/^[0-9a-f-]{36}$/.test(alias)) return denied()
       address(root)
+      await references.get(root)?.()
       await listen(ch,alias,root,context,async (value,old)=>{
         if (!value) return await ch.send('retract '+alias+' '+old) === 'ok'
-        const token = crypto.randomUUID()
         const sub = ch.demands.get(alias)
         if (!sub?.active) return false
-        sub.delivery = token
-        const copy = {allowed:new Set([value])}
-        ch.copies ??= new Map()
-        ch.copies.set(token,copy)
-        try { return await ch.send(['answer',alias,value,token].join(' ')) === 'ok' }
-        finally {
-          delete sub.delivery
-          ch.copies.delete(token)
-          await copy.stream?.return()
-        }
+        return offer(ch,value,async token=>await ch.send(['answer',alias,value,token].join(' ')) === 'ok',sub)
       },op==='listen')
       return 'ok'
     }
@@ -784,7 +1216,8 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
     address(alias)
     address(root)
     let h
-    await runIn(await contextScope(),alias,context,value=>{
+    const scope = await contextScope(alias)
+    await runIn(scope,alias,await contextFor(scope,ch),value=>{
       if (value === root) { h = value; return false }
     })
     if (!h || path.length % 3) return denied()
@@ -860,12 +1293,11 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
   function notify(observer,ch) {
     const {signal} = ch.lifetime
     Promise.resolve().then(()=>{
-      if (!signal.aborted && observers.has(observer)) return observer(ch.key,ch.identity,signal)
+      if (!signal.aborted && observers.has(observer)) return observer(ch.key,ch.identity,signal,ch.identity && !access && !source ? ()=>accountFor(ch) : undefined)
     }).catch(e=>{ if (!signal.aborted) console.error(e) })
   }
-  function joined(ch,identity) {
+  function joined(ch) {
     ch.lifetime = new AbortController()
-    ch.identity = identity && Object.freeze({user:identity.user,device:identity.device})
     channels.set(ch.key,ch)
     for (const observer of observers) notify(observer,ch)
   }
@@ -889,7 +1321,430 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
     updates = update.catch(()=>{})
     return update
   }
-  async function register(req,res,{origin,authenticate}={}) {
+  // Only transport tickets belong to a socket. The graph stacks detached
+  // continuations by authenticated principal, across store reopenings.
+  const sessions = new Map(), closing = new Set()
+  async function transition(ch,op) {
+    const key = ch.stack
+    const work = (sessions.get(key) ?? Promise.resolve()).then(async()=>{
+      const scope = await lookup(stdlib,'session')
+      if (op === 'close') {
+        await updateScope(async node=>{
+          const effect = await invoke('close',{scope:node,actor:ch.actor},{scope})
+          return {before:await lookup(effect,'before'),after:await lookup(effect,'after')}
+        })
+      }
+      for (;;) {
+        const head = await store.head(key)
+        const effect = await invoke(op==='close' ? 'retire' : op,{
+          stack:head ?? empty,fresh:ch.key,session:ch.sid,waiting:ch.waiting ?? empty
+        },{scope})
+        const next = await lookup(effect,'after')
+        if (next !== (head ?? empty) && !await store.publish(key,head,next)) continue
+        if (op === 'attach') {
+          const frame = ch.sessionNode = await lookup(effect,'receipt')
+          ch.sid = await lookup(frame,'id')
+          ch.waiting = await lookup(frame,'waiting')
+        }
+        return
+      }
+    })
+    const done = work.catch(()=>{})
+    sessions.set(key,done)
+    try { await work } finally { if (sessions.get(key)===done) sessions.delete(key) }
+  }
+  function finish(ch,op) {
+    if (!ch.stack) return
+    return ch.ending ??= (async()=>{
+      await ch.attaching
+      if (!ch.sid) return
+      await Promise.allSettled(ch.writes)
+      await transition(ch,op)
+    })()
+  }
+  const directoryHead = 'graphlang.directory'
+  const directoryPrograms = async ()=>lookup(stdlib,'directory')
+  const directoryRoot = async ()=>(await store.head(directoryHead)) ?? empty
+  async function directoryEdit(fn,input,actor,signal) {
+    return updateScope(scope=>effectOf(fn,{scope,input,actor},signal),directoryHead)
+  }
+  // Only the issuer can attest a directory identity to this transport.
+  const attestation = Symbol()
+  async function sso({issuer,jwks,cookieKeys,clients=[],adapter,throttle}) {
+    issuerOrigin(issuer)
+    const [{Provider},jose,{argon2}] = await Promise.all([optional('oidc-provider'),optional('jose'),optional('node:crypto')])
+    const key = jwks?.keys?.find(k=>k.alg==='RS256' && k.d && k.kid && k.use==='sig')
+    if (!key || !cookieKeys?.length || cookieKeys.some(k=>typeof k !== 'string' || k.length<32))
+      throw Error('Supply an RS256 signing key and private cookie keys')
+    for (const c of clients) if (c.grant_types?.includes('client_credentials') &&
+      (!c.client_secret || c.token_endpoint_auth_method==='none')) throw Error('Provisioning requires a confidential client')
+    const signing = await jose.importJWK(key)
+    const verify = await jose.importJWK({kty:key.kty,n:key.n,e:key.e},key.alg)
+    const scope = await directoryPrograms()
+    const read = async (name,fields)=>invoke(name,{scope:await directoryRoot(),input:await named(fields)},{scope})
+    const edit = async (name,fields)=>directoryEdit(await lookup(scope,name),await named(fields))
+    async function membership(user,app) {
+      if (!user || !app) return denied()
+      return await read('membership',{user:await text(user),app:await text(app)}) || denied()
+    }
+    async function proof(password,salt) {
+      if (typeof password!=='string' || !password || password.length>1024) return denied()
+      const hash = await new Promise((resolve,reject)=>argon2('argon2id',{
+        message:Buffer.from(password),nonce:Buffer.from(salt),parallelism:1,tagLength:32,memory:19456,passes:2
+      },(error,value)=>error ? reject(error) : resolve(value)))
+      return text(hex(hash))
+    }
+    function confirmed(form) {
+      const password = form.get('password')
+      if (!password || [...password].length<15 || password!==form.get('confirmPassword')) return denied()
+      return password
+    }
+    async function passwordFlow(form,operation,app,guest) {
+      const name = form.get('username')?.trim().toLowerCase()
+      if (!name || !/^[a-z0-9][a-z0-9_.+@-]{0,253}$/.test(name)) return denied()
+      const username = await text(name)
+      const known = operation==='login' || (operation==='register' && form.get('activation'))
+      const salt = guest ? await read('guestSeed',guest) :
+        (known && await read('salt',{username})) || await text(crypto.randomUUID())
+      if (!salt) return denied()
+      const user = 'gl_'+await digestText(salt)
+      const fields = {username,salt,user:await text(user)}
+      if (operation==='provision') {
+        const activation = hex(crypto.getRandomValues(new Uint8Array(32)))
+        await edit(operation,{...fields,app:await text(app),epoch:await text(crypto.randomUUID()),
+          activation:await text(await digestText(activation))})
+        return {user,activation}
+      }
+      fields.verifier = await proof(operation==='login' ? form.get('password') : confirmed(form),salt)
+      if (operation==='login') {
+        const current = await read('login',fields)
+        if (!current) return denied()
+        return {user,current}
+      } else if (guest) {
+        await edit('promote',{...fields,client:guest.client,guestVerifier:guest.verifier})
+      } else if (form.get('activation')) {
+        await edit('activate',{...fields,activation:await text(await digestText(form.get('activation')))})
+      } else await edit('register',fields)
+      return {user}
+    }
+    const audience = issuer+'/graphlang'
+    async function changeCredentials(req,form,path) {
+      let subject,expected
+      if (path==='/reset-password') {
+        const {payload} = await jose.jwtVerify(bearer(req),verify,{issuer,audience:audience+'/reset',
+          typ:'reset+jwt',algorithms:[key.alg],requiredClaims:['exp','sub','current']})
+        subject = payload.sub
+        expected = payload.current
+      } else subject = (await authenticate(req)).user
+      const user = await text(subject)
+      const current = await read('account',{user})
+      if (!current || (expected && current!==expected)) return denied()
+      const username = await lookup(current,'username'), salt = await lookup(current,'salt')
+      const verifier = await lookup(current,'verifier')
+      if (!expected && verifier!==await proof(form.get('currentPassword'),salt)) return denied()
+      const fields = {user,current,username,salt}
+      if (path==='/delete-account') await edit('delete',fields)
+      else await edit('rotate',{...fields,verifier:await proof(confirmed(form),salt),
+        generation:await text(crypto.randomUUID())})
+      return {user:subject}
+    }
+    async function issue(user,client,current) {
+      if (!client || client.length>256 || /[\r\n]/.test(client)) return denied()
+      sessionIdentity({user,client},'login')
+      const token = await new jose.SignJWT({client}).setProtectedHeader({alg:key.alg,kid:key.kid,typ:'at+jwt'})
+        .setIssuer(issuer).setAudience(audience).setSubject(user).setIssuedAt().setExpirationTime('15m')
+        .setJti(crypto.randomUUID()).sign(signing)
+      await directoryEdit(await lookup(scope,'issue'),await named({current,client:await text(client),
+        verifier:await text(await digestText(token))}),await named({user:await text(user)}))
+      return {user,client,token}
+    }
+    async function linkFields(link) {
+      if (!/^[a-f0-9]{64}$/.test(link)) return denied()
+      return {invite:await text(await digestText(link))}
+    }
+    async function workspaceFields(user,name) {
+      if (!name || name.length>256 || name.includes('\0')) return denied()
+      return {owner:await text(user),name:await text(name)}
+    }
+    async function visitorFields({user,client,token}) {
+      return {user:await text(user),client:await text(client),verifier:await text(await digestText(token))}
+    }
+    async function grantFields(grant) {
+      if (!grant) return denied()
+      const workspace = await lookup(grant,'workspace')
+      if (workspace===empty) return {}
+      if (!await read('account',{user:await lookup(workspace,'owner')})) return denied()
+      const expires = await bindingIn(grant,'expires')
+      if (expires) {
+        let deadline = 0
+        for (let i=0;;i++) {
+          const bit = await at(expires,i)
+          if (!bit) break
+          if (bit!==empty) deadline += 2**i
+        }
+        if (!(deadline>Date.now())) return denied()
+      }
+      return {workspace,ports:await lookup(grant,'ports')}
+    }
+    async function visit(client,link) {
+      if (!client || client.length>256) return denied()
+      const salt = await text(crypto.randomUUID())
+      const login = await credential(client,'gl_'+await digestText(salt),undefined,visitorPrefix)
+      if (link!==undefined) await grantFields(await read('invitation',await linkFields(link)))
+      await edit(link===undefined ? 'guest' : 'redeem',{salt,...await visitorFields(login),
+        ...(link===undefined ? {} : await linkFields(link))})
+      return {...login,visitor:true}
+    }
+    const secure = issuer.startsWith('https:')
+    if (secure && (!adapter || !throttle)) throw Error('HTTPS issuers require an OIDC adapter and login throttling')
+    async function validGrant(id,user,app) {
+      const grant = id && await oidc.Grant.find(id)
+      if (grant && grant.accountId===user && grant.clientId===app &&
+          grant.getResourceScope(audience)===await membership(user,app)) return grant
+    }
+    const oidc = new Provider(issuer,{
+      clients,jwks,...(adapter ? {adapter} : {}),cookies:{keys:cookieKeys,short:{secure},long:{secure}},
+      features:{devInteractions:{enabled:false},clientCredentials:{enabled:true}},
+      responseTypes:['code'],pkce:{required:()=>true},scopes:['openid','accounts:create'],
+      interactions:{url:(_,i)=>'/interaction/'+i.uid},
+      async loadExistingGrant(ctx) {
+        const {client,session,result} = ctx.oidc
+        return validGrant(result?.consent?.grantId || session.grantIdFor(client.clientId),session.accountId,client.clientId)
+      },
+      async findAccount(ctx,sub,token) {
+        const app = token?.clientId ?? ctx.oidc.client?.clientId
+        try {
+          await membership(sub,app)
+          if (token?.grantId && !await validGrant(token.grantId,sub,app)) return
+        } catch { return }
+        return {accountId:sub,async claims(){return {sub}}}
+      }
+    })
+    const callback = oidc.callback()
+    const bearer = req=>req.headers.authorization?.match(/^Bearer ([^ ]+)$/)?.[1] || denied()
+    async function authenticate(req,app,transport=false) {
+      const token = bearer(req)
+      if (token.startsWith(visitorPrefix)) {
+        if (!transport || app) return denied()
+        const {user,client} = decodeCredential(token)
+        const fields = await visitorFields({user,client,token})
+        const grant = await grantFields(await read('visitor',fields))
+        return {user,client,visitor:true,...grant,retire:()=>edit('leave',fields)}
+      }
+      if (token.startsWith(nativePrefix)) {
+        const identity = await authenticateToken(token)
+        if (identity.app !== app) return denied()
+        return identity
+      }
+      if (app) {
+        const access = await oidc.AccessToken.find(token)
+        if (!access || access.isSenderConstrained() || access.clientId!==app ||
+            !await validGrant(access.grantId,access.accountId,app)) return denied()
+        return {user:access.accountId,client:await digestText(token),app}
+      }
+      const {payload:{sub:user,client}} = await jose.jwtVerify(token,verify,{
+        issuer,audience,typ:'at+jwt',algorithms:[key.alg],requiredClaims:['sub','exp','client']})
+      if (!await read('authenticate',{user:await text(user),client:await text(client),
+        verifier:await text(await digestText(token))})) return denied()
+      return {user,client}
+    }
+    async function interaction(req,res,path,form) {
+      const {uid,prompt,session,params} = await oidc.interactionDetails(req,res)
+      if (path!=='/interaction/'+uid || params.scope!=='openid') return denied()
+      const app = params.client_id
+      if (!form) {
+        const nonce = crypto.randomUUID()
+        res.setHeader('Content-Security-Policy',`default-src 'none'; script-src 'nonce-${nonce}'; form-action 'self'; frame-ancestors 'none'`)
+        res.setHeader('Content-Type','text/html; charset=utf-8')
+        const label = String(app).replaceAll('&','&amp;').replaceAll('<','&lt;')
+        const password = '<label>Password <input type=password name=password required minlength=15 maxlength=1024 '
+        const username = '<label>Username <input name=username autocomplete=username required></label>'
+        const login = `<form method=post>${username}${password}autocomplete=current-password></label><button name=action value=login>Sign in</button></form>
+          <details><summary>Create or activate an account</summary><form id=signup method=post>
+          ${username}${password}autocomplete=new-password></label>
+          <label>Confirm password <input type=password name=confirmPassword required autocomplete=new-password></label>
+          <label>Activation code (if provided) <input name=activation></label>
+          <button name=action value=register>Register</button></form></details>
+          <script nonce="${nonce}">const f=document.getElementById('signup')
+          f.oninput=()=>f.confirmPassword.setCustomValidity(f.password.value===f.confirmPassword.value?'':'Passwords must match')</script>`
+        const consent = '<form method=post><button name=action value=allow>Allow sign-in</button></form>'
+        return res.end(`<!doctype html><title>Graphlang</title><h1>Graphlang</h1><p>App ${label}</p>
+          ${prompt.name==='login'?login:consent}<form method=post><button name=action value=deny>Cancel</button></form>`)
+      }
+      const action = form.get('action')
+      if (action==='deny') return oidc.interactionFinished(req,res,{error:'access_denied'})
+      if (prompt.name==='login' && ['login','register'].includes(action)) {
+        const {user} = await passwordFlow(form,action)
+        try { await membership(user,app) } catch { return oidc.interactionFinished(req,res,{error:'access_denied'}) }
+        return oidc.interactionFinished(req,res,{login:{accountId:user}},{mergeWithLastSubmission:false})
+      }
+      if (prompt.name!=='consent' || action!=='allow') return denied()
+      const accountId = session.accountId
+      const grant = new oidc.Grant({accountId,clientId:app})
+      grant.addOIDCScope('openid')
+      grant.addResourceScope(audience,await membership(accountId,app))
+      return oidc.interactionFinished(req,res,{consent:{grantId:await grant.save()}})
+    }
+    async function handle(req,res) {
+      const path = req.url.split('?')[0]
+      const interactive = path.startsWith('/interaction/')
+      if (!interactive && !['/login','/register','/accounts','/promote','/change-password','/reset-password','/delete-account','/guest','/links','/redeem','/revoke-link'].includes(path)) return callback(req,res)
+      res.setHeader('Cache-Control','no-store')
+      res.setHeader('Referrer-Policy','no-referrer')
+      try {
+        if (interactive && req.method==='GET') return await interaction(req,res,path)
+        if (req.method!=='POST' || ((interactive || req.headers.origin) && req.headers.origin!==issuer) ||
+            req.headers['content-type']?.split(';')[0]!=='application/x-www-form-urlencoded') return denied()
+        if (throttle && !await throttle(req)) return denied()
+        const chunks = []
+        let size = 0
+        for await (const chunk of req) {
+          if ((size+=chunk.length)>16384) return denied()
+          chunks.push(chunk)
+        }
+        const form = new URLSearchParams(Buffer.concat(chunks).toString())
+        if (interactive) return await interaction(req,res,path,form)
+        let result
+        if (path==='/promote') {
+          const identity = await authenticate(req,undefined,true)
+          if (!identity.visitor) return denied()
+          result = await passwordFlow(form,'promote',undefined,await visitorFields({...identity,token:bearer(req)}))
+        } else if (['/change-password','/reset-password','/delete-account'].includes(path)) {
+          result = await changeCredentials(req,form,path)
+        } else if (path==='/guest' || path==='/redeem') {
+          result = await visit(form.get('client'),path==='/redeem' ? form.get('link') : undefined)
+        } else if (path==='/links' || path==='/revoke-link') {
+          const {user} = await authenticate(req)
+          const link = path==='/links' ? hex(crypto.getRandomValues(new Uint8Array(32))) : form.get('link')
+          const fields = await linkFields(link)
+          if (path==='/links') {
+            const once = form.get('once')
+            if (!['true','false'].includes(once)) return denied()
+            const mode = form.get('readOnly')
+            if (!['true','false'].includes(mode)) return denied()
+            fields.ports = mode==='true' ? empty : await invoke('waiting',empty,{scope:await lookup(stdlib,'visitor')})
+            if (form.has('expiresAt')) {
+              const expiry = Number(form.get('expiresAt'))
+              if (!Number.isSafeInteger(expiry) || expiry<=Date.now()) return denied()
+              const one = await index(1)
+              fields.expires = await record(...Array.from(expiry.toString(2),bit=>bit==='1'?one:empty).reverse())
+            }
+            await edit(once==='true' ? 'inviteOnce' : 'invite',{...fields,...await workspaceFields(user,form.get('name'))})
+            result = {link}
+          } else {
+            await edit('revokeLink',{...fields,owner:await text(user)})
+            result = {}
+          }
+        } else if (path==='/accounts') {
+          const machine = await oidc.ClientCredentials.find(bearer(req))
+          if (!machine || machine.isSenderConstrained() || !machine.scope?.split(' ').includes('accounts:create')) return denied()
+          result = await passwordFlow(form,'provision',machine.clientId)
+        } else {
+          result = await passwordFlow(form,path.slice(1))
+          if (path==='/login') result = await issue(result.user,form.get('client'),result.current)
+        }
+        res.setHeader('Content-Type','application/json')
+        res.end(JSON.stringify(result))
+      } catch { res.writeHead(403).end() }
+    }
+    return {
+      handle,register:(req,res,opts)=>register(req,res,{...opts,[attestation]:async (req,app)=>{
+        const principal = await authenticate(req,app,true)
+        const link = req.headers['x-graphlang-link']
+        if (link===undefined) return principal
+        if (app || principal.workspace) return denied()
+        return {...principal,...await grantFields(await read('public',await linkFields(link)))}
+      }}),
+      verify:(req,{app}={})=>authenticate(req,app),
+      // Issuer authority only. Background jobs do not impersonate a live peer.
+      async createPasswordReset(user,{expiresAt}={}) {
+        if (!Number.isSafeInteger(expiresAt) || expiresAt<=Date.now()) return denied()
+        const current = await read('account',{user:await text(user)})
+        if (!current || !await bindingIn(current,'verifier')) return denied()
+        return new jose.SignJWT({current}).setProtectedHeader({alg:key.alg,kid:key.kid,typ:'reset+jwt'})
+          .setIssuer(issuer).setAudience(audience+'/reset').setSubject(user)
+          .setExpirationTime(Math.floor(expiresAt/1000)).setJti(crypto.randomUUID()).sign(signing)
+      },
+      async linkWorkspace(user,name) {
+        if (!await read('account',{user:await text(user)})) return denied()
+        const workspace = await read('workspace',await workspaceFields(user,name))
+        if (!workspace) return denied()
+        return localWorkspace(await accountKey({user}),undefined,workspace)
+      },
+      async account(user,{app}={}) {
+        if (!await read('account',{user:await text(user)})) return denied()
+        if (app !== undefined) await membership(user,app)
+        return localWorkspace(await accountKey({user,app}))
+      }
+    }
+  }
+  function decodeCredential(token) {
+    const parts = token.split('.')
+    if (parts.length !== 5 || !/^[a-f0-9]{64}$/.test(parts[4])) return denied()
+    const [user,client,app] = parts.slice(1,4).map(s=>decoder.decode(unhex(s)))
+    return {user,client,...(app ? {app} : {})}
+  }
+  async function authenticateToken(token) {
+    const identity = decodeCredential(token)
+    const {user,client,app} = identity
+    const scope = await directoryPrograms()
+    const input = await named({user:await symbol(user),client:await symbol(client),app:app ? await symbol(app) : undefined,
+      verifier:await text(await digestText(token))})
+    if (!await invoke(app ? 'authenticateApp' : 'authenticate',{scope:await directoryRoot(),input},{scope}))
+      return denied()
+    return identity
+  }
+  async function manage(ch,message) {
+    if (!ch?.identity || ch.identity.visitor || ch.identity.app || ch.ending || ch.lifetime.signal.aborted) return denied()
+    const [operation,...args] = message.split(' ')
+    const fields = {epoch:await text(crypto.randomUUID())}
+    for (const arg of args) {
+      const [key,value] = arg.split('=')
+      if (!['user','client','app','name','verifier'].includes(key) || !value || Object.hasOwn(fields,key)) return denied()
+      fields[key] = await symbol(decodeURIComponent(value))
+    }
+    const ports = await lookup(await directoryPrograms(),'ports')
+    await directoryEdit(await lookup(ports,operation),await named(fields),ch.actor,ch.lifetime.signal)
+    return 'ok'
+  }
+  function accountMethods(ch,secret) {
+    const command = async (operation,fields)=>{
+      const message = [operation,...Object.entries(fields).map(([k,v])=>{
+        if (typeof v !== 'string' || !v) throw Error('Missing '+k)
+        return k+'='+encodeURIComponent(v)
+      })].join(' ')
+      ch.lifetime.signal.throwIfAborted()
+      if ((await (ch.res ? manage(ch,message) : ch.send('directory '+message))) !== 'ok') return denied()
+    }
+    const issue = async (client,app)=>{
+      const login = await credential(client,ch.identity.user,app)
+      await command(app ? 'authorizeApp' : 'addClient',{client,verifier:await digestText(login.token),...(app ? {app} : {})})
+      if (!app && !ch.res && indexedDB) await deviceKey(login,unhex(secret))
+      return login
+    }
+    return {
+      async createApp(name) {
+        const app = crypto.randomUUID()
+        await command('createApp',{app,name})
+        return app
+      },
+      allowProvision:app=>command('allowProvision',{app}),
+      denyProvision:app=>command('denyProvision',{app}),
+      grantApp:(app,user)=>command('grantApp',{app,user}),
+      revokeApp:(app,user)=>command('revokeApp',{app,user}),
+      addClient:client=>issue(client),
+      authorizeApp:(app,client)=>{
+        if (!app) throw Error('Missing app')
+        return issue(client,app)
+      },
+      async revokeCredential(token) {
+        await command('revokeCredential',{verifier:await digestText(token)})
+        if (!ch.res && indexedDB && token.startsWith(nativePrefix)) await forgetAccount({token})
+      }
+    }
+  }
+  async function register(req,res,{origin,authenticate,app,waiting,[attestation]:verify}={}) {
+    if (app !== undefined && (typeof app !== 'string' || !app)) throw Error('Expected app identifier')
     const from = req.headers.origin
     if (from && from !== (origin ?? (req.socket.encrypted ? 'https://' : 'http://')+req.headers.host)) {
       res.writeHead(403).end()
@@ -899,22 +1754,30 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
     res.setHeader('Cache-Control','no-store')
     if (req.method === 'OPTIONS') {
       res.writeHead(204,{'Access-Control-Allow-Methods':'POST, GET',
-        'Access-Control-Allow-Headers':'Authorization, X-Graphlang-Session'}).end()
+        'Access-Control-Allow-Headers':'Authorization, X-Graphlang-Session, X-Graphlang-Link'}).end()
       return
     }
     if (req.method === 'POST') {
       const ticket = req.headers['x-graphlang-session']
       const ch = tickets.get(ticket)
-      if (!ch || (ch.origin && ch.origin !== from)) return res.writeHead(403).end()
+      if (!ch || app !== ch.app || (ch.origin && ch.origin !== from)) return res.writeHead(403).end()
       const revoke = () => {
         ch.res.end()
         res.writeHead(401).end()
       }
-      let principal,identity
+      let identity,identityKey
       try {
-        identity = await authenticate?.(req)
-        if (!identity && req.headers.authorization) return revoke()
-        if (identity) principal = await principalFor('client',identity)
+        const auth = req.headers.authorization
+        if (verify) {
+          identity = await verify(req,app,true)
+        } else if (auth?.startsWith('Bearer '+nativePrefix)) {
+          identity = await authenticateToken(auth.slice(7))
+        } else {
+          identity = await authenticate?.(req)
+          if ((!identity && auth) || identity?.user?.startsWith('gl_') || identity?.app !== undefined) return revoke()
+        }
+        if (identity?.app !== app) return revoke()
+        identityKey = sessionIdentity(identity,ch.id)
       } catch { return revoke() }
       try {
         let message = ''
@@ -923,13 +1786,47 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
         if (message === 'join') {
           if (ch.joined) return denied()
           ch.joined = true
-          ch.principal = principal
-          await presence(ch.id,ch.library,principal)
+          if (identity) {
+            const subject = await text(identity.user)
+            const appKey = app && await text(app)
+            if (!verify && !req.headers.authorization?.startsWith('Bearer '+nativePrefix)) {
+              const scope = await directoryPrograms()
+              const actor = await named({user:subject})
+              if (!await invoke('account',{scope:await directoryRoot(),input:actor},{scope}))
+                await directoryEdit(await lookup(scope,'external'),undefined,actor)
+            }
+            ch.stack = 'graphlang.sessions.'+await named({user:subject,client:await text(identity.client),app:appKey})
+            if (!tickets.has(ticket)) return denied()
+            if (verify && identity.workspace) {
+              ch.stack += '.'+identity.workspace+'.'+identity.ports
+              ch.waiting = identity.ports
+              ch.ports = identity.ports
+            } else ch.waiting = identity.visitor ? empty : waiting
+            ch.attaching = transition(ch,'attach')
+            await ch.attaching
+            Object.assign(ch,await principalFor(ch,'client',identity))
+          }
           if (!tickets.has(ticket)) return denied()
-          joined(ch,identity)
-          return res.end(sessionIdentity(identity))
+          await presence(ch.id,ch.library,ch.principal)
+          if (!tickets.has(ticket)) return denied()
+          joined(ch)
+          return res.end(identityKey+' '+(ch.sid ?? '-'))
         }
-        if (!ch.joined || principal !== ch.principal) return revoke()
+        if (!ch.lifetime || identity?.workspace !== ch.identity?.workspace || identity?.ports!==ch.ports || identityKey !== sessionIdentity(ch.identity,ch.id)) return revoke()
+        if (ch.ending && !/^(receive|reply) /.test(message)) return denied()
+        if (message === 'detach' || message === 'close') {
+          if (!ch.stack) return denied()
+          await finish(ch,message)
+          if (message==='close') await identity?.retire?.()
+          res.end('ok')
+          ch.res.end()
+          return
+        }
+        if (message === 'account' && ch.identity && !access && !source) {
+          const key = await accountKey(ch.identity)
+          if (ch.lifetime.signal.aborted) return denied()
+          return res.end(key)
+        }
         if (message.startsWith('receive ')) {
           const request = ch.pending.get(message.slice(8))
           if (!request) return denied()
@@ -944,7 +1841,13 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
           else pending.resolve(result)
           return res.end('ok')
         }
-        const answer = await supply(message,ch)
+        if ((app || identity?.visitor) && !message.startsWith('account ')) return denied()
+        const management = message.startsWith('directory ')
+        const job = management ? manage(ch,message.slice(10)) : supply(message,ch)
+        const writing = management || message.startsWith('submit ') || message.startsWith('account submit ')
+        if (writing) ch.writes.add(job)
+        let answer
+        try { answer = await job } finally { if (writing) ch.writes.delete(job) }
         if (!tickets.has(ticket)) return denied()
         res.end(answer)
       } catch { res.writeHead(403).end() }
@@ -960,7 +1863,7 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
     const id = crypto.randomUUID(), ticket = crypto.randomUUID(), key = await symbol(id)
     if (res.destroyed) return
     const pending = new Map()
-    const ch = {id,key,library,demands:new Map(),sinks:new Map(),pending,origin:from,res,send:message=>new Promise((resolve,reject)=>{
+    const ch = {id,key,library,app,writes:new Set(),demands:new Map(),sinks:new Map(),pending,origin:from,res,send:message=>new Promise((resolve,reject)=>{
       if (res.destroyed || !tickets.has(ticket)) return reject(Error('Disconnected'))
       const seq = crypto.randomUUID()
       pending.set(seq,{resolve,reject,message})
@@ -968,6 +1871,11 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
     })}
     tickets.set(ticket,ch)
     res.once('close',()=>{
+      const pendingClose = finish(ch,'detach')
+      if (pendingClose) {
+        closing.add(pendingClose)
+        pendingClose.catch(error=>console.error(error)).finally(()=>closing.delete(pendingClose))
+      }
       release(ch)
       tickets.delete(ticket)
       channels.delete(key)
@@ -1004,11 +1912,17 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
     const url = new URL(endpoint,globalThis.location?.href)
     if (!['http:','https:'].includes(url.protocol)) throw new Error('Expected an HTTP endpoint')
     url.searchParams.set('stdlib',stdlib)
+    const Events = globalThis.EventSource ?? (await optional('eventsource')).EventSource
     connect = () => {
       if (events) return
-      const source = new EventSource(url)
+      const source = new Events(url)
       events = source
-      source.onerror = () => { if (events === source) disconnect() }
+      source.onerror = () => {
+        if (events !== source) return
+        if (session?.leaving) { session.interrupt?.(); return }
+        if (waiting.size || source.readyState === 2) suspend()
+        else disconnect()
+      }
       source.onmessage = async ({data}) => {
         if (events !== source) return
         const [op,id,...args] = data.split(' ')
@@ -1032,29 +1946,35 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
             !/^[0-9a-f-]{36}$/.test(ticket)) return
         const ch = session = {id,demands:new Map(),sinks:new Map()}
         try {
-          const identity = await credentials?.()
-          const send = async body=>{
-            const current = await credentials?.()
-            if (session !== ch || current?.user !== identity?.user || current?.device !== identity?.device) return denied()
+          const identityKey = sessionIdentity(await credentials?.(),id)
+          const send = async (body,current)=>{
+            current ??= await credentials?.()
+            if (session !== ch || sessionIdentity(current,id) !== identityKey) return denied()
             const headers = {'X-Graphlang-Session':ticket}
             if (current) {
               if (!current.token || (url.protocol !== 'https:' &&
                   !['localhost','127.0.0.1','[::1]'].includes(url.hostname))) return denied()
               headers.Authorization = 'Bearer '+current.token
+              if (current.link!==undefined) headers['X-Graphlang-Link'] = current.link
             }
             const response = await fetch(url,{method:'POST',headers,body,credentials:'omit',redirect:'error'})
             if (response.status === 401 && session === ch) suspend()
             if (!response.ok || session !== ch) return denied()
             return response.text()
           }
-          if (await send('join') !== sessionIdentity(identity)) return denied()
-          const principal = identity && await principalFor('server',identity)
-          const key = await symbol(id)
+          const [confirmed,sid] = (await send('join')).split(' ')
+          if (confirmed !== identityKey) return denied()
+          if (sid !== '-') { address(sid); ch.sid = sid }
+          const key = ch.key = await symbol(id)
+          const identity = await credentials?.()
+          if (sessionIdentity(identity,id) !== identityKey) return denied()
+          if (!!identity !== !!ch.sid) return denied()
+          if (identity) Object.assign(ch,await principalFor(ch,'server',identity))
           if (session !== ch) return
-          Object.assign(ch,{key,principal,send,joined:true})
-          await presence(id,library,principal)
+          Object.assign(ch,{send,joined:true})
+          await presence(id,library,ch.principal)
           if (session === ch) {
-            joined(ch,identity)
+            joined(ch)
             for (const waiter of waiting) waiter.resolve(key)
             waiting.clear()
           }
@@ -1071,25 +1991,789 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
       globalThis.removeEventListener?.('pageshow',connect)
     }
   }
-  async function reconnect() {
+  async function leave(op) {
+    const ch = session
+    if (!ch?.identity) return denied()
+    ch.leaving = true
+    let login
+    try {
+      const interrupted = new Promise((_,reject)=>{ch.interrupt=()=>reject(Error('Peer is not connected'))})
+      login = await Promise.race([credentials?.(),interrupted])
+      if (await Promise.race([ch.send(op,login),interrupted]) !== 'ok') return denied()
+    } finally {
+      if (ch === session) suspend()
+      if (op==='close' && indexedDB && deviceCredential(login) &&
+          sessionIdentity(login,ch.id)===sessionIdentity(ch.identity,ch.id)) await forgetAccount(login)
+    }
+  }
+  async function reconnect({signal}={}) {
     if (!connect) throw Error('Missing endpoint')
-    suspend()
-    connect()
-    return connected()
+    signal?.throwIfAborted()
+    const abort = ()=>{session?.interrupt?.(); suspend()}
+    signal?.addEventListener('abort',abort,{once:true})
+    try {
+      if (session?.identity) await leave('detach')
+      else suspend()
+      signal?.throwIfAborted()
+      connect()
+      return await connected()
+    } finally { signal?.removeEventListener('abort',abort) }
   }
   function close() {
+    for (const controller of workspaces.keys()) controller.abort()
     observers.clear()
     release(local)
-    for (const {res} of tickets.values()) res.end()
+    for (const ch of tickets.values()) {
+      const job = finish(ch,'detach')
+      if (job) closing.add(job)
+      ch.res.end()
+    }
     detach?.()
     connect = undefined
     suspend()
-    store.close?.()
+    if (closing.size) return Promise.all(closing).finally(()=>store.close?.())
+    return store.close?.()
   }
-  const graph = {store,stdlib,dataVersion,versionOf,handler,
+  // Only the authenticated server chooses the durable principal. Session
+  // and client identify the caller, while ownership spans that user's devices.
+  async function accountKey({user,app},owner) {
+    owner ??= await text(user)
+    const ref = 'graphlang.account.'+(app ? await named({user:owner,app:await text(app)}) : owner)
+    let secret = await store.head(ref)
+    if (!secret) {
+      const seed = await text(hex(crypto.getRandomValues(new Uint8Array(32))))
+      secret = await store.publish(ref,undefined,seed) ? seed : await store.head(ref)
+    }
+    if (!secret) return denied()
+    return digestText(secret)
+  }
+  const workspaces = new Map(), changes = new Set()
+  async function openWorkspace(secret,connection) {
+    if (!/^[0-9a-f]{64}$/.test(secret)) return denied()
+    const owner = await text(await digestTextBytes(unhex(secret)))
+    const key = indexedDB && await browserKeys(unhex(secret),name)
+    connection.signal.throwIfAborted()
+    const account = await load({bytes,postgres,indexedDB,name:name+'/accounts/'+owner,[workspace]:{...connection,owner,key,changes}})
+    if (connection.shared) await account.adopt(graph,connection.shared)
+    return account
+  }
+  async function localWorkspace(secret,device,shared) {
+    const controller = new AbortController()
+    workspaces.set(controller,device)
+    try {
+      const workspace = await openWorkspace(secret,{signal:controller.signal,shared})
+      const close = workspace.close
+      if (controller.signal.aborted) { await close(); return denied() }
+      controller.signal.addEventListener('abort',()=>{ workspaces.delete(controller); close() },{once:true})
+      workspace.close = ()=>controller.abort()
+      return workspace
+    } catch (error) { workspaces.delete(controller); throw error }
+  }
+  // Keep only a wrapped workspace key in IndexedDB. The device credential
+  // and authenticated principal must both match to reopen it after reload.
+  async function deviceKey(login,value) {
+    if (!indexedDB || !endpoint || !deviceCredential(login)) return denied()
+    const principal = value===null ? '' : sessionIdentity(login,'offline')
+    const origin = new URL(endpoint,globalThis.location?.href).href
+    const keys = await browserKeys(encoder.encode(login.token),JSON.stringify([name,origin,'device']))
+    const vault = await indexed(name,indexedDB,keys)
+    try { return await vault.device(principal,value) }
+    finally { vault.close() }
+  }
+  async function offlineAccount(login) {
+    const secret = await deviceKey(login)
+    if (!secret) return denied()
+    return localWorkspace(hex(secret),await digestText(login.token))
+  }
+  async function forgetAccount(login) {
+    const id = await digestText(login.token)
+    for (const [controller,device] of workspaces) if (id===device) controller.abort()
+    await deviceKey(login,null)
+  }
+  async function accountFor(ch) {
+    if (!ch?.identity || !ch.lifetime || ch.lifetime.signal.aborted || ch.ending) return denied()
+    return ch.workspace ??= (async()=>{
+      const {id,sid,identity,lifetime:{signal}} = ch
+      const login = !ch.res && {...await credentials?.()}
+      const secret = ch.res ? await accountKey(identity) : await ch.send('account',login)
+      let host
+      if (ch.res && identity.workspace) {
+        const owner = await lookup(identity.workspace,'owner')
+        host = await openWorkspace(await accountKey({},owner),{signal,shared:identity.workspace})
+        signal.addEventListener('abort',()=>host.close(),{once:true})
+      }
+      if (indexedDB && deviceCredential(login)) await deviceKey(login,unhex(secret))
+      const account = await openWorkspace(secret,{id,sid,identity,signal,host,ownerSession:!identity.app && !identity.visitor && !identity.workspace && !login.link,
+        waiting:ch.waiting,issuer:graph,side:ch.res ? 'client' : 'server',
+        send:async message=>{ signal.throwIfAborted(); return ch.send('account '+message) }
+      })
+      if (!identity.app && !identity.visitor) Object.assign(account,accountMethods(ch,secret))
+      if (login && (identity.visitor || login.link)) {
+        const peer = await account.symbol(id)
+        const term = await account.symbol('submission')
+        const receipt = await account.symbol('receipt')
+        const observe = (key,receive,options)=>account.depend(key,async answer=>{
+          if (answer) return receive(await account.adopt(answer,answer.root))
+        },{...options,peer})
+        async function read(key) {
+          let node
+          await observe(key,value=>{ node=value })
+          return node
+        }
+        account.poll = async ()=>await read(term) ?? denied()
+        account.receipt = ()=>read(receipt)
+        account.watch = (receive,{signal}={})=>observe(term,receive,{live:true,signal})
+        account.watchReceipt = (receive,{signal}={})=>observe(receipt,receive,{live:true,signal})
+        account.propose = candidate=>account.submit(peer,term,candidate)
+      }
+      return account
+    })()
+  }
+  async function imported(location,options) {
+    const source = await importStore(location,{...options,bytes,versions})
+    return {...source,async bind(scope,name,alias=name,{head=false}={}) {
+      const key = await named({store:await text(String(location)),[head?'head':'term']:await symbol(alias)})
+      const read = async ()=>{
+        let answer
+        await source.depend(alias,async view=>{
+          if (answer !== undefined) throw Error('Ambiguous import')
+          answer = await adopt(store,view,view.root)
+        },{head})
+        if (answer === undefined) throw Error('Missing import')
+        return answer
+      }
+      return {scope:await bind(scope,name,await capability(key)),handlers:new Map([[key,read]])}
+    }}
+  }
+  function remoteProject(projectId,{peer,submit:write=false}={}) {
+    if (!peer) throw Error('Expected a connected peer')
+    const read = async (key,receive,options)=>depend(key,async view=>{
+      if (view && key===projectId && await view.lookup(view.root,'id')!==projectId) return denied()
+      return receive(view)
+    },{...options,peer})
+    return {
+      projectId,depend:(_,receive,options)=>read(projectId,receive,options),
+      async project() {
+        let root
+        await read(projectId,async view=>{root=await adopt(store,view,view.root)})
+        return root ?? denied()
+      },
+      async receipt(key) {
+        let root
+        await read(key,async view=>{root=await adopt(store,view,view.root)})
+        return root
+      },
+      watchReceipt:(key,receive,options)=>read(key,async view=>{
+        if (view) return receive(await adopt(store,view,view.root))
+      },{...options,live:true}),
+      ...(write ? {submitProject:async input=>submit(peer,await subpeer(projectId,await symbol('submit')),input)} : {})
+    }
+  }
+  const graph = {store,stdlib,remoteProject,bytes:byteRecord,octets,readText,dataVersion,versionOf,handler,authClient,...(!access && !source && !endpoint ? {sso} : {}),
     migrate:(root,from=handler(root))=>adopt(store,from,root,true),
-    empty,adopt:(from,root)=>adopt(store,from,root),reference,register,onPeer,connected,reconnect,frame,clause,rewrite,depend,close,peers:async()=>{await updates;return peers},text,symbol,lookup,bind,named,evaluate,query,call:invoke,capability,
+    identity:peer=>channels.get(peer)?.identity,detachSession:()=>leave('detach'),closeSession:()=>leave('close'),
+    empty,subpeer,accept,submit,mount,adopt:(from,root)=>adopt(store,from,root),reference,fromAlias,intern,register,onPeer,connected,reconnect,frame,clause,rewrite,depend,close,peers:async()=>{await updates;return peers},text,symbol,lookup,bind,named,evaluate,query,call:invoke,capability,
     index,record,at,apply,stream,first,resolve}
+  if (access && !access.shared && (!access.send || (access.ownerSession && access.side==='client'))) {
+    graph.review = async (fn,input)=>{
+      const effect = await updateScope(scope=>effectOf(fn,{scope,input},access.signal),proposals)
+      return effect.receipt
+    }
+  }
+  async function destination(shared) {
+    const route = 'graphlang.follow.'+shared
+    const binding = await durable.head(route)
+    if (!binding) return {key:await symbol('graphlang.share.'+shared+'.main'),
+      lens:await lookup(await lookup(stdlib,'lens'),'identity')}
+    return {key:await lookup(binding,'branch'),lens:await lookup(binding,'lens')}
+  }
+  async function applyReceipt(shared,receipt) {
+    const {key,lens} = await destination(shared)
+    const root = await durable.head({key})
+    if (!root) return denied()
+    const scope = await durable.head(proposals) ?? empty
+    const next = await invoke('publish',{root,lens,term:shared,receipt,scope},
+      {scope:await lookup(stdlib,'visitor')})
+    if (!next || !await durable.publish({key},root,next)) return denied()
+    return next
+  }
+  if (access?.shared) {
+    graph.workspace = access.shared
+    const route = 'graphlang.follow.'+access.shared
+    const direct = store.head
+    graph.follow = async (branch,lens)=>{
+      const target = await named({branch:await symbol(branch),lens})
+      const previous = await durable.head(route)
+      if (previous && previous!==target) throw Error('Workspace already bound')
+      return previous===target || durable.publish(route,undefined,target)
+    }
+    store.head = async name=>{
+      if (name!=='main') return direct(name)
+      const {key,lens} = await destination(access.shared)
+      const source = await durable.head({key})
+      return source && invoke('get',{source},{scope:lens})
+    }
+    const publish = store.publish
+    store.publish = async (name,...args)=>{
+      if (name==='main' && await durable.head(route)) return denied()
+      return publish(name,...args)
+    }
+    graph.applyReceipt = receipt=>applyReceipt(access.shared,receipt)
+    connections.set(graph,{async watch(receive) {
+      const inbox = await symbol(proposals), binding = await symbol(route)
+      const notify = (owner,key)=>{
+        if (owner!==access.owner || access.signal.aborted) return
+        if (key===inbox) receive(true)
+        else destination(access.shared).then(target=>{
+          if (key===binding || key===target.key) receive(false)
+        }).catch(e=>{if (!access.signal.aborted) console.error(e)})
+      }
+      access.changes.add(notify)
+      access.signal.addEventListener('abort',()=>access.changes.delete(notify),{once:true})
+    },status:async actor=>{
+      const scope = await durable.head(proposals) ?? empty
+      return invoke('mine',{actor,term:access.shared,scope},{scope:await lookup(stdlib,'visitor')})
+    },commit:async (fn,args,signal)=>{
+      const effect = await updateScope(scope=>effectOf(fn,{...args,scope},signal),proposals,durable)
+      return effect.receipt
+    }})
+  }
+  if (access) {
+    // Local storage grants carry no transport, principal or directory authority.
+    if (access.send) {
+      const ch = {id:access.id,key:await symbol(access.id),sid:access.sid,
+        send:access.send,demands:new Map(),sinks:new Map()}
+      Object.assign(ch,await principalFor(ch,access.side,access.identity))
+      joined(ch)
+      graph.offer = announce
+      let updates = Promise.resolve()
+      const refresh = (key,read)=>references.set(key,()=>{
+        const next = updates.then(async ()=>{
+          const value = await read()
+          if (value && !access.signal.aborted) await announce(key,value)
+        })
+        updates = next.catch(()=>{})
+        return next
+      })
+      const changed = target=>{
+        if (Array.from(ch.demands.values()).some(d=>d.live && d.active && d.term===target))
+          references.get(target)().catch(e=>{if (!access.signal.aborted) console.error(e)})
+      }
+      if (access.ownerSession) {
+        const inbox = await symbol(proposals)
+        const policy = await lookup(stdlib,'visitor')
+        const publish = await lookup(policy,'publish')
+        if (access.side==='client') {
+          // Only the account's own authenticated connection sees this relation.
+          // Its rows already reside here. Never import a caller's replacement.
+          refresh(inbox,async ()=>await durable.head(proposals) ?? empty)
+          const notify = (owner,key)=>{
+            if (owner===access.owner && key===inbox) changed(inbox)
+          }
+          access.changes.add(notify)
+          access.signal.addEventListener('abort',()=>access.changes.delete(notify),{once:true})
+          const options = {grant:inbox,resident:true}
+          for await (const [fn,role] of store.rows(await lookup(policy,'reviews')))
+            accept(await subpeer(inbox,role),input=>graph.review(fn,input),options)
+          accept(await subpeer(inbox,publish),async receipt=>{
+            const shared = await lookup(await lookup(receipt,'source'),'workspace')
+            return applyReceipt(shared,receipt)
+          },options)
+        } else {
+          graph.proposals = (receive,options)=>depend(inbox,v=>v && receive(v),{...options,peer:ch.key})
+          graph.review = async (role,input)=>submit(ch.key,await subpeer(inbox,role),input)
+          graph.applyReceipt = receipt=>graph.review(publish,receipt)
+        }
+      }
+      const host = access.host
+      if (host) {
+        const term = await adopt(store,host,host.workspace)
+        const scope = await lookup(stdlib,'visitor')
+        const actor = await host.adopt(graph,ch.actor)
+        const key = await symbol('submission'), receipt = await symbol('receipt')
+        const binding = connections.get(host)
+        refresh(receipt,async ()=>{
+          const mine = await binding.status(actor)
+          return mine && adopt(store,host,mine)
+        })
+        refresh(key,async ()=>{
+          const seed = await host.store.head('main')
+          return invoke('offer',{term,seed:seed && await adopt(store,host,seed)},{scope})
+        })
+        await binding.watch(inbox=>changed(inbox ? receipt : key))
+      }
+      if (access.waiting && access.waiting!==empty) {
+        const waiting = await adopt(store,access.issuer,access.waiting)
+        for await (const [fn,key] of store.rows(waiting)) {
+          accept(key,async (input,snapshot,{actor,signal})=>{
+            const term = host?.workspace ?? key
+            const args = {term,input,actor,snapshot}
+            const effect = await updateScope(scope=>effectOf(fn,{...args,scope},signal),
+              host ? 'graphlang.submissions' : contextHead)
+            if (host) {
+              for (const node of [fn,input,actor,snapshot]) await host.adopt(graph,node)
+              return connections.get(host).commit(fn,args,signal)
+            }
+            return effect.receipt
+          })
+        }
+      }
+      connections.set(graph,{supply:message=>supply(message,ch)})
+      const shutdown = ()=>{ release(ch); channels.clear(); close() }
+      access.signal.addEventListener('abort',shutdown,{once:true})
+      if (access.signal.aborted) { shutdown(); check() }
+    }
+    // A storage capability cannot open another provider or mint identities.
+    for (const key of ['register','reconnect','detachSession','closeSession']) delete graph[key]
+  } else if (!source) {
+    graph.importStore = imported
+    if (!endpoint) Object.assign(graph,{localPrincipal,[hosting]:{references,announce,
+      localResult:async (key,context)=>localResult(key,await contextScope(key),context),
+      async reply(fn,term,input) {
+        return (await updateScope(scope=>effectOf(fn,{term,input,scope}))).receipt
+      }
+    }})
+    graph.account = ()=>accountFor(session)
+    if (endpoint && indexedDB) Object.assign(graph,{offlineAccount,forgetAccount})
+  }
   reactors.set(graph,bytes)
   return graph
+}
+
+// Reading a view streams the source. Calling a bound import explicitly
+// adopts the answer so it can participate in local graph construction.
+export async function importStore(location,{credentials,signal,bytes,versions}={}) {
+  signal?.throwIfAborted()
+  const path = String(location)
+  const remote = /^https?:\/\//i.test(path)
+  if (remote) {
+    const url = new URL(path)
+    if (url.username || url.password || url.search || url.hash)
+      throw Error('Use an endpoint without credentials, query or fragment and supply credentials separately')
+  }
+  const deny = ()=>{ throw Error('Read-only import') }
+  if (!remote && (!globalThis.process?.versions?.node || !path || /^(?!file:)[a-z]+:\/\//i.test(path)))
+    throw Error('Expected a store directory or HTTP endpoint')
+  const source = async exchange=>{
+    if (remote) return {head:async()=>undefined,open:deny,write:deny}
+    const name = path.startsWith('file:') ? (await import('node:url')).fileURLToPath(path) : path
+    const {head,open} = await directory(name,exchange)
+    return {head,open,write:deny}
+  }
+  const g = await load({bytes,versions,endpoint:remote ? path : undefined,credentials,[provider]:source})
+  let closed = false
+  const close = ()=>{
+    closed = true
+    signal?.removeEventListener('abort',close)
+    return g.close()
+  }
+  signal?.addEventListener('abort',close,{once:true})
+  if (signal?.aborted) { close(); signal.throwIfAborted() }
+  async function depend(alias,receive,{head=false,live=false,signal}={}) {
+    if (closed) throw Error('Import closed')
+    signal?.throwIfAborted()
+    if (head) {
+      if (remote || live) throw Error('Only local snapshots expose file heads')
+      const root = await g.store.head(alias)
+      if (root) await receive({...g,root})
+      return ()=>{}
+    }
+    if (live && !remote) throw Error('File imports are snapshots')
+    const peer = remote ? await g.connected() : undefined
+    return g.depend(await g.symbol(alias),receive,{peer,live,signal})
+  }
+  return {depend,close}
+}
+
+// A checkout wakes its own store. Only the closure of the explicitly
+// selected public root goes into Git. A clone needs no private store.
+export async function openProject(path,{bytes,create,identity}={}) {
+  const {join,resolve} = await import('node:path')
+  const fs = await import('node:fs/promises')
+  const {execFile} = await import('node:child_process')
+  const {promisify} = await import('node:util')
+  const root = resolve(path), name = join(root,'.graphlang')
+  if (!create) await fs.access(join(root,'graphlang.rows'))
+  await fs.mkdir(name,{recursive:true})
+  if ((await fs.lstat(name)).isSymbolicLink()) throw Error('Expected a private store directory')
+  try { await fs.writeFile(join(name,'.gitignore'),'*\n',{flag:'wx'}) }
+  catch (e) { if (e.code!=='EEXIST') throw e }
+  const exe = await executable()
+  const snapshot = async (...args)=>(await promisify(execFile)(exe,['--snapshot',root,...args])).stdout.trim()
+  const g = await load({bytes,name})
+  const program = await g.lookup(g.stdlib,'project')
+  const publish = async (previous,next)=>{
+    await g.store.save(next)
+    return await snapshot(previous ?? '-',next)==='+'
+  }
+  async function read() {
+    const h = await snapshot()
+    if (h==='-') throw Error('Missing project')
+    if (identity && await g.lookup(h,'id')!==identity) throw Error('Project identity changed')
+    return h
+  }
+  try {
+    if (create) {
+      const id = await g.text(crypto.randomUUID())
+      const source = await g.call('branch',{repository:id,ref:await g.symbol(create.ref)},
+        {scope:await g.lookup(g.stdlib,'git')})
+      const deps = []
+      for (const [alias,key] of Object.entries(create.dependencies ?? {}))
+        deps.push([await g.text(key),await g.symbol(alias)])
+      const node = await g.call('create',{id,source,dependencies:await g.store.make(deps)},{scope:program})
+      if (!await publish(undefined,node)) throw Error('Project already exists')
+    }
+    const project = await read()
+    identity ??= await g.lookup(project,'id')
+    const inbox = await g.call('submissions',{term:identity},{scope:program})
+    const grant = await g.subpeer(identity,await g.symbol('submit'))
+    const port = await g.mount(identity,program,undefined,{read,grant})
+    const {references,announce,localResult,reply} = g[hosting]
+    const publication = await g.subpeer(identity,await g.symbol('publication'))
+    const group = await g.lookup(g.stdlib,'group')
+    const local = await g.frame({local:g.empty})
+    const board = ()=>localResult(publication,local)
+    let votes = await board() && await g.mount(publication,group)
+    let exposing, pending = Promise.resolve()
+    function refresh() {
+      const update = pending.then(async ()=>{
+        const current = exposing
+        const root = current ? await read() : g.empty
+        if (current!==exposing) return
+        await announce(grant,root,current?.writers ?? [])
+        await announce(identity,root,current?.readers ?? [])
+      })
+      pending = update.catch(()=>{})
+      return update
+    }
+    async function status(key,principal) {
+      return localResult(key,await g.frame({user:principal}))
+    }
+    const transition = async (name,input)=>reply(await g.lookup(program,name),identity,input)
+    const subscriptions = new Set()
+    const close = g.close
+    const projectStatus = key=>localResult(key,local)
+    async function claimProject(receipt) {
+      const worker = await g.named({worker:await g.text(crypto.randomUUID())})
+      const claim = await transition('claim',await g.named({receipt,worker}))
+      const input = await g.lookup(receipt,'input')
+      return {
+        claim,worker,
+        depend:async (_,receive)=>{
+          if (await projectStatus(receipt)!==claim) throw Error('Inactive claim')
+          return receive({root:input,lookup:g.lookup,query:g.query,readText:g.readText})
+        },
+        submitProject:async result=>transition('finish',await g.named({receipt,worker,result}))
+      }
+    }
+    return Object.assign(g,{project:read,projectId:identity,inbox,publication,projectStatus,claimProject,
+      async close() {
+        await Promise.all(Array.from(subscriptions,stop=>stop()))
+        await close()
+      },
+      releaseProject:current=>transition('release',current),
+      async protectProject(members) {
+        if (votes || await board()) throw Error('Already governed')
+        const head = await g.call('commit',{state:await read()})
+        votes = await g.mount(publication,group,{members:await g.record(...members),head})
+        return votes
+      },
+      getGroup:()=>votes,
+      groupState:board,
+      async publishProject(previous,next) {
+        if (await g.lookup(next,'id')!==identity) throw Error('Project identity changed')
+        const state = await board()
+        if (state) {
+          const head = await g.lookup(state,'head')
+          const authorized = await g.call('authorized',{head,previous,next},{scope:program}).catch(cause=>{
+            if (!cause.event) throw cause
+            throw Error('Project change requires group approval',{cause})
+          })
+          if (authorized!==next) throw Error('Project change requires group approval')
+        }
+        const moved = await publish(previous,next)
+        if (moved && exposing) await refresh()
+        return moved
+      },
+      async exposeProject({readers=[],writers=[]}) {
+        const side = await g.symbol('client')
+        const contexts = users=>[...new Set(users)].map(user=>({side,user}))
+        const current = {readers:contexts([...readers,...writers]),writers:contexts(writers)}
+        const stop = async ()=>{
+          if (current!==exposing) return
+          exposing = undefined
+          references.delete(identity)
+          references.delete(grant)
+          await refresh()
+        }
+        exposing = current
+        references.set(identity,refresh)
+        references.set(grant,refresh)
+        try { await refresh() } catch (error) { await stop(); throw error }
+        return stop
+      },
+      submitProject:input=>port.local('submit',input),
+      receipt:async key=>status(key,(await g.localPrincipal()).user),
+      replyProject:async (receipt,answer)=>transition('reply',await g.named({receipt,answer,current:await projectStatus(receipt)})),
+      [hosting]:{async receive(sender,input) {
+        const {actor} = await sender.localPrincipal()
+        return port[hosting]('submit',await g.adopt(sender,input),await g.adopt(sender,actor))
+      },status},
+      // An alias selects the expected identity. Only the host supplies a path.
+      peerProject(alias,checkout,{submit=false}={}) {
+        async function open() {
+          const dependencies = await g.lookup(await read(),'dependencies')
+          const id = await g.lookup(dependencies,alias)
+          return openProject(checkout,{bytes,identity:id})
+        }
+        async function visit(fn) {
+          const target = await open()
+          try { return await fn(target) } finally { await target.close() }
+        }
+        return {
+          depend:(_,receive)=>visit(async target=>receive({...target,root:await target.project()})),
+          async watchReceipt(key,receive,{signal}={}) {
+            const target = await open()
+            let cancel,closed
+            const stop = async ()=>{
+              if (closed) return
+              closed = true
+              subscriptions.delete(stop)
+              signal?.removeEventListener('abort',stop)
+              await cancel?.()
+              await target.close()
+            }
+            try {
+              const {user} = await g.localPrincipal()
+              const context = await target.frame({user:await target.adopt(g,user)})
+              cancel = await target.depend(key,async v=>v && receive(await g.adopt(target,v.root)),{context,live:true,signal})
+              signal?.throwIfAborted()
+              subscriptions.add(stop)
+              signal?.addEventListener('abort',stop,{once:true})
+              return stop
+            } catch (e) { await stop(); throw e }
+          },
+          receipt:key=>visit(async target=>{
+            const {user} = await g.localPrincipal()
+            const value = await target[hosting].status(key,await target.adopt(g,user))
+            if (value) return g.adopt(target,value)
+          }),
+          ...(submit ? {submitProject:input=>visit(target=>target[hosting].receive(g,input))} : {})
+        }
+      }
+    })
+  } catch (e) { await g.close(); throw e }
+}
+
+// Host authority is a specific checkout and branch, never a path from a query.
+export async function gitRepository(g,path,{repository,ref,publishGroup}={}) {
+  const {spawn} = await import('node:child_process')
+  const env = {...process.env,GIT_NO_LAZY_FETCH:'1',GIT_TERMINAL_PROMPT:'0'}
+  for (const key of ['GIT_DIR','GIT_WORK_TREE','GIT_COMMON_DIR','GIT_OBJECT_DIRECTORY','GIT_ALTERNATE_OBJECT_DIRECTORIES'])
+    delete env[key]
+  async function git(...args) {
+    const child = spawn('git',['--no-replace-objects','--literal-pathspecs',...args],
+      {cwd:path,env,stdio:['ignore','pipe','ignore']})
+    const chunks = []
+    child.stdout.on('data',chunk=>chunks.push(chunk))
+    await new Promise((resolve,reject)=>{
+      child.once('error',reject)
+      child.once('close',code=>code===0 ? resolve() : reject(Error('Git operation failed: '+args[0])))
+    })
+    return Buffer.concat(chunks)
+  }
+  const name = 'refs/heads/'+ref
+  if (!ref || typeof ref!=='string') throw Error('Expected branch name')
+  await git('check-ref-format',name)
+  const scope = await g.lookup(g.stdlib,'git')
+  const branch = await g.call('branch',{repository,ref:await g.symbol(ref)},{scope})
+  const caps = await g.lookup(scope,'capabilities')
+  const cap = key=>g.lookup(caps,key)
+  const check = h=>{if (h!==branch) throw Error('Branch outside grant')}
+  const field = async (node,key)=>g.readText(await g.lookup(node,key))
+  const oid = async (node,key)=>{
+    const value = await field(node,key)
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value)) throw Error('Expected full Git object ID')
+    return value
+  }
+  const tip = async ()=> (await git('rev-parse','--verify',name+'^{commit}')).toString().trim()
+  async function revision(input) {
+    check(await g.lookup(input,'branch'))
+    const id = await oid(input,'revision')
+    const head = await tip()
+    if (id!==head) await git('merge-base','--is-ancestor',id,head)
+    return id
+  }
+  async function object(input) {
+    const id = await revision(input)
+    const file = await field(input,'path')
+    if (file && file.split('/').some(s=>!s || s==='.' || s==='..')) throw Error('Expected repository path')
+    return id+':'+file
+  }
+  const handlers = new Map([
+    [await cap('readRef'),async input=>{check(input);return g.text(await tip())}],
+    [await cap('readFile'),async input=>g.bytes(await git('cat-file','blob',await object(input)))],
+    [await cap('readTree'),async input=>{
+      const data = await git('ls-tree','-z',await object(input))
+      const rows = []
+      for (let start=0;start<data.length;) {
+        const tab = data.indexOf(9,start), end = data.indexOf(0,start)
+        if (tab<start || end<tab) throw Error('Invalid Git tree')
+        const [mode,type,id] = data.toString('ascii',start,tab).split(' ')
+        rows.push([await g.named({mode:await g.text(mode),type:await g.text(type),id:await g.text(id)}),
+          await g.bytes(data.subarray(tab+1,end))])
+        start=end+1
+      }
+      return g.store.make(rows)
+    }],
+    [await cap('readParents'),async input=>{
+      const ids = (await git('show','--no-patch','--format=%P',await revision(input))).toString().trim()
+      return g.record(...await Promise.all(ids.split(' ').filter(Boolean).map(g.text)))
+    }]
+  ])
+  const grant = {branch,scope,handlers}
+  if (publishGroup!==undefined) {
+    if ((await git('rev-parse','--is-bare-repository')).toString().trim()!=='true')
+      throw Error('Git publication requires a bare repository')
+    // Never expose the write handler to the caller's program or its inputs.
+    const writes = new Map([[await cap('compareExchange'),async request=>{
+      check(await g.lookup(request,'branch'))
+      const expected = await oid(request,'expected'), next = await oid(request,'next')
+      if ((await git('cat-file','-t',next)).toString().trim()!=='commit') throw Error('Expected a commit')
+      await git('update-ref','--no-deref',name,next,expected)
+      return request
+    }]])
+    grant.publish = async ()=>{
+      let head
+      await g.depend(publishGroup,async view=>{
+        if (head) throw Error('Ambiguous group')
+        head = await view.lookup(view.root,'head')
+      })
+      if (!head) throw Error('Missing group')
+      return g.call('publish',{branch,head},{scope,handlers:writes})
+    }
+  }
+  return grant
+}
+
+// MCP is a transport boundary. The host chooses the one visible root.
+const mcp = part => optional('@modelcontextprotocol/sdk/'+part+'.js')
+const mcpInfo = {name:'graphlang',version:'1.0.0'}
+export async function connectMcp(target,options) {
+  const {Client} = await mcp('client/index')
+  const client = new Client(mcpInfo)
+  const transport = typeof target === 'string' || target instanceof URL
+    ? new (await mcp('client/streamableHttp')).StreamableHTTPClientTransport(new URL(target),options)
+    : new (await mcp('client/stdio')).StdioClientTransport(target)
+  try { await client.connect(transport); return client }
+  catch (error) { await client.close(); throw error }
+}
+
+export async function serveMcp(source,alias,{head=false,transport,edit,submit}={}) {
+  if (head && edit!==undefined) throw Error('Choose a snapshot or a writable alias')
+  const root = edit===undefined ? undefined : source.fromAlias(alias,{branch:edit})
+  const {McpServer} = await mcp('server/mcp')
+  const {z} = await optional('zod')
+  const server = new McpServer(mcpInfo)
+  const path = z.array(z.string().min(1)).default([]).describe('Named fields below the configured root')
+  function tool(name,description,inputs,run) {
+    server.registerTool(name,{description,inputSchema:{path,...inputs},annotations:{readOnlyHint:true}},
+      async (args,{signal})=>{
+        const content = []
+        const read = async view=>{
+          let node = view.root
+          for (const key of args.path) node = await view.lookup(node,key)
+          const result = await run(view,node,args,signal)
+          content.push({type:'text',text:JSON.stringify(result)})
+        }
+        if (root) await read({root:await root.cid(),lookup:source.lookup,query:source.query})
+        else await source.depend(alias,read,{signal,head})
+        return {content}
+      })
+  }
+  tool('graphlang_lookup','Resolve a named path and return its content address.',{},async (_,node)=>({node}))
+  tool('graphlang_rows','Read one level with its keys, values and proof addresses.',
+    {offset:z.number().int().nonnegative().default(0),count:z.number().int().positive()},
+    async (view,node,{offset,count},signal)=>{
+      let i = 0
+      const rows = []
+      await view.query('rows',node,async answer=>{
+        if (i++ < offset) return
+        rows.push({key:await view.lookup(answer,'key'),value:await view.lookup(answer,'value'),
+          witness:await view.lookup(answer,'witness')})
+        return rows.length < count
+      },{signal})
+      return {node,rows}
+    })
+  if (root) {
+    const key = z.string().min(1), value = z.string()
+    function write(name,description,inputs,update) {
+      server.registerTool(name,{description,inputSchema:{path,key,value,...inputs},annotations:{readOnlyHint:false}},
+        async (args,{signal})=>{
+          const ref = args.path.reduce((r,k)=>r.fromAlias(k),root)
+          const left = await source.text(args.value), right = await source.symbol(args.key)
+          signal.throwIfAborted()
+          const node = await update(ref,left,right,args)
+          return {content:[{type:'text',text:JSON.stringify({node})}]}
+        })
+    }
+    write('graphlang_add','Add a text row under the configured alias.',{},(r,l,k)=>r.addRow(l,k))
+    write('graphlang_remove','Remove an exact text row.',{},(r,l,k)=>r.removeRow(l,k))
+    write('graphlang_change','Replace an exact text row.',{replacement:value},
+      async (r,l,k,args)=>r.changeRow(l,k,await source.text(args.replacement),k))
+  }
+  if (source.projectView) tool('graphlang_text','Read a UTF-8 field in the granted project view.',{},
+    async (view,node)=>({text:await view.readText(node)}))
+  if (submit) server.registerTool('graphlang_submit',{
+    description:'Submit named text fields to the configured project. Returns the receipt address.',
+    inputSchema:{fields:z.record(z.string().min(1),z.string())},annotations:{readOnlyHint:false}
+  },async ({fields},{signal})=>{
+    signal.throwIfAborted()
+    const receipt = await submit(fields,signal)
+    return {content:[{type:'text',text:JSON.stringify({receipt})}]}
+  })
+  await server.connect(transport ?? new (await mcp('server/stdio')).StdioServerTransport())
+  return server
+}
+
+if (import.meta.main && globalThis.process?.argv[2] === '--init-project') {
+  const [, , ,path,ref,...links] = process.argv
+  if (!path || !ref) throw Error('Expected --init-project DIRECTORY BRANCH [NAME=CHECKOUT ...]')
+  const dependencies = Object.create(null)
+  for (const spec of links) {
+    const i = spec.indexOf('=')
+    if (i<1 || !spec.slice(i+1)) throw Error('Expected NAME=CHECKOUT')
+    const other = await openProject(spec.slice(i+1))
+    try { dependencies[spec.slice(0,i)] = await other.readText(other.projectId) }
+    finally { await other.close() }
+  }
+  const g = await openProject(path,{create:{ref,dependencies}})
+  try { console.log(await g.readText(g.projectId)) } finally { await g.close() }
+} else if (import.meta.main && globalThis.process?.argv[2] === '--mcp' && process.argv[4]==='--project') {
+  const [, , ,path,,...options] = process.argv
+  const work = options[0]==='--work' && options.length===2
+  const writable = work || options[0]==='--submit'
+  if (writable) options.shift()
+  if (!work && options.length && (options.length!==3 || options[0]!=='--peer'))
+    throw Error('Expected --mcp DIRECTORY --project [--work RECEIPT | [--submit] [--peer ALIAS CHECKOUT]]')
+  const g = await openProject(path)
+  const target = work ? await g.claimProject(options[0]) : options.length ? g.peerProject(options[1],options[2],{submit:writable}) : {
+    depend:async (_,read)=>read({...g,root:await g.project()}),submitProject:g.submitProject
+  }
+  const source = {projectView:true,depend:target.depend}
+  const submit = writable && (async fields=>{
+    const rows = []
+    for (const [k,v] of Object.entries(fields)) rows.push([await g.text(v),await g.symbol(k)])
+    return target.submitProject(await g.store.make(rows))
+  })
+  const server = await serveMcp(source,undefined,{submit})
+  process.stdin.once('end',async()=>{ await server.close(); await g.close() })
+} else if (import.meta.main && globalThis.process?.argv[2] === '--mcp') {
+  const [, , ,location,alias,flag,edit] = process.argv
+  if (!location || !alias || (flag==='--edit' ? !edit || process.argv.length!==7 :
+      (flag && flag!=='--head') || edit!==undefined))
+    throw Error('Expected --mcp STORE ALIAS [--head | --edit BRANCH]')
+  const source = edit ? await load({name:location}) : await importStore(location)
+  const server = await serveMcp(source,alias,{head:flag === '--head',edit})
+  process.stdin.once('end',async()=>{ await server.close(); await source.close() })
 }

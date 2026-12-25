@@ -36,6 +36,7 @@ jobs:
           python-version: '3.12'
       - run: python3 -m pip install wasmtime==51.0.0
       - run: ./wasm/build.sh --built
+      - run: npm ci --prefix wasm --ignore-scripts
       - run: ./wasm/test.sh
         env:
           WASMTIME_PYTHON: python3
@@ -48,7 +49,7 @@ jobs:
         run: |
           mkdir artifacts
           tar -C formal/.lake/build/bin -czf "$PWD/artifacts/graphlang-linux-x86_64.tar.gz" graphlang
-          tar -C wasm/dist -czf "$PWD/artifacts/graphlang-wasm.tar.gz" graphlang.wasm graphlang-wasm.mjs
+          tar -C wasm/dist -czf "$PWD/artifacts/graphlang-wasm.tar.gz" graphlang.wasm graphlang-wasm.mjs -C .. package.json package-lock.json
           cd artifacts
           sha256sum *.tar.gz > SHA256SUMS
       - uses: actions/upload-artifact@v7

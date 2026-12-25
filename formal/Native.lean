@@ -14,22 +14,6 @@ private def bounds (p : String) : IO (Nat × Nat) := do
   let scale := 16^(64-p.length)
   return (n*scale,(n+1)*scale)
 
-private partial def exportRows (s : Store) (root : Nat) : IO String := do
-  let table ← IO.mkRef (∅ : Std.HashMap Nat Nat)
-  let lines ← IO.mkRef (#[] : Array String)
-  let rec visit (h : Nat) : IO Nat := do
-    if let some i := (← table.get)[h]? then return i
-    let mut pairs := #[]
-    let next ← s.range h 0 (2^256)
-    while let some (_,l,r) ← next do
-      pairs := pairs.push s!"{← visit l}:{← visit r}"
-    let i := (← lines.get).size
-    lines.modify (·.push (if pairs.isEmpty then "-" else String.intercalate " " pairs.toList))
-    table.modify (·.insert h i)
-    return i
-  discard (visit root)
-  return String.intercalate ";" (← lines.get).toList
-
 private def request (s : Store) (line : String) (out : IO.FS.Stream) : IO Unit := do
   let address := s.resolveAddress
   let send := fun (v : Nat) => out.putStrLn (Store.cid v) *> out.flush
@@ -57,7 +41,7 @@ private def request (s : Store) (line : String) (out : IO.FS.Stream) : IO Unit :
       rest := tail
     unless rest.isEmpty do throw (IO.userError "incomplete pair")
     send (← s.putRows rows)
-  | ["get",h] => out.putStrLn (← exportRows s (← address h))
+  | ["get",h] => out.putStrLn ((← s.exportRows (← address h)).replace "\n" ";")
   | ["rows",h] => scan (← address h) 0 (2^256)
   | ["prefix",h,p] =>
     let (lo,hi) ← bounds p
@@ -353,9 +337,16 @@ def main (args : List String) : IO Unit := do
     | none | some "0" => serveStore Store.default true
     | some "1" => Store.withPostgres (serveStore · true)
     | _ => throw (IO.userError "expected GRAPHLANG_POSTGRES=0 or 1")
+  | ["--snapshot",root] =>
+    let h ← Store.readSnapshot root
+    IO.println ((h.map Store.cid).getD "-")
+  | ["--snapshot",root,old,next] =>
+    let s := Store.directory (System.FilePath.mk root / ".graphlang")
+    let expected ← if old == "-" then pure none else some <$> s.resolveAddress old
+    IO.println (if ← Store.writeSnapshot root expected (← s.resolveAddress next) then "+" else "-")
   | ["--postgres"] => Store.withPostgres (serveStore · false)
   | ["--batch",path] =>
     serveStore (Store.directory path true) false
     Store.flushPack path
   | ["--store",path] => serveStore (Store.directory path) false
-  | _ => throw (IO.userError "usage: graphlang [--store directory | --postgres]")
+  | _ => throw (IO.userError "usage: graphlang [--store directory | --postgres | --snapshot root [old new]]")

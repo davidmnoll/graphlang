@@ -1,4 +1,4 @@
-import Graphlang.Mesh.Canon
+import GraphlangWasm
 import Std.Data.HashMap
 import Std.Sync.Mutex
 
@@ -14,6 +14,8 @@ structure Store where
   putRows : List (Nat × Nat) → IO Nat
   head : Nat → IO (Option Nat)
   compareExchange : Nat → Option Nat → Nat → IO Bool
+  /-- Raw stores are immutable. A read view can follow a binding to its observed CID. -/
+  resolveNode : Nat → IO Nat := pure
   /-- An explicitly mounted format may supply a local handle for a foreign CID. -/
   importAddress : String → Nat → IO Nat := fun v _ => throw (IO.userError (Store.missingVersion v))
 
@@ -86,6 +88,11 @@ private def publish (path file : System.FilePath) (bytes : ByteArray) (full : Bo
   IO.FS.rename tmp file
   sync path.toString full
 
+-- Adjacent byte records reuse the same small alphabet. Cache positive
+-- membership only while the append lock sees the same pack tip.
+private initialize alphabetTip : IO.Ref (System.FilePath × Nat × ByteArray × Std.HashSet Nat)
+  ← IO.mkRef ((⟨""⟩ : System.FilePath),0,ByteArray.empty,∅)
+
 /-- Each immutable node appends to the same pack. With syncOnPublish the
     head is the durability boundary, including appends from other writers. -/
 def directory (path : System.FilePath) (syncOnPublish : Bool := false) : Store :=
@@ -112,13 +119,24 @@ def directory (path : System.FilePath) (syncOnPublish : Bool := false) : Store :
           if (← find h).isSome then
             verify h
           else
+            let packed := rows.length > 1 && bytes.size < rows.length * 128
+            let mut known : Std.HashSet Nat := ∅
+            if packed && size ≥ 128 && size % 128 == 0 then
+              let (file,limit,footer,children) ← alphabetTip.get
+              if file == pack && limit == size then
+                if (← readRecord fd (size/128-1).toUInt64) == footer then known := children
             for (l,r) in rows do
               for child in [l,r] do
+                if known.contains child then continue
                 unless child < 2^256 && (← find child).isSome do
                   throw (IO.userError s!"unknown child {child}")
-            out.write (← appendBlock digest (fun i => readRecord fd i.toUInt64) size h bytes
-              (throw (IO.userError "damaged pack index")))
+                if packed then known := known.insert child
+            let delta ← appendBlock digest (fun i => readRecord fd i.toUInt64) size h bytes
+              (throw (IO.userError "damaged pack index"))
+            out.write delta
             out.flush
+            if packed then
+              alphabetTip.set (pack,size+delta.size,delta.extract (delta.size-128) delta.size,known)
           if !syncOnPublish && (fresh || size != (← pack.metadata).byteSize.toNat) then
             sync pack.toString true
           if fresh then sync path.toString true
@@ -135,6 +153,53 @@ def directory (path : System.FilePath) (syncOnPublish : Bool := false) : Store :
 def flushPack (path : System.FilePath) : IO Unit := do
   let pack := path / "graph.pack"
   if ← pack.pathExists then sync pack.toString true
+
+partial def exportRows (s : Store) (root : Nat) : IO String := do
+  let table ← IO.mkRef (∅ : Std.HashMap Nat Nat)
+  let lines ← IO.mkRef (#[] : Array String)
+  let rec visit (h : Nat) : IO Nat := do
+    if let some i := (← table.get)[h]? then return i
+    let mut pairs := #[]
+    let next ← s.range h 0 (2^256)
+    while let some (_,l,r) ← next do
+      pairs := pairs.push s!"{← visit l}:{← visit r}"
+    let i := (← lines.get).size
+    lines.modify (·.push (if pairs.isEmpty then "-" else String.intercalate " " pairs.toList))
+    table.modify (·.insert h i)
+    return i
+  discard (visit root)
+  return String.intercalate "\n" (← lines.get).toList
+
+private def snapshot? (file : System.FilePath) (make : List (Nat × Nat) → IO Nat) :
+    IO (Option Nat) := do
+  let text ← try IO.FS.readFile file catch e =>
+    if let .noFileOrDirectory .. := e then return none else throw e
+  let some root ← unpack make text | throw (IO.userError "invalid project row pack")
+  return some root
+
+/-- Git owns the public snapshot. Private heads and session state stay in the store. -/
+def readSnapshot (root : System.FilePath) : IO (Option Nat) := do
+  let path := root / ".graphlang"
+  let s := directory path true
+  let file := root / "graphlang.rows"
+  let some h ← snapshot? file s.addressRows | return none
+  if ← (path / "graph.pack").pathExists then
+    let fd ← IO.FS.Handle.mk (path / "graph.pack") .read
+    if (← findBlock fd (← (path / "graph.pack").metadata).byteSize.toNat h).isSome then return some h
+  let result ← snapshot? file s.putRows
+  flushPack path
+  return result
+
+def writeSnapshot (root : System.FilePath) (expected : Option Nat) (next : Nat) : IO Bool := do
+  let path := root / ".graphlang"
+  let s := directory path
+  let file := root / "graphlang.rows"
+  let bytes := ((← s.exportRows next) ++ "\n").toUTF8
+  locked path do
+    unless (← snapshot? file s.addressRows) == expected do return false
+    publish path file bytes true
+    sync root.toString true
+    return true
 
 /-- The supplied SQL connection owns the database credentials. Only the
     block and conditional head operations are exposed to graph consumers. -/
@@ -242,46 +307,213 @@ private def invalid {α : Type} (why : String) : IO α :=
   throw (IO.userError s!"damaged graph value: {why}")
 
 private def orderedItems (rows : List (Nat × Nat)) : IO (Array Nat) := do
-  let dict ← letters (max 8 rows.length)
-  let mut byKey : Std.HashMap Nat Nat := ∅
-  for (v,k) in rows do byKey := byKey.insert k v
-  let mut result := #[]
-  for i in [:rows.length] do
-    let some v := byKey[dict.keys[i]!.1]? | invalid "missing or duplicate position"
-    result := result.push v
-  return result
+  let some items := (← letters (max 8 rows.length)).ordered? rows | invalid "missing or duplicate position"
+  return items
 
-private def utf8 (items : Array Nat) : IO String := do
-  let dict ← letters 8
-  let mut bytes := ByteArray.emptyWithCapacity items.size
-  for v in items do
-    let some b := dict.codes.get? v | invalid "expected a byte"
-    bytes := bytes.push b
-  let some text := String.fromUTF8? bytes | invalid "invalid UTF-8"
-  return text
+private def octets (items : Array Nat) : IO ByteArray := do
+  let some bytes := (← letters 8).octets? items | invalid "expected a byte"
+  return bytes
 
 def readSymbol (s : Store) (h : Nat) : IO String := do
-  utf8 (← orderedItems (← s.getRows h))
+  let some text := String.fromUTF8? (← octets (← orderedItems (← s.getRows h))) | invalid "invalid UTF-8"
+  return text
+
+/-- A query may construct intermediate rows without writing to any source. -/
+def scratch (s : Store) : IO Store := do
+  let cache ← IO.mkRef (∅ : Std.HashMap Nat (Array (Nat × Nat)))
+  return { s with
+    compareExchange := fun _ _ _ => throw (IO.userError "read-only graph")
+    putRows := fun rows => do
+      let h ← s.addressRows rows
+      let sorted := (rows.mergeSort fun a b => a.2 < b.2 || (a.2 == b.2 && a.1 ≤ b.1)).eraseDups
+      cache.modify (·.insert h sorted.toArray)
+      return h
+    range := fun h lo hi => do
+      let some rows := (← cache.get)[h]? | s.range h lo hi
+      let mut start := 0
+      let mut stop := rows.size
+      while start < stop do
+        let mid := (start + stop) / 2
+        if rows[mid]!.2 < lo then start := mid + 1 else stop := mid
+      let pos ← IO.mkRef start
+      return do
+        repeat
+          let i ← pos.get
+          let some (l,r) := rows[i]? | return none
+          if r ≥ hi then return none
+          pos.set (i+1)
+          if r ≥ lo then return some (i,l,r)
+        return none }
+
+def symbol (s : Store) := Wasm.symbol s.access s.put
+
+/-- A callable graph carries the capability key and plan, never the handler. -/
+def capability (s : Store) (key : Nat) (plan : Option Nat := none) : IO Nat := do
+  let plan ← match plan with
+    | some h => pure h
+    | none => s.putRows []
+  s.putRows [(← Wasm.record s.access s.put [plan],key)]
+
+private def optionalAnswer (s : Store) (request : Nat)
+    (handler : Option (Nat → Nat → Nat → IO (Option Nat)) := none) : IO (Option Nat) := do
+  let found ← IO.mkRef none
+  discard <| Wasm.invoke s.access s.put request (fun v => do
+    if (← found.get).isSome then throw (IO.userError "expected a functional graph query")
+    found.set (some v)
+    return true) handler
+  found.get
+
+/-- For partial functions such as lenses. Use Wasm.query to stream alternatives. -/
+def query? (s : Store) (scope : Nat) (name : String) (input : Nat)
+    (handler : Option (Nat → Nat → Nat → IO (Option Nat)) := none) : IO (Option Nat) := do
+  let program ← Wasm.resolve s.access s.put scope name
+  optionalAnswer s (← s.putRows [(input,program)]) handler
+
+def importKey (s : Store) (lib : Nat) (alias : String) (origin : Option String := none) : IO Nat := do
+  let role ← s.symbol alias
+  let some parent := origin | return role
+  let args ← s.putRows [(← s.symbol parent,← s.symbol "parent"),(role,← s.symbol "role")]
+  let some key ← s.query? lib "subpeer" args | invalid "missing scoped import key"
+  return key
+
+def importNode (s : Store) (lib : Nat) (alias : String) (target : String ⊕ Nat)
+    (origin : Option String := none) : IO Nat := do
+  let resolve := Wasm.resolve s.access s.put
+  let imports ← resolve lib "imports"
+  let (mode,value) := match target with
+    | .inl branch => ("live",branch)
+    | .inr h => ("pinned",cid h)
+  let payload ← s.putRows [(← s.importKey lib alias origin,← s.symbol "store"),(← s.symbol value,← s.symbol "target")]
+  let some node ← s.query? imports mode payload
+    | throw (IO.userError "missing import constructor")
+  return node
+
+/-- Resolve imports on demand. A view fixes a live head on first observation.
+    Only the trusted catalog supplies locations, never the importing document. -/
+def withImports (s : Store) (lib catalog : Nat)
+    (mount : String → IO Store := fun path => pure (directory path)) : IO Store := do
+  let owners ← IO.mkRef (∅ : Std.HashMap Nat Store)
+  -- Cache completed functional lookups for this snapshot only. Never pull
+  -- ahead of the caller or retain a multi-row stream.
+  let answers ← IO.mkRef (∅ : Std.HashMap (Nat × Nat × Nat) (Option (Nat × Nat × Nat)))
+  let routed := { s with range := fun h lo hi => do
+    let key := (h,lo,hi)
+    if let some answer := (← answers.get)[key]? then
+      let pending ← IO.mkRef answer
+      return pending.swap none
+    let owner := (← owners.get)[h]?
+    let next ← (owner.getD s).range h lo hi
+    let first ← IO.mkRef (some (none : Option (Nat × Nat × Nat)))
+    return do
+      let some row ← next | do
+        if let some answer ← first.get then answers.modify (·.insert key answer)
+        return none
+      if let some source := owner then
+        owners.modify fun m => (m.insert row.2.1 source).insert row.2.2 source
+      match ← first.get with
+      | some none => first.set (some (some row))
+      | some (some _) => first.set none
+      | none => pure ()
+      return some row }
+  let q ← routed.scratch
+  let resolve := Wasm.resolve q.access q.put
+  let imports ← resolve lib "imports"
+  let program ← resolve imports "resolve"
+  -- Index the keys of this view's dispatch relation once. Only a matching
+  -- constructor can have an import rule, and the graph selects that rule.
+  let rules ← resolve imports "rules"
+  let constructors := Std.HashSet.ofList ((← q.getRows rules).map Prod.snd)
+  let bindings ← q.symbol "imports"
+  let headKey ← resolve imports "readHead"
+  let cidKey ← resolve imports "readCid"
+  let scope ← q.symbol "scope"
+  let node ← q.symbol "node"
+  let fixed ← IO.mkRef (∅ : Std.HashMap Nat Nat)
+  let mounts ← IO.mkRef (∅ : Std.HashMap String Store)
+  let handle := fun cap _ args => do
+    let path ← s.readSymbol (← resolve args "location")
+    unless cap == headKey || cap == cidKey do throw (IO.userError "unmounted import capability")
+    let source ← match (← mounts.get)[path]? with
+      | some source => pure source
+      | none => do
+        let source ← mount path
+        mounts.modify (·.insert path source)
+        pure source
+    let target ← resolve args "target"
+    let root ← if cap == headKey then do
+        let some h ← source.head target | throw (IO.userError "missing import head")
+        pure h
+      else do
+        let h ← source.resolveAddress (← q.readSymbol target)
+        discard <| source.range h 0 1
+        pure h
+    owners.modify (·.insert root source)
+    pure (some root)
+  let follow := fun (h : Nat) => do
+    let mut here := h
+    let mut stream : Option Cursor := none
+    let mut seen : Std.HashSet Nat := ∅
+    repeat
+      if seen.contains here then throw (IO.userError "cyclic import")
+      seen := seen.insert here
+      if let some target := (← fixed.get)[here]? then
+        here := target
+        break
+      let cursor ← q.range here 0 (2^256)
+      let some first ← cursor | do
+        stream := some (pure none)
+        break
+      unless constructors.contains first.2.1 do
+        -- A full scan can resume the original cursor after the constructor probe.
+        let pending ← IO.mkRef (some first)
+        stream := some (do
+          let some row ← pending.get | cursor
+          pending.set none
+          return some row)
+        break
+      if (← cursor).isSome then break
+      let input ← q.putRows [(catalog,scope),(here,node),(imports,bindings)]
+      let some target ← optionalAnswer q (← q.putRows [(input,program)]) (some handle) | break
+      here := target
+    -- A failed read or a cycle must never become a negative cache entry.
+    fixed.modify fun cache => seen.fold (fun m k => m.insert k here) cache
+    return (here,stream)
+  return { q with
+    resolveNode := fun h => do
+      if let some known := (← fixed.get)[h]? then return known
+      return (← follow h).1
+    putRows := fun rows => do
+      let h ← q.putRows rows
+      unless rows.any (fun row => constructors.contains row.1) do fixed.modify (·.insert h h)
+      return h
+    range := fun h lo hi => do
+      if let some target := (← fixed.get)[h]? then return ← q.range target lo hi
+      let (target,stream) ← follow h
+      if lo == 0 && hi == 2^256 then
+        if let some cursor := stream then return cursor
+      q.range target lo hi }
 
 structure Constructors where
   string : Nat
+  blob : Nat
   integer : Nat
   list : Nat
   named : Nat
-  pages : Nat
-  height : Nat
-  width : Nat
+  layout : Wasm.PageLayout Nat
+  blobLayout : Wasm.PageLayout Nat
 
 def constructors (s : Store) (lib : Nat) (symbol : String → IO Nat) : IO Constructors := do
   let field := fun node name => do
     let [h] ← s.access.fibre node (← symbol name) | invalid s!"expected {name}"
     pure h
   let typeOf := fun name => do field (← field lib name) "type"
+  let layout := fun name => do
+    let some spec ← Wasm.pageLayout? s.access (fun i => s.address (fIndex i)) (← field (← field lib name) "layout")
+      | invalid "invalid page layout"
+    pure spec
   let data ← field lib "data"
-  let some width := (← letters 8).codes.get? (← field data "width") | invalid "expected a page width"
-  unless width > 1 do invalid "invalid page width"
-  return ⟨← typeOf "string", ← typeOf "int", ← typeOf "list", ← field data "namedType",
-    ← symbol "pages", ← symbol "height", width.toNat⟩
+  return ⟨← typeOf "string", ← typeOf "blob", ← typeOf "int", ← typeOf "list", ← field data "namedType",
+    ← layout "data", ← layout "blob"⟩
 
 structure Codec where
   store : Store
@@ -297,36 +529,39 @@ def record (c : Codec) (xs : Array Nat) : IO Nat := do
   c.store.putRows rows
 
 private def paged (c : Codec) (xs : Array Nat) : IO Nat := do
-  let t := c.types
-  let mut level := xs
-  let mut depth := 0
-  repeat
-    let mut next := #[]
-    for i in [:(level.size - 1) / t.width + 1] do
-      let start := i*t.width
-      let r ← c.record (level.extract start (start+t.width))
-      if depth == 0 then next := next.push r
-      else next := next.push (← c.store.putRows [(r,t.pages),(← c.index depth,t.height)])
-    if next.size == 1 then return next[0]!
-    level := next
-    depth := depth + 1
-  invalid "empty level"
+  c.types.layout.pack c.store.putRows c.index c.record xs
+
+private def encodeBytes (c : Codec) (kind : Nat) (bytes : ByteArray) : IO Nat := do
+  let put := c.store.putRows
+  let layout := c.types.layout
+  let keys ← (Array.range (max 8 (min bytes.size layout.width))).mapM c.index
+  let bits := (keys.extract 0 8).toList
+  let codes ← IO.mkRef (Array.replicate 256 (none : Option Nat))
+  let root ← layout.packFrom put c.index c.record bytes.size fun start stop => do
+    let mut rows := []
+    let mut known ← codes.get
+    for i in [start:stop] do
+      let b := bytes[i]!
+      let v ← match known[b.toNat]! with
+        | some v => pure v
+        | none => put (byteRows bits keys[0]! keys[1]! b)
+      if known[b.toNat]!.isNone then known := known.set! b.toNat (some v)
+      rows := (v,keys[i-start]!) :: rows
+    codes.set known
+    put rows
+  put [(kind,root)]
+
+private def blobCodec (c : Codec) : Codec :=
+  { c with types := { c.types with layout := c.types.blobLayout } }
+
+def encodeBlob (c : Codec) (bytes : ByteArray) := c.blobCodec.encodeBytes c.types.blob bytes
 
 def encode (c : Codec) (value : Value) : IO Nat := do
   let t := c.types
   let put := c.store.putRows
   match value with
   | .str text =>
-    let keys ← (List.range 8).mapM c.index
-    let mut known : Std.HashMap UInt8 Nat := ∅
-    let mut xs := #[]
-    for b in text.toUTF8.data do
-      if let some v := known[b]? then xs := xs.push v
-      else
-        let v ← put (byteRows keys keys[0]! keys[1]! b)
-        known := known.insert b v
-        xs := xs.push v
-    put [(t.string, ← c.paged xs)]
+    c.encodeBytes t.string text.toUTF8
   | .seq xs => put [(t.list, ← c.paged xs)]
   | .int n =>
     let neg := n < 0
@@ -345,32 +580,37 @@ def encode (c : Codec) (value : Value) : IO Nat := do
       rows := (v, ← c.symbol key) :: rows
     put [(← put [(t.named, ← c.symbol name)], ← put rows)]
 
-private partial def unpackPages (c : Codec) (h : Nat) (root : Bool) : IO (Array Nat × Nat) := do
-  let t := c.types
-  let rows ← c.store.getRows h
-  let [pages] := c.store.access.hit rows t.pages | do
-    if rows.length > t.width || (!root && rows.isEmpty) then invalid "invalid leaf size"
-    return (← orderedItems rows, 0)
-  let [height] := c.store.access.hit rows t.height | invalid "missing page height"
-  unless rows.length == 2 do invalid "unexpected page fields"
-  let children ← orderedItems (← c.store.getRows pages)
-  unless children.size ≥ (if root then 2 else 1) && children.size ≤ t.width do invalid "page size"
-  let mut out := #[]
-  let mut depth := 0
-  for child in children, i in [:children.size] do
-    let (xs,d) ← c.unpackPages child false
-    depth := d + 1
-    unless height == (← c.index depth) do invalid "page height"
-    if i+1 < children.size && xs.size != t.width ^ depth then invalid "short interior page"
-    out := out ++ xs
-  return (out, depth)
+private def foldPages (c : Codec) (h : Nat) (init : α)
+    (step : α → Array Nat → IO α) : IO α := do
+  let t := c.types.layout
+  let mut pending := [(h,none)]
+  let mut out := init
+  repeat
+    let some (leaf,rest) ← t.next? c.store.access c.index pending | invalid "invalid page structure"
+    let rows ← c.store.getRows leaf
+    if rows.length > t.width || (leaf != h && rows.isEmpty) then invalid "invalid leaf size"
+    unless rest.isEmpty || rows.length == t.width do invalid "short interior page"
+    out ← step out (← orderedItems rows)
+    if rest.isEmpty then return out
+    pending := rest
+  return out
+
+private def readBytes (c : Codec) (h : Nat) : IO ByteArray :=
+  c.foldPages h ByteArray.empty fun out items => do return out ++ (← octets items)
+
+def decodeBlob (c : Codec) (h : Nat) : IO ByteArray := do
+  let some (kind,v) ← c.store.access.singleton? h | invalid "expected one typed row"
+  unless kind == c.types.blob do invalid "expected a blob"
+  c.blobCodec.readBytes v
 
 def decode (c : Codec) (h : Nat) : IO Value := do
   let t := c.types
   let s := c.store
   let some (kind,v) ← s.access.singleton? h | invalid "expected one typed row"
-  if kind == t.string then return .str (← utf8 (← c.unpackPages v true).1)
-  if kind == t.list then return .seq (← c.unpackPages v true).1
+  if kind == t.string then
+    let some text := String.fromUTF8? (← c.readBytes v) | invalid "invalid UTF-8"
+    return .str text
+  if kind == t.list then return .seq (← c.foldPages v #[] fun out items => pure (out ++ items))
   if kind == t.integer then
     let #[bits,sign] ← orderedItems (← s.getRows v) | invalid "expected bits and extension"
     let xs ← orderedItems (← s.getRows bits)

@@ -32,7 +32,7 @@ if [ ! -d "$UV" ]; then
 fi
 
 echo "== the evaluator, natively (this also writes its C)"
-if [ "${1:-}" != --built ]; then lake build GraphlangWasm >/dev/null; fi
+if [ "${1:-}" != --built ]; then lake build Graphlang >/dev/null; fi
 
 echo "== C for every module the evaluator imports"
 mkdir -p "$B/c"

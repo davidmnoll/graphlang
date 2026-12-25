@@ -10,6 +10,188 @@ from pathlib import Path
 exe = Path('../formal/.lake/build/bin/graphlang').resolve()
 with tempfile.TemporaryDirectory() as cwd:
     tmp = Path(cwd)
+    # Exercise the native library directly, including when no peer or JS host exists.
+    probe = tmp/'Imports.lean'
+    probe.write_text('''import Graphlang
+open Graphlang Fos.Core.Finite
+def checkRelative (src dest next : Store) (lib title live : Nat) (path root : System.FilePath) : IO Unit := do
+  let some remoteLib ← installStdlib src.putRows | throw (IO.userError "missing source library")
+  let nested ← src.importNode remoteLib "scl" (.inl "section") (some "remote")
+  assert! ← dest.compareExchange (← dest.symbol "section") none title
+  let outer ← dest.importNode lib "scl" (.inr nested)
+  let scopedKey ← dest.importKey lib "scl" (some "remote")
+  let scopedCatalog ← dest.putRows [(← dest.symbol path.toString,← dest.symbol "scl"),
+    (← dest.symbol (root / "dmn").toString,scopedKey)]
+  let relative ← dest.withImports lib scopedCatalog
+  assert! (← relative.readSymbol outer) == "title"
+  assert! (← relative.readSymbol live) == "two"
+  let hidden ← try discard (next.readSymbol outer); pure false catch _ => pure true
+  assert! hidden
+  IO.println "Passed nested imports with distinct bindings of the same alias"
+
+def checkComputed (src dest : Store) (lenses index source ref new catalog empty lib : Nat)
+    (make : String → List (String × Nat) → IO Nat) : IO Unit := do
+  let some remoteLens ← src.query? lenses "field" (← src.putRows [(index,← src.symbol "key")])
+    | throw (IO.userError "missing remote lens")
+  let lensRef ← dest.importNode lib "scl" (.inr remoteLens)
+  let getter ← make "input" [("key",← dest.symbol "get")]
+  let select ← make "call" [("fn",getter),("args",← make "literal" [("value",lensRef)])]
+  let params ← make "field" [("base",empty),("key",source),("value",← make "literal" [("value",ref)])]
+  let query ← make "apply" [("fn",select),("args",params)]
+  let book ← dest.putRows [(query,← dest.symbol "select")]
+  let linked ← dest.withImports lib catalog
+  assert! (← linked.query? book "select" index) == some new
+  IO.println "Passed computed getter from a remote lens on an imported document"
+
+def checkCaching (dest : Store) (inputs title source lib catalog : Nat) : IO Unit := do
+  let probes ← IO.mkRef 0
+  let counted := {dest with range := fun h lo hi => do
+    if h == inputs then probes.modify (·+1)
+    dest.range h lo hi}
+  let cached ← counted.withImports lib catalog
+  assert! (← cached.getRows inputs) == [(title,title)]
+  let once ← probes.get
+  assert! once == 1
+  assert! (← cached.resolveNode inputs) == inputs
+  assert! (← cached.getRows inputs) == [(title,title)]
+  assert! (← probes.get) == once
+  for _ in [:2] do
+    assert! (← cached.access.fibre inputs title) == [title]
+    assert! (← cached.access.fibre inputs source).isEmpty
+  assert! (← probes.get) == once + 2
+  let many ← dest.putRows [(source,title),(title,title)]
+  discard (← cached.range many 0 (2^256))
+  for _ in [:2] do
+    assert! (← cached.getRows many).length == 2
+    assert! (← cached.access.fibre many title).length == 2
+
+def main (args : List String) : IO Unit := do
+  let root : System.FilePath := args.head!
+  let path := root / "scl"
+  let src := Store.directory path true
+  let dest := Store.directory (root / "dmn") true
+  let some lib ← installStdlib dest.putRows | throw (IO.userError "bad library")
+  let catalog ← dest.putRows [(← dest.symbol path.toString, ← dest.symbol "scl")]
+  let live ← dest.importNode lib "scl" (.inl "section")
+  let post ← dest.putRows [(live,← dest.symbol "slot")]
+  let opens ← IO.mkRef 0
+  let view ← dest.withImports lib catalog fun location => do
+    opens.modify (·+1)
+    return Store.directory location
+  let [item] ← view.access.fibre post (← view.symbol "slot") | throw (IO.userError "missing slot")
+  assert! item == live && (← opens.get) == 0
+  assert! !(← path.pathExists)
+  let head ← src.symbol "section"
+  let old ← src.symbol "one"
+  let new ← src.symbol "two"
+  assert! ← src.compareExchange head none old
+  let pin ← dest.importNode lib "scl" (.inr old)
+  assert! (← view.readSymbol item) == "one"
+  assert! ← src.compareExchange head (some old) new
+  assert! (← view.readSymbol item) == "one"
+  assert! (← opens.get) == 1
+  let next ← dest.withImports lib catalog
+  assert! (← next.readSymbol item) == "two"
+  assert! (← next.readSymbol pin) == "one"
+  assert! (← next.resolveNode live) == new
+  assert! (← next.resolveNode pin) == old
+  let state ← src.putRows [(new,← src.putRows [])]
+  let ref ← dest.importNode lib "scl" (.inr state)
+  let results ← IO.mkRef #[]
+  discard <| Wasm.query next.access next.put lib "value" ref (fun v => do
+    results.modify (·.push v)
+    return true)
+  assert! (← results.get) == #[new]
+  let lenses ← Wasm.resolve next.access next.put lib "lens"
+  let index ← next.putRows []
+  let some field ← next.query? lenses "field" (← next.putRows [(index,← next.symbol "key")])
+    | throw (IO.userError "missing field lens")
+  let source ← next.symbol "source"
+  assert! (← next.query? field "get" (← next.putRows [(ref,source)])) == some new
+  let edit ← next.putRows [(ref,source),(old,← next.symbol "value")]
+  let some changed ← next.query? field "put" edit | throw (IO.userError "lens write failed")
+  assert! (← next.getRows changed) == [(old,index)]
+  assert! (← src.getRows state) == [(new,index)]
+  IO.println "Passed lens read and immutable edit through an imported value"
+  let templates ← Wasm.resolve dest.access dest.put lib "template"
+  let make := fun op (fields : List (String × Nat)) => do
+    let input ← dest.putRows (← fields.mapM fun (k,v) => do pure (v,← dest.symbol k))
+    let some result ← dest.query? templates op input | throw (IO.userError "template failed")
+    pure result
+  let title ← dest.symbol "title"
+  let header ← make "input" [("key",title)]
+  let body ← make "literal" [("value",live)]
+  let empty ← Wasm.resolve dest.access dest.put templates "empty"
+  let start ← make "field" [("base",empty),("key",title),("value",header)]
+  let page ← make "field" [("base",start),("key",source),("value",body)]
+  let pages ← dest.putRows [(page,← dest.symbol "page")]
+  let inputs ← dest.putRows [(title,title)]
+  for (reader,expected) in [(view,old),(next,new)] do
+    let some result ← reader.query? pages "page" inputs | throw (IO.userError "missing page")
+    assert! (← reader.access.fibre result title) == [title]
+    let [link] ← reader.access.fibre result source | throw (IO.userError "missing body")
+    assert! (← reader.resolveNode link) == expected
+  IO.println "Passed parameterized templates over two imported snapshots"
+  checkCaching dest inputs title source lib catalog
+  let denied ← dest.withImports lib (← dest.putRows [])
+  let rejected ← try discard (denied.readSymbol live); pure false catch _ => pure true
+  assert! rejected
+  let loop ← dest.importNode lib "local" (.inl "self")
+  assert! ← dest.compareExchange (← dest.symbol "self") none loop
+  let here ← dest.putRows [(← dest.symbol (root / "dmn").toString,← dest.symbol "local")]
+  let cyclic ← dest.withImports lib here
+  let defaults ← dest.putRows [(source,title)]
+  let fragment ← dest.putRows [(header,← dest.symbol "body"),(defaults,← dest.symbol "frontmatter")]
+  let sectionRef ← dest.importNode lib "local" (.inr fragment)
+  let callSite := fun params => do
+    let arg ← dest.putRows [(sectionRef,← dest.symbol "block"),(params,← dest.symbol "params")]
+    cyclic.query? templates "include" arg
+  assert! (← callSite index) == some source
+  assert! (← callSite inputs) == some title
+  assert! (← callSite index) == some source
+  IO.println "Passed independent frontmatter defaults on a pinned template"
+  let failed ← try discard (cyclic.getRows loop); pure false catch e => pure (e.toString.contains "cyclic import")
+  assert! failed
+  let missing ← dest.importNode lib "scl" (.inl "missing")
+  let absent ← try discard (next.getRows missing); pure false catch _ => pure true
+  assert! absent
+  let types ← dest.constructors lib dest.symbol
+  let q ← dest.scratch
+  let c : Store.Codec := ⟨q,types,fun i => q.put (fIndex i),q.symbol⟩
+  let lists ← Wasm.resolve q.access q.put lib "list"
+  let strings ← Wasm.resolve q.access q.put lib "string"
+  let xs := Array.replicate (types.layout.width+1) title
+  let long ← c.encode (.seq xs)
+  let bundle ← c.encode (.seq #[long,← c.encode (.seq #[source])])
+  assert! (← q.query? lists "flatten" bundle) == some (← c.encode (.seq (xs.push source)))
+  let raw := String.ofList (List.replicate (types.layout.width-1) 'x')
+  let parts ← c.encode (.seq #[← c.encode (.str raw),← c.encode (.str "λ")])
+  let some payload ← q.query? strings "concat" parts | throw (IO.userError "missing concat")
+  assert! payload == (← c.encode (.str (raw ++ "λ")))
+  IO.println "Passed page boundary CIDs for typed lists and UTF-8"
+  checkRelative src dest next lib title live path root
+  checkComputed src dest lenses index source ref new catalog empty lib make
+  let mut indices := #[]
+  for _ in [:types.blobLayout.width] do
+    indices := indices.push (← src.putRows (if indices.isEmpty then [] else [(indices[0]!,indices.back!)]))
+  let codec : Store.Codec := ⟨src,types,fun i => pure indices[i]!,src.symbol⟩
+  discard <| src.symbol "blob"
+  discard <| src.symbol "pages"
+  discard <| src.symbol "height"
+  let bytes := ByteArray.mk (Array.range (types.blobLayout.width+1) |>.map Nat.toUInt8)
+  let tiny := {codec with types := {types with blobLayout := {types.blobLayout with width := 3}}}
+  for n in [0,1,3,4,9,10,28] do
+    let sample := bytes.extract 0 n
+    assert! (← tiny.decodeBlob (← tiny.encodeBlob sample)) == sample
+  let image ← codec.encodeBlob bytes
+  let imageRef ← dest.importNode lib "scl" (.inr image)
+  assert! (← {codec with store := next}.decodeBlob imageRef) == bytes
+  IO.println "Passed lazy imports, live snapshots, pinned CIDs, missing grants and binary pages"
+''')
+    libs = Path('../formal/.lake/build/lib').resolve()
+    suffix = 'dylib' if os.uname().sysname == 'Darwin' else 'so'
+    flags = [f'--load-dynlib={libs}/libgraphlang_{stem}.{suffix}' for stem in ('io','Graphlang')]
+    subprocess.run(['lake','env','lean',*flags,'--run',probe,tmp],cwd='../formal',check=True)
     store = tmp/'.graphlang'
     cli = subprocess.Popen([exe],cwd=cwd,text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE)
     def raw(*args):
@@ -95,6 +277,36 @@ with tempfile.TemporaryDirectory() as cwd:
     assert at(single('run',scoped('reference','details',v3)),0)==details
     assert run('publishVersion',branchKey,details)==[]
     assert single('head',branchKey)==v3
+    committee=symbol('committee')
+    group_start=scoped('group','start',named(term=committee,scope=z,input=named(head=v3,members=record(alice,bob))))
+    assert single('resolve',at(single('run',group_start),0),'receipt')==committee
+    machine=single('resolve',lib,'group')
+    ports=single('resolve',machine,'ports')
+    yes=symbol('approve')
+    snapshot=named(head=v2,members=make((yes,alice),(yes,bob)),requests=pair(pair(yes,alice),v3))
+    group_vote=single('apply',ports,'approve',named(term=committee,scope=z,program=machine,
+        snapshot=snapshot,input=v3,actor=named(user=bob,client=u,session=v1)))
+    assert single('resolve',at(single('run',group_vote),0),'receipt')==v3
+    # One typed grant goes into a bank, pays an exact demand, and leaves a witness.
+    def outline(op,**fields): return scoped('taskOutline',op,named(**fields))
+    def outline_answer(req): return at(single('run',req),0)
+    unit,asset=symbol('USD'),symbol('account')
+    allocation=outline('allocation',title=alice,unit=unit,resource=asset,amount=record(u))
+    grant=outline_answer(allocation)
+    wanted=single('resolve',grant,'content')
+    issue=outline('issue',title=bob,unit=unit,resource=asset,key=alice,allocation=grant)
+    demand=outline('requirement',title=alice,context=z,goal=wanted)
+    pay=outline('pay',bank=outline_answer(issue),requirement=outline_answer(demand),key=alice)
+    receipt=outline_answer(pay)
+    assert single('resolve',receipt,'bank')==outline_answer(outline('bank',title=bob,unit=unit,resource=asset))
+    assert result('value',single('resolve',receipt,'proof'))==wanted
+    template=outline('template',title=bob,children=pair(outline_answer(demand),alice))
+    instance=outline('instantiate',template=outline_answer(template),title=alice,request=named(scope=z,term=bob))
+    assert single('resolve',outline_answer(instance),'children')==pair(outline_answer(demand),alice)
+    search=outline('query',title=alice,context=pair(grant,bob),goal=bob,
+                   evaluator=single('resolve',single('resolve',lib,'taskOutline'),'manual'))
+    run_search=scoped('taskOutline','run',outline_answer(search))
+    assert result('value',outline_answer(run_search))==grant
     for name,expected in [('previous',v2),('base',v1),('state',root),('author',root),('message',z)]:
         assert result(name,v3)==expected
     def pathop(op,**fields):
@@ -106,6 +318,10 @@ with tempfile.TemporaryDirectory() as cwd:
     assert pathop('remove',root=trie,path=path)==z
     succ=scoped('nat','succ',named(value=record(u)))
     pred=scoped('nat','pred',record(z,u))
+    concat=scoped('list','concat',record(record(u,z),z,record(u,z)))
+    assert at(single('run',concat),0)==record(u,z,u,z)
+    ordered=scoped('list','each',record(u,z,u))
+    assert [at(w,0) for w in run('run',ordered)]==[u,z,u]
     cons=scoped('list','cons',named(head=u,tail=z))
     negative=record(record(z,u,z),u)  # -6, followed by ones
     increment=scoped('int','succ',named(value=negative))
@@ -494,7 +710,9 @@ with tempfile.TemporaryDirectory() as cwd:
         delta=scoped('taskOutline','delta',named(before=previousLevel,after=row))
         merge=scoped('taskOutline','merge',named(base=previousLevel,local=named(children=a),incoming=named(children=b)))
         under=scoped('prefix','under',named(root=trie,path=symbol('posts/2')))
-        requests=(succ,pred,cons,increment,decrement,high,lsb,take,deep,delta,merge,under,app('previous',v3),scopedHit,ambiguous)
+        requests=(allocation,issue,demand,pay,template,instance,search,run_search,
+                  group_start,group_vote,succ,pred,cons,increment,decrement,high,lsb,take,
+                  deep,delta,merge,under,concat,ordered,app('previous',v3),scopedHit,ambiguous)
         for req in requests:
             actual,expected=reactor(req),run('run',req)
             assert actual==expected,(req,actual,expected)

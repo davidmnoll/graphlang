@@ -1,3 +1,4 @@
+import Std.Data.HashMap
 import Std.Data.TreeMap.Basic
 import Graphlang.Mesh.Rows
 import Graphlang.Kernel.Finite
@@ -684,6 +685,23 @@ def dictionary (digest : ByteArray → m ByteArray) (lift : BaseIO Alphabet → 
   let dict ← alphabet digest n prior
   lift (knownAlphabet.modifyGet fun current => (dict, if current.keys.size ≥ dict.keys.size then current else dict))
 
+def Alphabet.ordered? (dict : Alphabet) (rows : List (Nat × Nat)) : Option (Array Nat) := do
+  guard (dict.keys.size ≥ rows.length)
+  let mut byKey : Std.HashMap Nat Nat := ∅
+  for (v,k) in rows do byKey := byKey.insert k v
+  let mut result := #[]
+  for i in [:rows.length] do
+    let v ← byKey[dict.keys[i]!.1]?
+    result := result.push v
+  return result
+
+def Alphabet.octets? (dict : Alphabet) (items : Array Nat) : Option ByteArray := do
+  let mut bytes := ByteArray.emptyWithCapacity items.size
+  for v in items do
+    let b ← dict.codes.get? v
+    bytes := bytes.push b
+  return bytes
+
 private def marker := "GLBYTE02".toUTF8
 
 -- A page holds a 16-byte header and up to 112 byte values. Above that,
@@ -696,8 +714,8 @@ private def pages (n : Nat) := Id.run do
 private def ordered (dict : Alphabet) (n : Nat) :=
   (dict.keys.extract 0 n).qsort (fun a b => a.1 < b.1)
 
-private def pack? (pairs : Array (Nat × Nat)) (dict : Alphabet) : Option ByteArray := do
-  let keys := ordered dict pairs.size
+private def pack? (pairs : Array (Nat × Nat)) (dict : Alphabet)
+    (keys : Array (Nat × ByteArray)) : Option ByteArray := do
   let mut data := ByteArray.emptyWithCapacity pairs.size
   for (key,v) in pairs, (k,_) in keys do
     guard (key == k)
@@ -719,13 +737,18 @@ def tree (digest : ByteArray → m ByteArray) (rows : List (Nat × Nat))
     (lookup : Nat → m Alphabet)
     (keep := true) : m (Nat × ByteArray) := do
   let pairs := (Rows.canon Rows.pairOrder (rows.map Prod.swap)).toArray
-  let (root,records) ← merkle digest (← digest ByteArray.empty) pairs.size (fun i => encode [pairs[i]!]) keep
-  if !keep then return (root,ByteArray.empty)
+  let empty ← digest ByteArray.empty
   if pairs.size > 1 then
     let small ← lookup 8
     if small.codes.contains pairs[0]!.2 then
       let dict ← lookup pairs.size
-      if let some data := pack? pairs dict then return (root,compact data records)
+      let keys := ordered dict pairs.size
+      if let some data := pack? pairs dict keys then
+        let pair := fun i => keys[i]!.2 ++ dict.encoded[data[i]!.toNat]!
+        let (root,records) ← merkle digest empty pairs.size pair (keep && pages pairs.size > 1)
+        return (root,if keep then compact data records else ByteArray.empty)
+  let (root,records) ← merkle digest empty pairs.size (fun i => encode [pairs[i]!]) keep
+  if !keep then return (root,ByteArray.empty)
   return (root,records.foldl (· ++ ·) (ByteArray.emptyWithCapacity (128*pairs.size)))
 
 structure Packed where
@@ -860,35 +883,43 @@ namespace Postgres
 def init := "BEGIN; " ++
   "DO $$ BEGIN PERFORM pg_advisory_xact_lock(hashtext('graphlang.init')); " ++
   "IF to_regclass('graphlang_nodes') IS NULL THEN " ++
-  "CREATE TABLE graphlang_nodes (id numeric(78) PRIMARY KEY, data bytea NOT NULL CHECK(octet_length(data)%128=0)); " ++
-  "ALTER TABLE graphlang_nodes ALTER COLUMN data SET STORAGE EXTERNAL; END IF; " ++
-  "CREATE TABLE IF NOT EXISTS graphlang_heads (id numeric(78) PRIMARY KEY REFERENCES graphlang_nodes, " ++
-  s!"tip numeric(78) NOT NULL REFERENCES graphlang_nodes, data bytea NOT NULL CHECK(octet_length(data)={headSize})); " ++
+  "CREATE TABLE graphlang_nodes (owner_id numeric(78), id numeric(78), PRIMARY KEY(owner_id,id), data bytea NOT NULL CHECK(octet_length(data)%128=0)); " ++
+  "ALTER TABLE graphlang_nodes ALTER COLUMN data SET STORAGE EXTERNAL; " ++
+  -- Existing unscoped data belongs to the host. A name in an old head
+  -- cannot establish ownership on behalf of an authenticated account.
+  "ELSIF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='graphlang_nodes'::regclass AND attname='owner_id' AND NOT attisdropped) THEN " ++
+  "ALTER TABLE graphlang_heads DROP CONSTRAINT graphlang_heads_id_fkey, DROP CONSTRAINT graphlang_heads_tip_fkey, DROP CONSTRAINT graphlang_heads_pkey, ADD owner_id numeric(78) NOT NULL DEFAULT 0; " ++
+  "ALTER TABLE graphlang_nodes DROP CONSTRAINT graphlang_nodes_pkey, ADD owner_id numeric(78) NOT NULL DEFAULT 0; " ++
+  "ALTER TABLE graphlang_nodes ADD PRIMARY KEY(owner_id,id), ALTER COLUMN owner_id DROP DEFAULT; " ++
+  "ALTER TABLE graphlang_heads ADD PRIMARY KEY(owner_id,id), ALTER COLUMN owner_id DROP DEFAULT, " ++
+  "ADD FOREIGN KEY(owner_id,id) REFERENCES graphlang_nodes, ADD FOREIGN KEY(owner_id,tip) REFERENCES graphlang_nodes; END IF; " ++
+  "CREATE TABLE IF NOT EXISTS graphlang_heads (owner_id numeric(78), id numeric(78), PRIMARY KEY(owner_id,id), FOREIGN KEY(owner_id,id) REFERENCES graphlang_nodes, " ++
+  s!"tip numeric(78) NOT NULL, FOREIGN KEY(owner_id,tip) REFERENCES graphlang_nodes, data bytea NOT NULL CHECK(octet_length(data)={headSize})); " ++
   "END $$; COMMIT; SELECT 'ok'"
 
-def size (h : Nat) := s!"SELECT COALESCE((SELECT octet_length(data)::text FROM graphlang_nodes WHERE id={h}),'-')"
+def size (h : Nat) (owner : Nat := 0) := s!"SELECT COALESCE((SELECT octet_length(data)::text FROM graphlang_nodes WHERE owner_id={owner} AND id={h}),'-')"
 
-def read (h i : Nat) :=
-  s!"SELECT COALESCE((SELECT encode(substring(data FROM {128*i+1} FOR 128),'hex') FROM graphlang_nodes WHERE id={h}),'-')"
+def read (h i : Nat) (owner : Nat := 0) :=
+  s!"SELECT COALESCE((SELECT encode(substring(data FROM {128*i+1} FOR 128),'hex') FROM graphlang_nodes WHERE owner_id={owner} AND id={h}),'-')"
 
-def head (k : Nat) := s!"SELECT COALESCE((SELECT encode(data,'hex') FROM graphlang_heads WHERE id={k}),'-')"
+def head (k : Nat) (owner : Nat := 0) := s!"SELECT COALESCE((SELECT encode(data,'hex') FROM graphlang_heads WHERE owner_id={owner} AND id={k}),'-')"
 
 def bytes (b : ByteArray) := s!"decode('{if b.isEmpty then "" else hex b}','hex')"
 
-def put (h : Nat) (block : ByteArray) (rows : List (Nat × Nat)) : String :=
+def put (h : Nat) (block : ByteArray) (rows : List (Nat × Nat)) (owner : Nat := 0) : String :=
   let children := String.intercalate "," ((rows.flatMap fun (l,r) => [toString l,toString r]))
   let valid := if children.isEmpty then "TRUE" else
-    s!"NOT EXISTS (SELECT FROM unnest(ARRAY[{children}]::numeric[]) AS child(n) WHERE NOT EXISTS (SELECT FROM graphlang_nodes WHERE id=child.n))"
+    s!"NOT EXISTS (SELECT FROM unnest(ARRAY[{children}]::numeric[]) AS child(n) WHERE NOT EXISTS (SELECT FROM graphlang_nodes WHERE owner_id={owner} AND id=child.n))"
   -- A freshly verified encoding of the same rows may occupy fewer pages.
   -- Replace the representation atomically without moving any reference.
-  s!"WITH data AS (SELECT {bytes block} AS b), added AS (INSERT INTO graphlang_nodes SELECT {h},b FROM data WHERE {valid} " ++
-    "ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data WHERE octet_length(graphlang_nodes.data)>octet_length(EXCLUDED.data) RETURNING id) " ++
-    s!"SELECT CASE WHEN EXISTS(SELECT FROM added) THEN 'ok' WHEN EXISTS(SELECT FROM graphlang_nodes,data WHERE id={h} AND graphlang_nodes.data=data.b) THEN 'ok' ELSE 'check' END"
+  s!"WITH data AS (SELECT {bytes block} AS b), added AS (INSERT INTO graphlang_nodes (owner_id,id,data) SELECT {owner},{h},b FROM data WHERE {valid} " ++
+    "ON CONFLICT (owner_id,id) DO UPDATE SET data=EXCLUDED.data WHERE octet_length(graphlang_nodes.data)>octet_length(EXCLUDED.data) RETURNING id) " ++
+    s!"SELECT CASE WHEN EXISTS(SELECT FROM added) THEN 'ok' WHEN EXISTS(SELECT FROM graphlang_nodes,data WHERE owner_id={owner} AND id={h} AND graphlang_nodes.data=data.b) THEN 'ok' ELSE 'check' END"
 
-def publish (key : Nat) (expected : Option ByteArray) (next : Nat) (data : ByteArray) :=
+def publish (key : Nat) (expected : Option ByteArray) (next : Nat) (data : ByteArray) (owner : Nat := 0) :=
   let action := match expected with
-    | none => s!"INSERT INTO graphlang_heads VALUES ({key},{next},{bytes data}) ON CONFLICT DO NOTHING"
-    | some old => s!"UPDATE graphlang_heads SET tip={next},data={bytes data} WHERE id={key} AND data={bytes old}"
+    | none => s!"INSERT INTO graphlang_heads (owner_id,id,tip,data) VALUES ({owner},{key},{next},{bytes data}) ON CONFLICT DO NOTHING"
+    | some old => s!"UPDATE graphlang_heads SET tip={next},data={bytes data} WHERE owner_id={owner} AND id={key} AND data={bytes old}"
   s!"WITH changed AS ({action} RETURNING id) SELECT CASE WHEN EXISTS(SELECT FROM changed) THEN '+' ELSE '-' END"
 
 end Postgres

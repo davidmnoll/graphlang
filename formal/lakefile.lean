@@ -24,8 +24,8 @@ target stdlibRows pkg : FilePath := do
 target dataVersion pkg : FilePath := inputTextFile (pkg.dir / "data.version")
 
 lean_lib Graphlang where
+  roots := #[`Graphlang, `GraphlangWasm]
   needs := #[`@/stdlibRows, `@/dataVersion]
   precompileModules := true
-lean_lib GraphlangWasm
 @[default_target] lean_exe graphlang where
   root := `Native
