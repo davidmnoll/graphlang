@@ -719,7 +719,21 @@ def main (args : List String) : IO Unit := do
         cmd=named(program=symbol('example'),args=record(symbol('literal')))
         rendered=scoped('scope','render',named(scopes=scopes,key=symbol('agent'),inputs=named(command=cmd)))
         assert at(single('run',rendered),0)==named(source=parent,command=cmd)
-        requests=(resolved,rendered,allocation,issue,demand,pay,template,instance,search,run_search,
+        action=at(single('run',scoped('subprocess','action',named(command=cmd,cwd=symbol('checkout')))),0)
+        device=named(user=alice,client=symbol('desktop'))
+        allow=single('resolve',single('resolve',lib,'home'),'allow')
+        decision=at(single('run',app('commit',named(state=pair(allow,action)))),0)
+        home=named(members=pair(symbol('approve'),device),head=decision)
+        permit=scoped('home','authorize',named(home=symbol('home'),snapshot=home,actor=device,action=action,input=cmd))
+        assert at(single('run',permit),0)==named(action=action,head=decision)
+        negative=pair(symbol('int'),record(z,u))
+        check=scoped('io','check',named(result=symbol('int'),value=negative))
+        assert at(single('run',check),0)==negative
+        threshold=scoped('group','quorum',named(threshold=index(2)))
+        rule=at(single('run',threshold),0)
+        ballot=pair(named(candidate=v3,head=v2,previous=v2,votes=make((yes,alice),(yes,bob))),rule)
+        assert at(single('run',ballot),0)==v3
+        requests=(resolved,rendered,permit,check,threshold,ballot,allocation,issue,demand,pay,template,instance,search,run_search,
                   group_start,group_vote,succ,pred,cons,increment,decrement,high,lsb,take,
                   deep,delta,merge,under,concat,ordered,app('previous',v3),scopedHit,ambiguous)
         for req in requests:

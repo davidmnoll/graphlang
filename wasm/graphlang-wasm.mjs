@@ -457,7 +457,7 @@ function persistent(io,exchange,symbol,address,reader) {
   return store
 }
 
-export async function load({bytes,store,postgres,versions=new Map(),name='.graphlang',endpoint,credentials,indexedDB=globalThis.indexedDB,[provider]:source,[workspace]:access,[hosting]:checkout}={}) {
+export async function load({bytes,store,postgres,deviceKey:signingKey,versions=new Map(),name='.graphlang',endpoint,credentials,indexedDB=globalThis.indexedDB,[provider]:source,[workspace]:access,[hosting]:checkout}={}) {
   bytes ??= await read(new URL('./graphlang.wasm', import.meta.url))
   const {instance} = await WebAssembly.instantiate(bytes,{})
   const check = ()=>access?.signal.throwIfAborted()
@@ -830,7 +830,8 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
     const ids = {user:await text(user),client:await text(client),session:await text(session)}
     if (app) ids.app = await text(app)
     const fields = {...ids,side:await symbol(side)}
-    return {identity:Object.freeze({user,client,session,...(ch.sessionNode ? {sessionNode:ch.sessionNode} : {}),...(visitor ? {visitor:true} : {}),...(workspace ? {workspace} : {}),...(app ? {app} : {})}),actor:await named(ids),fields,principal:await frame(fields)}
+    const device = await invoke('member',ids,{scope:await lookup(stdlib,'home')})
+    return {device,identity:Object.freeze({user,client,session,...(ch.sessionNode ? {sessionNode:ch.sessionNode} : {}),...(visitor ? {visitor:true} : {}),...(workspace ? {workspace} : {}),...(app ? {app} : {})}),actor:await named(ids),fields,principal:await frame(fields)}
   }
   async function clause(fields,value) {
     const left = [], bound = []
@@ -868,7 +869,7 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
     }
   }
   const local = {demands:new Map(), sinks:new Map()}
-  const denied = () => { throw Error('Object unavailable in this modality') }
+  const denied = () => { throw Object.assign(Error('Object unavailable in this modality'),{denied:true}) }
   async function runIn(scope,term,context,emit) {
     return query('instantiate',{scope,term,context},async proof=>emit(await invoke('value',proof),proof))
   }
@@ -1036,9 +1037,9 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
   // A sub-peer names an exact path. No prefix or ancestor confers authority.
   const subpeer = (parent,role) => invoke('subpeer',{parent,role})
   const receivers = new Map()
-  function accept(term,receive,{grant=term,resident=false}={}) {
+  function accept(term,receive,{grant=term,resident=false,relay=false}={}) {
     if (receivers.has(term)) throw Error('Handler already in scope')
-    const entry = {grant,receive,resident}
+    const entry = {grant,receive,resident,relay}
     receivers.set(term,entry)
     return () => { if (receivers.get(term) === entry) receivers.delete(term) }
   }
@@ -1085,13 +1086,89 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
       return edit.receipt
     }}
   }
-  async function deliver(ch,term,root,token) {
+  // A live call uses the same one-use copy tickets in both directions.
+  // The return sink is private to this channel and this invocation.
+  async function exchangeCall(ch,op,destination,term,input) {
+    const id = crypto.randomUUID()
+    let answer
+    ch.sinks.set(id,async (root,_,token)=>{
+      if (!root || answer!==undefined) return denied()
+      const value = await view(ch.send,term,root,token)
+      try { answer = await adopt(store,value,root) }
+      finally { value.close() }
+      return false
+    })
+    try {
+      const status = await offer(ch,input,token=>ch.send([op,destination,term,input,token,id].join(' ')))
+      if (status==='none' && !answer) return
+      if (status!=='ok' || !answer) return denied()
+      return answer
+    } finally { ch.sinks.delete(id) }
+  }
+  async function deviceChannel(device,scope) {
+    const rows = []
+    for (const peer of channels.values()) {
+      if (!peer.res || !peer.actor || peer.identity.app || peer.identity.visitor || peer.identity.workspace) continue
+      rows.push([peer.key,peer.device])
+    }
+    let target
+    await query('destination',{device,connections:await store.make(rows)},key=>{
+      if (target) return denied()
+      target=channels.get(key)
+    },{scope})
+    if (!target) return denied()
+    return target
+  }
+  function remoteHandler(device,term,{direct=!endpoint}={}) {
+    address(device)
+    address(term)
+    return async input=>{
+      if (access || source) return denied()
+      if (direct) {
+        const target = await deviceChannel(device,await lookup(stdlib,'services'))
+        return exchangeCall(target,'direct',device,term,input)
+      }
+      const ch = channels.get(await connected())
+      if (!ch?.actor) return denied()
+      return exchangeCall(ch,'relay',device,term,input)
+    }
+  }
+  async function transfer(ch,op,device,term,input,token,id) {
+    if (access || source || !ch.actor || ch.identity.app || ch.identity.visitor || ch.identity.workspace ||
+        !/^[0-9a-f-]{36}$/.test(id)) return denied()
+    address(device)
+    address(term)
+    address(input)
+    let result
+    if (op==='relay') {
+      if (!ch.res) return denied()
+      const scope = await lookup(stdlib,'services')
+      const target = await deviceChannel(device,scope)
+      const data = await view(ch.send,term,input,token)
+      try {
+        const body = await invoke('delivery',{actor:ch.actor,input:await adopt(store,data,input)},{scope})
+        result = await exchangeCall(target,'invoke',device,term,body)
+      } finally { data.close() }
+    } else {
+      // Only our authenticated outward connection can attest an origin.
+      // Inbound clients cannot supply an actor or invoke an unexported port.
+      if (ch!==session || ch.res || device!==ch.device || !receivers.get(term)?.relay) return denied()
+      // A direct request retains this connection's server context.
+      // Only a relayed envelope supplies a distinct client principal.
+      result = await deliver(ch,term,input,token,op==='invoke')
+      if (result==='ok') return 'none'
+    }
+    if (result===undefined) return 'none'
+    await offer(ch,result,key=>ch.send(['answer',id,result,key].join(' ')))
+    return 'ok'
+  }
+  async function deliver(ch,term,root,token,relayed=false) {
     address(term)
     const mounted = receivers.get(term)
     const entry = mounted ?? await service(ch,term)
     const permit = async scope => {
       if (entry.authority) scope = entry.authority
-      else if (references.has(entry.grant)) scope = await contextScope(entry.grant)
+      else if (scope===undefined || references.has(entry.grant)) scope = await contextScope(entry.grant)
       let grant
       await runIn(scope,entry.grant,await contextFor(scope,ch),value=>{
         if (grant !== undefined) return denied()
@@ -1101,10 +1178,17 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
       return grant
     }
     if (entry.resident) await references.get(entry.grant)?.()
-    await permit(await contextScope(entry.grant))
+    if (!relayed) await permit(await contextScope(entry.grant))
     const incoming = await view(ch.send,term,root,token)
     try {
-      const value = entry.resident ? root : await adopt(store,incoming,root)
+      let value = entry.resident && !relayed ? root : await adopt(store,incoming,root)
+      if (relayed) {
+        const actor = await lookup(value,'actor')
+        const fields = {side:await symbol('client')}
+        for (const key of ['user','client','session']) fields[key] = await lookup(actor,key)
+        ch = {...ch,actor,fields,principal:await frame(fields),identity:undefined}
+        value = await lookup(value,'input')
+      }
       const grant = await permit(await contextScope(entry.grant))
       const receipt = await entry.receive(value,grant,{peer:ch.key,identity:ch.identity,actor:ch.actor,signal:ch.lifetime.signal,permit})
       if (receipt === undefined || receipt === 'ok') return 'ok'
@@ -1112,9 +1196,92 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
       return receipt
     } finally { incoming.close() }
   }
-  async function effectOf(fn,args,signal) {
+  // A signature authenticates the complete versioned address. Only the
+  // caller that owns the device key receives a signing capability.
+  async function signatures(keys) {
+    const scope = await lookup(await lookup(stdlib,'group'),'replica')
+    const algorithm = 'Ed25519'
+    const bytes = message=>encoder.encode('graphlang signed node\0'+message)
+    const verify = new Map([[await lookup(scope,'verify'),async request=>{
+      const message = await lookup(request,'message')
+      const signature = await octets(await lookup(request,'signature'))
+      const key = await crypto.subtle.importKey('raw',await octets(await lookup(request,'author')),algorithm,false,['verify'])
+      if (await crypto.subtle.verify(algorithm,key,signature,bytes(message))) return message
+    }]])
+    if (!keys) return {verify}
+    const author = await byteRecord(new Uint8Array(await crypto.subtle.exportKey('raw',keys.publicKey)))
+    const sign = new Map([[await lookup(scope,'sign'),async message=>
+      byteRecord(new Uint8Array(await crypto.subtle.sign(algorithm,keys.privateKey,bytes(message))))]])
+    return {author,sign,verify}
+  }
+  // The UI operates on a particular observed version. Keep the head in
+  // the signed proposal even if a newer version arrives during editing.
+  async function group(id,{initial,key=signingKey}={}) {
+    const scope = await lookup(await lookup(stdlib,'group'),'replica')
+    const {author,sign,verify} = await signatures(key)
+    const board = await mount(id,scope,initial,{handlers:verify})
+    const context = await frame({local:empty})
+    const current = async ()=>await localResult(id,await contextScope(id),context) ?? denied()
+    async function required(name,args,handlers) {
+      const answer = await invoke(name,args,{scope,handlers})
+      if (!answer) throw Error('Group request unavailable: '+name)
+      return answer
+    }
+    async function cast(root,change,operation) {
+      if (!sign) throw Error('Missing device signing key')
+      const input = await required(operation,{group:id,root,author,change},sign)
+      await board.local('record',input)
+      return change
+    }
+    async function vote(change,operation) {
+      const snapshot = await current()
+      await required('review',{snapshot,change})
+      return cast(await lookup(snapshot,'root'),change,operation)
+    }
+    async function describeRoot(root) {
+      const members = []
+      for await (const [member,author] of await store.rows(await lookup(root,'keys')))
+        members.push({member,author,user:await lookup(member,'user'),client:await lookup(member,'client')})
+      return {members,decision:await lookup(root,'decision'),writes:await lookup(root,'writes')}
+    }
+    async function describe(snapshot) {
+      const root = await lookup(snapshot,'root'), head = await lookup(snapshot,'head')
+      const config = await describeRoot(root), proposals = []
+      for await (const [,change] of await store.rows(await lookup(snapshot,'requests'))) {
+        const review = await required('review',{snapshot,change})
+        const votes = []
+        for await (const [choice,member] of await store.rows(await lookup(review,'votes')))
+          votes.push({member,choice:await readText(choice)})
+        const revision = await bindingIn(change,'revision')
+        proposals.push({id:change,votes,approved:!!await bindingIn(review,'approved'),
+          ...(revision && {...await describeRoot(revision),state:await lookup(revision,'state'),revision}),
+          key:await bindingIn(change,'key'),value:await bindingIn(change,'value')})
+      }
+      const propose = async (name,args)=>cast(root,await required(name,{root,head,...args}),'endorse')
+      return {root,head,state:await invoke('state',head),...config,proposals,
+        propose:state=>propose('propose',{state}),
+        invite:async ({member,author,endpoint})=>propose('invite',{member,author,
+          endpoint:endpoint && await text(new URL(endpoint,globalThis.location?.href).href)}),
+        kick:author=>propose('kick',{author}),
+        consensus:async decision=>{
+          if (typeof decision==='number') {
+            if (!Number.isSafeInteger(decision) || decision<1 || decision>config.members.length)
+              throw RangeError('Invalid group threshold')
+            decision = await required('quorum',{threshold:await index(decision)})
+          }
+          return propose('consensus',{decision})
+        },
+        add:async (key,value)=>cast(root,await named({key,value}),'endorse')}
+    }
+    return {id,close:board.close,read:async ()=>describe(await current()),
+      watch:(receive,{signal}={})=>depend(id,async view=>{
+        if (view) return receive(await describe(view.root))
+      },{live:true,signal}),
+      approve:change=>vote(change,'endorse'),refuse:change=>vote(change,'refuse')}
+  }
+  async function effectOf(fn,args,signal,handlers) {
     let effect
-    for await (const answer of evaluate(fn,args)) {
+    for await (const answer of evaluate(fn,args,{signal,handlers})) {
       if (effect !== undefined) return denied()
       effect = answer
     }
@@ -1154,7 +1321,7 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
     })
     return answer
   }
-  async function mount(term,program,initial,{grant=term,read}={}) {
+  async function mount(term,program,initial,{grant=term,read,relay=false,handlers}={}) {
     const stops = []
     let active = true
     const close = () => { active=false; stops.splice(0).forEach(stop=>stop()) }
@@ -1162,7 +1329,7 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
       const actor = source?.actor
       const edit = await updateScope(async scope=>{
         const snapshot = await source?.permit(scope)
-        const effect = await effectOf(fn,{term,scope,input,actor,snapshot,program},source?.signal)
+        const effect = await effectOf(fn,{term,scope,input,actor,snapshot,program},source?.signal,handlers)
         if (!active) return denied()
         return effect
       })
@@ -1174,17 +1341,79 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
       return edit.receipt
     }
     try {
+      if (await bindingIn(program,'grant')) {
+        grant = await invoke('grant',{term},{scope:program})
+        if (!grant) return denied()
+      }
       for await (const [fn,role] of await store.rows(await lookup(program,'ports'))) {
         const key = await subpeer(term,role)
-        stops.push(accept(key,(input,_,source)=>run(fn,input,source),{grant}))
+        stops.push(accept(key,(input,_,source)=>run(fn,input,source),{grant,relay}))
       }
       if (initial !== undefined)
         await run(await lookup(program,'start'),typeof initial === 'string' ? initial : await named(initial))
+      const context = await frame({local:empty})
+      const permit = read ?? (async scope=>await localResult(term,scope,context) ?? denied())
       const dispatch = async (role,input,actor)=>{
         const fn = await lookup(await lookup(program,'ports'),role)
-        const context = await frame({local:empty})
-        const permit = read ?? (async scope=>await localResult(term,scope,context) ?? denied())
         return run(fn,typeof input==='string' ? input : await named(input),{actor,permit})
+      }
+      // A source reports an authenticated device and its transport address.
+      // The mounted graph selects which ports (if any) to replicate there.
+      const follow = await bindingIn(program,'follow')
+      if (follow) {
+        const lifetime = new AbortController()
+        const attach = async ({peer,upstream,signal,identity,location})=>{
+          if (!identity || signal.aborted || !active) return
+          const live = {live:true,signal:AbortSignal.any([signal,lifetime.signal])}
+          const device = await named({user:await text(identity.user),client:await text(identity.client)})
+          const path = await named({device,endpoint:await text(location)})
+          const snapshot = await permit(await contextScope(term))
+          for await (const plan of evaluate(follow,{term,snapshot,peer:path},live)) {
+            // Subscriptions enumerate a set, so a dependent delivery may
+            // precede its prerequisite. Keep only local CIDs while connected.
+            // Retry blocked deliveries after progress, never in a busy loop.
+            const seen = new Map()
+            const forward = (role,deliver)=>{
+              if (!seen.has(role)) seen.set(role,new Set())
+              const sent = seen.get(role), blocked = new Set()
+              const attempt = async input=>{
+                live.signal.throwIfAborted()
+                try { await deliver(input); return true }
+                catch (error) {
+                  if (!error.denied && error.event===undefined) throw error
+                  return false
+                }
+              }
+              return async view=>{
+                if (!view || sent.has(view.root)) return
+                sent.add(view.root)
+                const input = view.store===store ? view.root : await adopt(store,view,view.root)
+                if (!await attempt(input)) { blocked.add(input); return }
+                let progress
+                do {
+                  progress = false
+                  for (const pending of blocked) if (await attempt(pending)) {
+                    blocked.delete(pending)
+                    progress = true
+                  }
+                } while (progress && blocked.size)
+              }
+            }
+            for await (const [,role] of scan(plan,await symbol('pull'))) {
+              const fn = await lookupPort(program,role)
+              if (!fn) return denied()
+              await upstream.depend(await subpeer(term,role),
+                forward(role,input=>run(fn,input,{permit,signal:live.signal})),{...live,peer})
+            }
+            for await (const [,role] of scan(plan,await symbol('push'))) {
+              const key = await subpeer(term,role)
+              await depend(key,forward(role,input=>upstream.submit(peer,key,input,store)),live)
+            }
+          }
+        }
+        observersOfSources.add(attach)
+        stops.push(()=>{ observersOfSources.delete(attach); lifetime.abort() })
+        await Promise.all([...sources.values()].map(attach))
       }
       return {term,close,local:async (role,input)=>dispatch(role,input,(await localPrincipal()).actor),
         [hosting]:dispatch}
@@ -1197,6 +1426,7 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
     }
     const [op,alias,root,offset,...path] = message.split(' ')
     const context = ch.principal ?? empty
+    if (op==='relay' || op==='invoke' || op==='direct') return transfer(ch,op,alias,root,offset,...path)
     if (op === 'submit') return deliver(ch,alias,root,offset)
     if (op === 'cancel') { stop(ch,alias); return 'ok' }
     if (op === 'pull') {
@@ -1867,7 +2097,7 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
         if ((app || identity?.visitor) && !message.startsWith('account ')) return denied()
         const management = message.startsWith('directory ')
         const job = management ? manage(ch,message.slice(10)) : supply(message,ch)
-        const writing = management || message.startsWith('submit ') || message.startsWith('account submit ')
+        const writing = management || message.startsWith('relay ') || message.startsWith('submit ') || message.startsWith('account submit ')
         if (writing) ch.writes.add(job)
         let answer
         try { answer = await job } finally { if (writing) ch.writes.delete(job) }
@@ -2184,10 +2414,10 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
   // Each connected store supplies a live set of answers. Only the kernel
   // selects a path. The channel map resolves the selected peer to its wire.
   const sources = new Map(), observersOfSources = new Set()
-  function addSource(upstream,lifetime) {
-    const off = upstream.onPeer((peer,_,signal)=>{
+  function addSource(upstream,lifetime,location=endpoint) {
+    const off = upstream.onPeer((peer,identity,signal)=>{
       if (upstream===graph && peer!==session?.key) return
-      const link = {peer,upstream,signal:lifetime ? AbortSignal.any([signal,lifetime]) : signal}
+      const link = {peer,upstream,identity,location:new URL(location,globalThis.location?.href).href,signal:lifetime ? AbortSignal.any([signal,lifetime]) : signal}
       if (link.signal.aborted) return
       sources.set(peer,link)
       link.signal.addEventListener('abort',()=>sources.delete(peer),{once:true})
@@ -2357,7 +2587,7 @@ export async function load({bytes,store,postgres,versions=new Map(),name='.graph
   const graph = {store,stdlib,remoteProject,bytes:byteRecord,octets,readText,dataVersion,versionOf,handler,authClient,...(!access && !source && !endpoint ? {sso} : {}),
     migrate:(root,from=handler(root))=>adopt(store,from,root,true),
     identity:peer=>channels.get(peer)?.identity,detachSession:()=>leave('detach'),closeSession:()=>leave('close'),
-    empty,subpeer,accept,submit,mount,adopt:(from,root)=>adopt(store,from,root),reference,fromAlias,intern,register,onPeer,connected,reconnect,frame,clause,rewrite,depend,close,peers:async()=>{await updates;return peers},text,symbol,lookup,bind,named,evaluate,query,call:invoke,capability,
+    empty,subpeer,accept,submit,remoteHandler,mount,group,signatures,adopt:(from,root)=>adopt(store,from,root),reference,fromAlias,intern,register,onPeer,connected,reconnect,frame,clause,rewrite,depend,close,peers:async()=>{await updates;return peers},text,symbol,lookup,bind,named,evaluate,query,call:invoke,capability,
     index,record,at,apply,stream,first,resolve}
   if (access && !access.shared && (!access.send || (access.ownerSession && access.side==='client'))) {
     graph.review = async (fn,input)=>{
@@ -2580,7 +2810,7 @@ export async function importStore(location,{credentials,signal,bytes,versions,[h
     const peer = remote ? await g.connected() : undefined
     return g.depend(await g.symbol(alias),receive,{peer,live,signal})
   }
-  if (remote) route?.(g,lifetime.signal)
+  if (remote) route?.(g,lifetime.signal,path)
   return {depend,close}
 }
 
@@ -2744,6 +2974,11 @@ export async function openProject(path,{bytes,create,identity,endpoint,credentia
       return attach(peer)
     })
     const reconnect = g.reconnect
+    async function registerProject() {
+      const peer = await g.connected()
+      const key = await service(await g.symbol('register'))
+      return g.submit(peer,key,await g.named({id:identity,owner}))
+    }
     async function claimProject(receipt) {
       const worker = await g.named({worker:await g.text(crypto.randomUUID())})
       const claim = await transition('claim',await g.named({receipt,worker}))
@@ -2757,7 +2992,7 @@ export async function openProject(path,{bytes,create,identity,endpoint,credentia
         submitProject:async result=>transition('finish',await g.named({receipt,worker,result}))
       }
     }
-    return Object.assign(g,{project:read,projectId:identity,inbox,publication,projectStatus,claimProject,
+    return Object.assign(g,{project:read,projectId:identity,registerProject,inbox,publication,projectStatus,claimProject,
       async reconnect(options) {
         const peer = await reconnect(options)
         await attach(peer)
@@ -2893,7 +3128,8 @@ export async function openProject(path,{bytes,create,identity,endpoint,credentia
 
 // Prepare a local grant for the exact immutable command shown to the user.
 // Never pass these handlers to the template that produced the command.
-export async function subprocess(g,command,{cwd=process.cwd()}={}) {
+export async function subprocess(g,command,{cwd}={}) {
+  if (!globalThis.process?.versions?.node) throw Error('No subprocess handler in this runtime')
   const {resolve} = await import('node:path')
   const {spawn} = await import('node:child_process')
   const scope = await g.lookup(g.stdlib,'subprocess')
@@ -2904,19 +3140,41 @@ export async function subprocess(g,command,{cwd=process.cwd()}={}) {
     args.push(await g.readText(arg))
   },{scope:await g.lookup(g.stdlib,'list')})
   if (!program || [program,...args].some(s=>s.includes('\0'))) throw Error('Invalid subprocess command')
-  cwd = resolve(cwd)
+  cwd = resolve(cwd ?? process.cwd())
   Object.freeze(args)
   let child
+  const action = await g.call('action',{command,cwd:await g.text(cwd)},{scope})
+  const offers = new Set()
   const handlers = new Map([[key,async input=>{
     if (input!==command || child) throw Error('Subprocess outside grant')
     child = spawn(program,args,{cwd,shell:false,stdio:'inherit'})
+    for (const revoke of offers) revoke()
     await new Promise((resolve,reject)=>{
       child.once('error',reject)
       child.once('spawn',resolve)
     })
     return g.text(String(child.pid))
   }]])
-  return Object.freeze({scope,handlers,program,args,cwd,get child(){ return child }})
+  // The peer supplies only the command address. The home group's program
+  // receives the authenticated actor and has no process handler during review.
+  async function expose(home,{handlers:review,relay=false}={}) {
+    const policy = await g.lookup(g.stdlib,'home')
+    const port = await g.subpeer(home,action)
+    if (child) throw Error('Subprocess outside grant')
+    const stop = g.accept(port,async (input,snapshot,source)=>{
+      const {actor,signal} = source
+      const permit = await g.call('authorize',{home,snapshot,actor,action,input},
+        {scope:policy,handlers:review,signal})
+      if (!permit) throw Error('No launch authorization')
+      const pid = await g.call('launch',{permit,snapshot:await source.permit()},{scope,handlers,signal})
+      if (!pid) throw Error('No launch receipt')
+      return pid
+    },{grant:home,resident:true,relay})
+    const revoke = ()=>{ offers.delete(revoke); stop() }
+    offers.add(revoke)
+    return {port,revoke}
+  }
+  return Object.freeze({scope,handlers,program,args,cwd,action,expose,get child(){ return child }})
 }
 
 // Host authority is a specific checkout and branch, never a path from a query.

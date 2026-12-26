@@ -45,6 +45,10 @@ jobs:
           PGPORT: ${{ job.services.postgres.ports[5432] }}
           PGUSER: postgres
           PGPASSWORD: ${{ github.run_id }}
+      - name: Verify signed votes across independent stores
+        run: node wasm/tests/test_wasm.mjs --replica
+      - name: Verify browser isolation and peer-scoped subprocess grants
+        run: node wasm/tests/test_wasm.mjs --browser
       - name: Package tested binaries
         run: |
           mkdir artifacts

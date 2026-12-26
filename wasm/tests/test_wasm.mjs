@@ -4,6 +4,501 @@ import {load,connectMcp,openProject,gitRepository,subprocess} from '../dist/grap
 
 const binary = readFileSync(new URL('../dist/graphlang.wasm',import.meta.url))
 assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(binary)),[])
+// Signed additions commute. Device keys are pinned by the founding root,
+// and never come from the peer that happens to deliver a ballot.
+if (process.argv[2]==='--replica') {
+  const {createServer} = await import('node:http')
+  const {once} = await import('node:events')
+  const {mkdtemp,rm} = await import('node:fs/promises')
+  const {tmpdir} = await import('node:os')
+  const {join} = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(),'graphlang-replicas-'))
+  const host = await load({name:join(dir,'a')})
+  const clients = ['a','b','c'].map(client=>({user:'owner',client,token:crypto.randomUUID()}))
+  const authenticate = req=>clients.find(c=>req.headers.authorization==='Bearer '+c.token)
+  const http = createServer((req,res)=>host.register(req,res,{authenticate}))
+  const stores = [host]
+  const boards = [], imports = []
+  try {
+    http.listen(0,'127.0.0.1')
+    await once(http,'listening')
+    const endpoint = 'http://127.0.0.1:'+http.address().port
+    const open = async i=>{
+      // The same server and device on a different endpoint must not match.
+      const g = await load({name:join(dir,clients[i].client),endpoint:endpoint+'/other',credentials:()=>clients[i]})
+      await g.connected()
+      return g
+    }
+    stores.push(await open(1),await open(2))
+    const home = await host.lookup(host.stdlib,'home')
+    const scope = await host.lookup(home,'replica')
+    const group = await host.text('test group')
+    const device = async i=>host.call('member',{user:await host.text(clients[i].user),client:await host.text(clients[i].client)},{scope:home})
+    const deviceKeys = await Promise.all(stores.map(()=>crypto.subtle.generateKey('Ed25519',false,['sign','verify'])))
+    const creds = await Promise.all(stores.map((g,i)=>g.signatures(deviceKeys[i])))
+    const keys = await host.store.make(await Promise.all(creds.map(async ({author},i)=>[await device(i),await host.adopt(stores[i],author)])))
+    const here = await host.text(new URL(endpoint).href)
+    const writes = await host.store.make([[here,await device(1)],[await device(1),here],
+      [here,await device(2)],[await device(2),here]])
+    const config = async k=>host.named({keys,writes,decision:await host.call('quorum',{threshold:await host.index(k)},{scope})})
+    const root = await config(2)
+    for (const [i,g] of stores.entries()) {
+      if (i) { await g.adopt(host,root); await g.adopt(host,group) }
+      boards.push(await g.mount(group,scope,{root,here:i ? await device(i) : here},{handlers:creds[i].verify}))
+    }
+    const unlisted = await host.named({device:await device(1),endpoint:await host.text(endpoint+'/other')})
+    const target = await host.named({device:await device(1),endpoint:here})
+    const route = async (peer,edges)=>host.call('follow',{
+      snapshot:await host.named({here:await device(1),root:await host.named({writes:edges})}),peer
+    },{scope})
+    assert.equal(await route(unlisted,writes),host.empty)
+    const record = await host.symbol('record')
+    assert.equal(await route(target,await host.store.make([[await device(1),here]])),await host.named({push:record}))
+    assert.equal(await route(target,await host.store.make([[here,await device(1)]])),await host.named({pull:record}))
+    const change = async (g,name)=>g.named({key:await g.text(name),value:await g.text('yes')})
+    const vote = async (i,name,authority=root,signer=creds[i])=>{
+      const {author,sign} = signer
+      return stores[i].call('endorse',{group,root:authority,author,change:await change(stores[i],name)},{scope,handlers:sign})
+    }
+    const state = async i=>{
+      const g = stores[i]
+      let snapshot
+      await g.depend(group,v=>{snapshot=v.root})
+      return g.call('state',await g.lookup(snapshot,'head'))
+    }
+    const until = async (i,expected)=>{
+      const g = stores[i], done = Promise.withResolvers()
+      const signal = AbortSignal.timeout(90000)
+      signal.addEventListener('abort',()=>done.reject(Error('Replica '+i+' did not converge')),{once:true})
+      const stop = await g.depend(group,async v=>{
+        if (v && await g.call('state',await g.lookup(v.root,'head'))===expected) done.resolve()
+      },{live:true,signal})
+      try { await done.promise } finally { await stop() }
+    }
+    const put = (i,ballot)=>boards[i].local('record',ballot)
+    const first = await vote(0,'A')
+    const message = await host.lookup(first,'message')
+    const forged = await host.named({message:await host.lookup(await vote(0,'B'),'message'),signature:await host.lookup(first,'signature')})
+    await assert.rejects(put(0,forged))
+    await assert.rejects(put(0,await vote(0,'A',await config(1))))
+    const outsider = await host.signatures(await crypto.subtle.generateKey('Ed25519',false,['sign','verify']))
+    await assert.rejects(put(0,await vote(0,'A',root,outsider)))
+    await assert.rejects(put(0,await vote(0,'A',root,{...outsider,author:await host.lookup(message,'author')})))
+    await put(0,first)
+    await put(0,first)
+    await put(1,await vote(1,'B'))
+    await put(2,await vote(2,'A'))
+    for (const i of stores.keys()) assert.equal(await state(i),host.empty)
+    const link = async i=>{
+      const connection = await stores[i].importStore(endpoint,{credentials:()=>clients[i]})
+      imports.push(connection)
+      return connection.close
+    }
+    const detach = await link(1)
+    await link(2)
+    const grantA = await host.named({A:await host.text('yes')})
+    await Promise.all(stores.map((_,i)=>until(i,grantA)))
+    const proofs = async (i,name)=>{
+      const g = stores[i]
+      let snapshot
+      await g.depend(group,v=>{snapshot=v.root})
+      return Array.fromAsync(g.evaluate(await g.lookup(scope,'evidence'),{snapshot,change:await change(g,name)}))
+    }
+    const evidence = await proofs(1,'A')
+    assert.equal(evidence.length,2)
+    assert.ok(evidence.includes(first))
+    await detach()
+    await put(2,await vote(2,'B'))
+    const both = await host.named({A:await host.text('yes'),B:await host.text('yes')})
+    await until(0,both)
+    assert.equal(await state(1),grantA)
+    boards[1].close()
+    await stores[1].close()
+    stores[1]=await open(1)
+    boards[1]=await stores[1].mount(group,scope,undefined,{handlers:(await stores[1].signatures()).verify})
+    assert.equal(await state(1),grantA)
+    assert.deepEqual(await proofs(1,'A'),evidence)
+    await link(1)
+    await Promise.all(stores.map((_,i)=>until(i,both)))
+    assert.deepEqual(await proofs(1,'B'),await proofs(0,'B'))
+    // A single endorsement decides offline under a different root. Neither
+    // replaying it in another group nor changing just the root is valid.
+    const solo = await host.text('independent group')
+    const authority = await host.named({keys,decision:await host.call('quorum',{threshold:await host.index(1)},{scope}),
+      writes:await host.store.make([[await device(1),here],[here,await device(2)]])})
+    const offline = await host.mount(solo,scope,{root:authority,here},{handlers:creds[0].verify})
+    boards.push(offline)
+    const cmd = await host.named({program:await host.text('example'),args:host.empty})
+    const process = await host.lookup(host.stdlib,'subprocess')
+    const action = await host.call('action',{command:cmd,cwd:await host.text('/example')},{scope:process})
+    const allow = await host.lookup(home,'allow')
+    const endorse = (group,change)=>host.call('endorse',{group,root:authority,author:creds[0].author,change},
+      {scope,handlers:creds[0].sign})
+    const grant = await host.named({key:action,value:allow})
+    await assert.rejects(offline.local('record',await endorse(group,grant)))
+    const head = await offline.local('record',await endorse(solo,grant))
+    let snapshot
+    await host.depend(solo,v=>{snapshot=v.root})
+    const permit = await host.call('authorize',{home:solo,snapshot,action,actor:await device(0),input:cmd},{scope:home})
+    assert.equal(await host.lookup(permit,'head'),head)
+    const next = await offline.local('record',await endorse(solo,await change(host,'unrelated')))
+    assert.notEqual(next,head)
+    const handlers = new Map([[await host.lookup(process,'handler'),command=>command]])
+    const launch = async head=>host.call('launch',{permit,snapshot:await host.named({head})},{scope:process,handlers})
+    assert.equal(await launch(next),cmd)
+    const conflict = await offline.local('record',await endorse(solo,await host.named({key:action,value:await host.lookup(home,'ask')})))
+    await assert.rejects(launch(conflict),/Unresolved/)
+    const log = await host.subpeer(solo,record)
+    const extra = await endorse(solo,await change(host,'forwarded'))
+    const [_,writer,reader] = stores
+    await writer.submit(await writer.connected(),log,await writer.adopt(host,extra))
+    await assert.rejects(reader.submit(await reader.connected(),log,await reader.adopt(host,extra)),/unavailable/)
+    for (const alias of [solo,log]) await writer.depend(alias,()=>assert.fail('write-only device read evidence'),{peer:await writer.connected()})
+    let received = false
+    await reader.depend(log,v=>{ if (v?.root===extra) received=true },{peer:await reader.connected()})
+    assert.equal(received,true)
+    console.log('Passed graph-selected peer paths and directional write grants')
+    console.log('Passed single-vote home authorization, unrelated changes and conflicting policy checks')
+    console.log('Passed signed 2-of-3 replication, independent additions, tamper rejection, partition and restart')
+    // A normal UI only observes the group and submits edits against a view.
+    for (const board of boards.slice(0,3)) board.close()
+    const openGroup = i=>stores[i].group(group,{key:deviceKeys[i]})
+    const teams = await Promise.all(stores.map((_,i)=>openGroup(i)))
+    boards.push(...teams)
+    const [owner,second,third] = teams
+    const waitView = async (team,predicate)=>{
+      const ready = Promise.withResolvers(), signal = AbortSignal.timeout(90000)
+      signal.addEventListener('abort',()=>ready.reject(Error('Missing group update on replica '+teams.indexOf(team)+' for '+predicate)),{once:true})
+      const stop = await team.watch(view=>{if(predicate(view)) ready.resolve(view)},{signal})
+      try { return await ready.promise } finally { await stop() }
+    }
+    const original = await owner.read()
+    const replacement = await host.text('new shared state')
+    const id = await original.propose(replacement)
+    const pending = await waitView(second,v=>v.proposals.some(p=>p.id===id))
+    assert.equal(pending.state,both)
+    assert.equal(pending.proposals.find(p=>p.id===id).votes[0].choice,'approve')
+    await second.refuse(id)
+    await waitView(owner,v=>v.proposals.some(p=>p.id===id && p.votes.some(x=>x.choice==='refuse')))
+    await assert.rejects(second.approve(id))
+    await waitView(third,v=>v.proposals.some(p=>p.id===id))
+    await third.approve(id)
+    await Promise.all(teams.map(team=>waitView(team,v=>v.state===replacement)))
+    await assert.rejects(original.propose(host.empty))
+    const changeRule = await (await owner.read()).consensus(1)
+    await waitView(second,v=>v.proposals.some(p=>p.id===changeRule))
+    await second.approve(changeRule)
+    await Promise.all(teams.map(team=>waitView(team,v=>v.decision!==original.decision)))
+    const guest = await host.call('member',{user:await host.text('visitor'),client:await host.text('device')},{scope:home})
+    await (await owner.read()).invite({member:guest,author:outsider.author,endpoint})
+    await Promise.all(teams.map(team=>waitView(team,v=>v.members.length===4)))
+    const four = await owner.read()
+    assert.ok(four.members.some(m=>m.member===guest))
+    await four.kick(creds[2].author)
+    await waitView(second,v=>v.members.length===3)
+    await waitView(third,v=>v.members.length===3)
+    await assert.rejects((await third.read()).propose(host.empty))
+    await (await second.read()).propose(host.empty)
+    await waitView(owner,v=>v.state===host.empty)
+    assert.equal((await third.read()).state,replacement)
+    console.log('Passed group views, votes, state replacement, consensus change, invitation and removal')
+  } finally {
+    for (const board of boards) board.close()
+    for (const connection of imports) await connection.close()
+    for (const g of stores.reverse()) await g.close()
+    http.closeAllConnections()
+    http.close()
+    await rm(dir,{recursive:true,force:true})
+  }
+  process.exit(0)
+}
+// The local project launches ordinary child processes. A connected peer
+// may invoke an explicit grant without hosting a process handler itself.
+if (process.argv[2]==='--browser') {
+  const {createServer} = await import('node:http')
+  const {spawn} = await import('node:child_process')
+  const {once} = await import('node:events')
+  const {mkdtemp,readFile,rm} = await import('node:fs/promises')
+  const {tmpdir} = await import('node:os')
+  const {join} = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(),'graphlang-launch-'))
+  const host = await openProject(join(dir,'project'),{create:{ref:'main'}})
+  const web = {user:'visitor',client:'chrome',token:crypto.randomUUID()}
+  const device = {user:'operator',client:'desktop',token:crypto.randomUUID()}
+  const laptop = {user:device.user,client:'laptop',token:crypto.randomUUID()}
+  const authenticate = req=>[web,device,laptop].find(c=>req.headers.authorization==='Bearer '+c.token)
+  const done = Promise.withResolvers()
+  const wrapper = readFileSync(new URL('../dist/graphlang-wasm.mjs',import.meta.url))
+  const http = createServer(async(req,res)=>{
+    if (req.url==='/') return res.writeHead(200,{'Content-Type':'text/html'}).end(page(offer.port))
+    if (req.url==='/graphlang-wasm.mjs') return res.writeHead(200,{'Content-Type':'text/javascript'}).end(wrapper)
+    if (req.url==='/graphlang.wasm') return res.end(binary)
+    if (req.url.startsWith('/peer?')) return host.register(req,res,{authenticate})
+    if (req.url==='/result') {
+      let result = ''
+      for await (const part of req) result+=part
+      res.end()
+      if (result==='ok') done.resolve()
+      else done.reject(Error(result))
+      return
+    }
+    res.writeHead(404).end()
+  })
+  const page = exposedPort=>`<script type="module">
+    import {load,subprocess} from '/graphlang-wasm.mjs'
+    async function denied(action,pattern) {
+      try { await action() } catch (e) { if (pattern.test(e.message)) return; throw e }
+      throw Error('Unexpected browser authority')
+    }
+    async function check() {
+      const g = await load({endpoint:'/peer',credentials:()=> (${JSON.stringify(web)})})
+      const peer = await g.connected()
+      const command = await g.named({program:await g.text('/bin/bash'),
+        args:await g.record(await g.text('-c'),await g.text('echo ran >> marker'))})
+      const scope = await g.lookup(g.stdlib,'subprocess')
+      await denied(()=>g.call('run',command,{scope}),/No handler/)
+      await denied(()=>subprocess(g,command),/No subprocess handler/)
+      const port = await g.lookup(scope,'handler')
+      await denied(()=>g.submit(peer,port,command),/unavailable/)
+      await denied(()=>g.submit(peer,'${exposedPort}',command),/unavailable/)
+      const project = g.remoteProject('${host.projectId}',{peer,submit:true})
+      const confirm = await g.lookup(await g.lookup(g.stdlib,'confirm'),'handler')
+      const unit = await g.lookup(await g.lookup(g.stdlib,'data'),'unit')
+      await g.rewrite(confirm,undefined,await g.clause({side:await g.symbol('server')},g.empty))
+      g.accept(confirm,question=>question===command ? unit : undefined,{relay:true})
+      const ticket = await project.submitProject(command)
+      await new Promise((resolve,reject)=>project.watchReceipt(ticket,h=>{
+        if (h!==ticket) resolve()
+      }).catch(reject))
+      await denied(()=>g.call('run',command,{scope}),/No handler/)
+      await g.close()
+      return 'ok'
+    }
+    check().catch(e=>String(e)+' '+e.stack).then(body=>fetch('/result',{method:'POST',body}))
+  </script>`
+  let chrome, remote, other, offer
+  const timeout = setTimeout(()=>done.reject(Error('Browser test timed out')),240000)
+  try {
+    http.listen(0,'127.0.0.1')
+    await once(http,'listening')
+    const url = 'http://127.0.0.1:'+http.address().port
+    const checkout = join(dir,'desktop')
+    const offline = await openProject(checkout,{create:{ref:'main'}})
+    const localID = offline.projectId
+    await offline.close()
+    remote = await openProject(checkout,{endpoint:url+'/peer',credentials:()=>device})
+    const peer = await remote.connected()
+    const approved = await host.named({program:await host.text('/bin/bash'),
+      args:await host.record(await host.text('-c'),await host.text('echo ran >> marker'))})
+    const grant = await subprocess(host,approved,{cwd:dir})
+    const delegated = await subprocess(host,approved,{cwd:dir})
+    const home = await host.symbol('home')
+    const policy = await host.lookup(host.stdlib,'home')
+    const member = async ({user,client})=>host.call('member',{
+      user:await host.text(user),client:await host.text(client)
+    },{scope:policy})
+    const members = await host.record(await member(device))
+    let head = await host.call('commit',{state:host.empty})
+    const board = await host.mount(home,policy,{members,head})
+    other = await load({name:join(dir,'laptop'),endpoint:url+'/peer',credentials:()=>laptop})
+    const second = await other.connected()
+    const post = async (g,role,value)=>g.submit(await g.connected(),
+      await g.subpeer(home,await g.symbol(role)),value)
+    const directVote = async (g,candidate)=>{
+      await g.depend(home,v=>g.adopt(v,v.root),{peer:await g.connected()})
+      return post(g,'approve',candidate)
+    }
+    const invitation = await remote.call('enroll',{
+      head:await remote.adopt(host,head),member:await remote.adopt(host,await member(laptop))
+    },{scope:policy})
+    const enrollment = await post(remote,'propose',invitation)
+    await assert.rejects(post(other,'approve',enrollment),/unavailable/)
+    head = await directVote(remote,enrollment)
+    assert.equal(head,enrollment)
+    async function changePolicy(rule) {
+      const state = await remote.store.make([[await remote.lookup(policy,rule),await remote.adopt(host,delegated.action)]])
+      const proposal = await remote.named({previous:await remote.adopt(host,head),state})
+      const candidate = await post(remote,'propose',proposal)
+      assert.equal(await directVote(remote,candidate),head)
+      await assert.rejects(post(remote,'refuse',candidate),/unavailable/)
+      assert.equal(await directVote(other,candidate),candidate)
+      head=candidate
+    }
+    offer = await delegated.expose(home)
+    const request = ()=>remote.submit(peer,offer.port,approved)
+    await assert.rejects(request(),/unavailable/)
+    await changePolicy('ask')
+    await assert.rejects(request(),/unavailable/) // no confirmation handler
+    offer.revoke()
+    let approve = false
+    const prompts = []
+    const confirm = await host.lookup(await host.lookup(host.stdlib,'confirm'),'handler')
+    const unit = await host.lookup(await host.lookup(host.stdlib,'data'),'unit')
+    const direct = host.remoteHandler(await member(device),confirm,{direct:true})
+    const handlers = new Map([[confirm,direct]])
+    const serverGrant = await remote.clause({side:await remote.symbol('server')},remote.empty)
+    await remote.rewrite(confirm,undefined,serverGrant)
+    const privateHandler = remote.accept(confirm,()=>unit)
+    await assert.rejects(direct(host.empty),/unavailable/)
+    privateHandler()
+    const stopConfirm = remote.accept(confirm,async question=>{
+      prompts.push(question)
+      return approve ? unit : undefined
+    },{relay:true})
+    // An ordinary client forwarded through this same server lacks its authority.
+    await assert.rejects(other.remoteHandler(await member(device),confirm)(other.empty),/unavailable/)
+    offer = await delegated.expose(home,{handlers})
+    await assert.rejects(remote.submit(peer,offer.port,remote.empty),/unavailable/)
+    assert.equal(prompts.length,0)
+    await assert.rejects(request(),/unavailable/)
+    assert.equal(prompts.length,1)
+    assert.equal(await host.lookup(prompts[0],'action'),delegated.action)
+    assert.equal(await host.lookup(await host.lookup(prompts[0],'actor'),'client'),await host.text(device.client))
+    await host.exposeProject({writes:[[await host.text(web.user),host.projectId]]})
+    const arrived = Promise.withResolvers()
+    const stop = await host.depend(host.inbox,v=>{ if (v) arrived.resolve(v.root) },{live:true})
+    const executable = process.env.GRAPHLANG_CHROME ?? (process.platform==='darwin'
+      ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome')
+    chrome = spawn(executable,['--headless','--no-first-run','--no-default-browser-check','--disable-background-networking',
+      '--user-data-dir='+join(dir,'chrome'),url],{stdio:'ignore'})
+    chrome.once('error',done.reject)
+    chrome.once('exit',code=>done.reject(Error('Chrome exited '+code)))
+    // Chrome knows the exact port and command while the desktop grant is live.
+    // Merely filing an inbox item must not dispatch it.
+    const ticket = await Promise.race([arrived.promise,done.promise])
+    await stop()
+    const command = await host.lookup(ticket,'input')
+    assert.equal(command,approved)
+    const pageConfirm = host.remoteHandler(await member(web),confirm)
+    assert.equal(await pageConfirm(host.empty),undefined)
+    assert.equal(await pageConfirm(command),unit)
+    await assert.rejects(host.call('run',command,{scope:await host.lookup(host.stdlib,'subprocess')}),/No handler/)
+    await assert.rejects(readFile(join(dir,'marker')),{code:'ENOENT'})
+    assert.equal(grant.child,undefined)
+    assert.equal(delegated.child,undefined)
+    const exited = async child=>assert.equal(child.exitCode ?? (await once(child,'exit'))[0],0)
+    // Local approval requires no registration or connection for the child.
+    const pid = await host.call('run',command,grant)
+    assert.equal(await host.readText(pid),String(grant.child.pid))
+    await exited(grant.child)
+    assert.equal(await readFile(join(dir,'marker'),'utf8'),'ran\n')
+    assert.equal(prompts.length,1)
+    approve = true
+    const confirmed = await request()
+    await exited(delegated.child)
+    assert.equal(await host.readText(confirmed),String(delegated.child.pid))
+    stopConfirm()
+    assert.equal(prompts.length,2)
+    await assert.rejects(request(),/unavailable/)
+    // Changing policy during a prompt invalidates its continuation.
+    const automatic = await subprocess(host,approved,{cwd:dir})
+    const asking = Promise.withResolvers(), decision = Promise.withResolvers()
+    offer = await automatic.expose(home,{handlers:new Map([[confirm,()=>{
+      asking.resolve()
+      return decision.promise
+    }]])})
+    const stale = assert.rejects(request(),/unavailable/)
+    await asking.promise
+    await changePolicy('allow')
+    decision.resolve(unit)
+    await stale
+    assert.equal(automatic.child,undefined)
+    offer.revoke()
+    // Only the newly agreed policy can run without a confirmation handler.
+    offer = await automatic.expose(home)
+    const attempts = await Promise.allSettled([request(),other.submit(second,offer.port,approved)])
+    const winners = attempts.filter(r=>r.status==='fulfilled')
+    assert.equal(winners.length,1)
+    assert.match(attempts.find(r=>r.status==='rejected').reason.message,/unavailable/)
+    assert.equal(await host.readText(winners[0].value),String(automatic.child.pid))
+    await exited(automatic.child)
+    await assert.rejects(remote.submit(peer,offer.port,approved),/unavailable/)
+    assert.equal(await readFile(join(dir,'marker'),'utf8'),'ran\nran\nran\n')
+    board.close()
+    await host.replyProject(ticket,await host.text('finished'))
+    await done.promise
+    // Both the checkout and the confirmation UI dial out to the directory.
+    const rights = {writes:[[localID,await remote.text(device.user)]]}
+    await assert.rejects(remote.registerProject())
+    await host.grantProjectCreation(device.user)
+    assert.equal(await remote.registerProject(),localID)
+    await assert.rejects(remote.registerProject())
+    const hide = await remote.exposeProject(rights)
+    assert.equal(await other.remoteProject(localID,{peer:second}).project(),await remote.project())
+    await hide()
+
+    const homeKey = await remote.symbol('home')
+    const desktop = await remote.adopt(host,await member(device))
+    const ui = await remote.adopt(host,await member(laptop))
+    const initial = await remote.call('commit',{state:remote.empty})
+    const group = await remote.mount(homeKey,policy,{members:await remote.record(desktop,ui),head:initial},{relay:true})
+    const run = await subprocess(remote,approved,{cwd:dir})
+    const state = await remote.store.make([[await remote.lookup(policy,'ask'),run.action]])
+    const proposed = await remote.named({previous:initial,state})
+    const vote = async (g,role,value)=>g.remoteHandler(desktop,await g.subpeer(homeKey,await g.symbol(role)))(value)
+    const candidate = await vote(remote,'propose',proposed)
+    assert.equal(await vote(remote,'approve',candidate),initial)
+    const unwatch = remote.accept(homeKey,(_,snapshot)=>snapshot,{relay:true})
+    const pending = await other.remoteHandler(desktop,homeKey)(other.empty)
+    assert.equal(await other.lookup(pending,'head'),initial)
+    unwatch()
+    assert.equal(await vote(other,'approve',candidate),candidate)
+    await other.rewrite(confirm,undefined,await other.clause({
+      side:await other.symbol('client'),user:await other.text(device.user),client:await other.text(device.client)
+    },other.empty))
+    const routed = await run.expose(homeKey,{relay:true,handlers:new Map([[confirm,remote.remoteHandler(ui,confirm)]])})
+    const stranger = await load({name:join(dir,'visitor'),endpoint:url+'/peer',credentials:()=>web})
+    try {
+      await stranger.connected()
+      await assert.rejects(stranger.remoteHandler(desktop,routed.port)(stranger.empty),/unavailable/)
+    } finally { await stranger.close() }
+    const launch = other.remoteHandler(desktop,routed.port)
+    await assert.rejects(launch(approved),/unavailable/)
+    let accepted = false, asked = 0
+    const cancel = other.accept(confirm,async question=>{
+      asked++
+      assert.equal(await other.lookup(question,'action'),run.action)
+      assert.equal(await other.lookup(await other.lookup(question,'actor'),'client'),await other.text(laptop.client))
+      return accepted ? unit : undefined
+    },{relay:true})
+    await assert.rejects(launch(approved),/unavailable/)
+    assert.equal(asked,1)
+    assert.equal(run.child,undefined)
+    accepted=true
+    const relayed = await launch(approved)
+    await exited(run.child)
+    assert.equal(await other.readText(relayed),String(run.child.pid))
+    assert.equal(asked,2)
+    assert.equal(await readFile(join(dir,'marker'),'utf8'),'ran\nran\nran\nran\n')
+    cancel()
+    group.close()
+    await remote.close()
+    remote = await openProject(checkout)
+    const resumed = await remote.mount(homeKey,policy)
+    let saved
+    await remote.depend(homeKey,v=>{saved=v.root})
+    assert.equal(await remote.lookup(saved,'head'),candidate)
+    resumed.close()
+    console.log('Passed direct browser confirmation, home enrollment and restart')
+    console.log('Passed local registration, relayed device voting, remote IO<Unit> and relayed execution')
+    console.log('Passed Chrome isolation, home consensus, scoped confirmation and concurrent one-use launch')
+  } finally {
+    clearTimeout(timeout)
+    if (chrome?.pid && chrome.exitCode===null && !chrome.signalCode) {
+      const exit = once(chrome,'exit')
+      chrome.kill()
+      await exit
+    }
+    offer?.revoke()
+    await other?.close()
+    await remote?.close()
+    await host.close()
+    http.closeAllConnections()
+    http.close()
+    await rm(dir,{recursive:true,force:true,maxRetries:3})
+  }
+  process.exit(0)
+}
 // Artificial identities allow cyclic and virtual inputs in the evaluator tests.
 function memoryStore() {
   const nodes = new Map(), ids = new Map()
@@ -120,6 +615,20 @@ await assert.rejects(call('custom',u,{scope}),/No handler in scope/)
 assert.equal(await call('custom',u,{scope,handlers:new Map([[cap,async input=>input]])}),u)
 await assert.rejects(call('custom',u,{scope}),/No handler in scope/)
 assert.equal(await call('eval',{scope:z,term:z}),undefined)
+{
+  const scope = await lookup(stdlib,'confirm')
+  const io = {scope:await lookup(stdlib,'io')}
+  const unit = await lookup(await lookup(stdlib,'data'),'unit')
+  const result = await symbol('unit'), operation = await symbol('confirm')
+  const key = await call('handler',{operation,result},io)
+  assert.equal(key,await lookup(scope,'handler'))
+  assert.equal(await call('type',{result},io),await lookup(scope,'type'))
+  const run = reply=>call('run',right,{scope,handlers:new Map([[key,()=>reply]])})
+  await assert.rejects(call('run',right,{scope}),/No handler/)
+  assert.equal(await run(undefined),undefined)
+  assert.equal(await run(right),undefined)
+  assert.equal(await run(unit),unit)
+}
 console.log('Passed scoped graph aliases, callable exports and handler isolation')
 {
   const imports = await lookup(stdlib,'imports')
@@ -354,6 +863,40 @@ const within = async name => ({scope:await lookup(stdlib,name)})
   assert.equal(await decide(updated),input)
   console.log('Passed group policy replacement with the same voting program')
 }
+{
+  const scope = await lookup(stdlib,'home')
+  const user = await symbol('owner'), term = await symbol('home')
+  const member = client=>call('member',{user,client},{scope})
+  const a = await member(u), b = await member(z), c = await member(await index(2))
+  const yes = await symbol('approve')
+  const actor = await named({user,client:u,session:z})
+  const head = await call('commit',{state:z})
+  const proposal = await call('enroll',{head,member:c},{scope})
+  const candidate = await call('commit',{state:await lookup(proposal,'state'),previous:head,author:actor},
+    {scope:await lookup(stdlib,'reference')})
+  const snapshot = await named({members:store.make([[yes,a],[yes,b]]),head,requests:store.make([[z,candidate]])})
+  const decide = async (program,role)=>{
+    const fn = await lookup(await lookup(program,'ports'),role)
+    const effects = await Array.fromAsync(graph.evaluate(fn,{term,input:candidate,actor,snapshot,scope:z,program}))
+    assert.equal(effects.length,1)
+    return lookup(effects[0],'receipt')
+  }
+  assert.equal(await decide(scope,'approve'),head)
+  const decision = await lookup(scope,'anyApproval')
+  const changed = await call('withDecision',{program:scope,decision},{scope})
+  assert.equal(await decide(changed,'approve'),candidate)
+  assert.equal(await decide(changed,'refuse'),head)
+  for (const k of [1,2,3]) {
+    const rule = await call('quorum',{threshold:await index(k)},{scope})
+    for (const n of [0,1,2,3]) {
+      const voters = [a,b,c].map((member,i)=>[i<n ? yes : z,member])
+      const args = {candidate,previous:head,head,votes:store.make(voters)}
+      assert.deepEqual(await Array.fromAsync(evaluate(rule,args)),n>=k ? [candidate] : [])
+      assert.deepEqual(await Array.fromAsync(evaluate(rule,{...args,previous:z})),[])
+    }
+  }
+  console.log('Passed home enrollment and graph-selected voting rules')
+}
 const nat = await within('nat'), list = await within('list')
 const zero = await lookup(nat.scope,'zero')
 assert.equal(zero,z)
@@ -365,6 +908,84 @@ const bitsOf = async n => {
 }
 const integer = await within('int')
 const signed = async n => record(await bitsOf(n),n<0 ? u : z)
+{
+  const io = await within('io'), data = await within('data')
+  const type = async name=>lookup((await within(name)).scope,'type')
+  const wrap = (name,value)=>call(name,{value},data)
+  const check = (result,value)=>call('check',{result,value},io)
+  const bool = await type('bool'), natType = await type('nat')
+  const no = await wrap('bool',z), yes = await wrap('bool',u)
+  const count = await wrap('nat',await bitsOf(1000000))
+  const operation = await symbol('prompt'), request = await named({label:await symbol('Continue?')})
+  const key = await call('handler',{operation,result:bool},io)
+  const ask = handlers=>call('run',{operation,result:bool,request},{...io,handlers})
+  await assert.rejects(ask(),/No handler/)
+  for (const reply of [yes,no,undefined,count]) {
+    let calls = 0
+    assert.equal(await ask(new Map([[key,input=>{
+      calls++
+      assert.equal(input,request)
+      return reply
+    }]])),reply===count ? undefined : reply)
+    assert.equal(calls,1)
+  }
+  // The UI supplies the effect. The rendering relation chooses which one.
+  const dialog = await symbol('yesNo')
+  const renderers = store.make([[await capability(dialog),bool]])
+  const prompt = show=>ask(new Map([[key,question=>call('render',{
+    result:bool,request:question,renderers
+  },{...io,handlers:new Map([[dialog,show]])})]]))
+  assert.equal(await prompt(async form=>{
+    assert.equal(await lookup(form,'request'),request)
+    return no
+  }),no)
+  assert.equal(await prompt(()=>undefined),undefined)
+  const notify = await symbol('notify'), result = await type('unit')
+  const notice = await call('handler',{operation:notify,result},io)
+  const unit = await lookup(data.scope,'unit')
+  assert.equal(await call('run',{operation:notify,result,request},
+    {...io,handlers:new Map([[notice,()=>unit]])}),unit)
+  assert.equal(await check(natType,count),count)
+  const negative = await wrap('int',await signed(-15))
+  assert.equal(await check(await type('int'),negative),negative)
+  const text = await wrap('string',await symbol('Δ'))
+  assert.equal(await check(await type('string'),text),text)
+  assert.equal(await check(await type('string'),await wrap('string',await record(z))),undefined)
+  const many = await call('list',{element:bool},io)
+  const choices = await wrap('list',await record(no,no,yes)), none = await wrap('list',z)
+  const nested = await wrap('list',await record(choices,none,choices))
+  assert.equal(await check(await call('list',{element:many},io),nested),nested)
+  assert.equal(await check(many,await wrap('list',await record(no,count))),undefined)
+  const both = await call('product',{first:bool,second:natType},io)
+  const fields = await call('pair',{first:no,second:count},await within('product'))
+  const pair = await wrap('product',fields)
+  assert.equal(await check(both,pair),pair)
+  const conditional = await call('sigma',{first:bool,cases:store.make([[natType,no],[bool,yes]])},io)
+  const dependent = await wrap('sigma',fields)
+  assert.equal(await check(conditional,dependent),dependent)
+  const either = await call('sum',{left:bool,right:natType},io)
+  for (const [side,value] of [['left',no],['right',count]]) {
+    const answer = await wrap('sum',await call(side,{value},await within('sum')))
+    assert.equal(await check(either,answer),answer)
+  }
+  const options = await call('choice',{options:store.make([[yes,yes],[no,no]])},io)
+  const selected = await wrap('choice',no)
+  assert.equal(await check(options,selected),selected)
+  assert.equal(await check(options,await wrap('choice',count)),undefined)
+  // A particular list type can override the generic list renderer.
+  const add = await symbol('add item'), toggle = await symbol('toggle all')
+  const generic = [await capability(add),await type('list')]
+  const special = [await capability(toggle),many]
+  const render = (...rows)=>call('render',{result:many,request,renderers:store.make(rows)},
+    {...io,handlers:new Map([[add,()=>none],[toggle,async form=>{
+      assert.equal(await lookup(form,'result'),many)
+      assert.equal(await lookup(form,'request'),request)
+      return choices
+    }]])})
+  assert.equal(await render(generic),none)
+  assert.equal(await render(generic,special),choices)
+  console.log('Passed typed IO, cancellation, nested forms and graph-selected renderers')
+}
 {
   const data = await within('data')
   const raw = await record(u,z,u)
@@ -399,6 +1020,10 @@ const signed = async n => record(await bitsOf(n),n<0 ? u : z)
   assert.equal(await call('concat',await record(long,await symbol('Δ')),list),
     await page(long,await symbol('Δ')))
   const str = value=>call('string',{value},data)
+  const pagedText = await str(await page(long,await symbol('Δ')))
+  const io = await within('io'), result = await lookup(string.scope,'type')
+  assert.equal(await call('check',{result,value:pagedText},io),pagedText)
+  assert.equal(await call('check',{result:await call('list',{element:result},io),value:packed},io),packed)
   const pattern = await str(await symbol('{{'))
   const match = await lookup(string.scope,'matchPair')
   const split = await str(await page(await symbol('a'.repeat(width-1)+'{'),await symbol('{{')))
