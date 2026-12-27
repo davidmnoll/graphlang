@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
+node tests/test_wasm.mjs --parallel
 node tests/test_wasm.mjs
 "${WASMTIME_PYTHON:-python3}" - <<'PY'
 import configparser, os, shutil, subprocess, tempfile, time
@@ -13,7 +14,31 @@ with tempfile.TemporaryDirectory() as cwd:
     # Exercise the native library directly, including when no peer or JS host exists.
     probe = tmp/'Imports.lean'
     probe.write_text('''import Graphlang
-open Graphlang Fos.Core.Finite
+open Graphlang Fos.Core.Finite Mesh.Canon
+local instance : Ord FNode := ⟨cmp⟩
+def checkSearch : IO Unit := do
+  let a : Stdlib.Access Id FNode (List (Nat × FNode × FNode)) := {
+    openRows := fun n key => (enumRows 0 (fRows n)).filter fun (_,_,k) => key.all (· == k)
+    next := fun cur => match cur with | [] => none | h :: t => some (h,t)
+    make := fun rows => canon (ofFRows rows)
+    hit := Stdlib.Access.lookup }
+  let grammar := ofFRows ([fZero,fOne,scopeKey,scopeNode fZero,scopeNode fOne].map (fZero,·))
+  let program := FNode.row grammar fZero
+  let rows := [(fZero,fZero),(fOne,fZero),(fZero,fOne),(fOne,fOne)]
+  let nodes := (rows.foldl (fun prev p => prev ++ prev.map (p :: ·)) [[]]).map (canon ∘ ofFRows)
+  let mut total := 0
+  for e in nodes do
+    for x in nodes do
+      let actual : List TraceOut := a.search id program e x
+        (fun w next => w :: next ()) (fun _ => []) (fun _ => [])
+      let mut expected := stepResults e x
+      for w in actual do
+        unless expected.contains w do throw (IO.userError "unexpected derivation")
+        expected := expected.erase w
+      unless expected.isEmpty do throw (IO.userError "lost derivation")
+      total := total + actual.length
+  IO.println s!"Passed {nodes.length ^ 2} five-rule comparisons ({total} derivations with hit traces)"
+
 def checkInputs (s : Store) (lib : Nat) : IO Unit := do
   let tx ← Wasm.resolve s.access s.put lib "transaction"
   let strings ← Wasm.resolve s.access s.put lib "string"
@@ -88,6 +113,7 @@ def main (args : List String) : IO Unit := do
   let src := Store.directory path true
   let dest := Store.directory (root / "dmn") true
   let some lib ← installStdlib dest.putRows | throw (IO.userError "bad library")
+  checkSearch
   checkInputs dest lib
   let catalog ← dest.putRows [(← dest.symbol path.toString, ← dest.symbol "scl")]
   let live ← dest.importNode lib "scl" (.inl "section")
@@ -220,7 +246,10 @@ def main (args : List String) : IO Unit := do
     flags = [f'--load-dynlib={libs}/libgraphlang_{stem}.{suffix}' for stem in ('io','Graphlang')]
     subprocess.run(['lake','env','lean',*flags,'--run',probe,tmp],cwd='../formal',check=True)
     store = tmp/'.graphlang'
-    cli = subprocess.Popen([exe],cwd=cwd,text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+    deviceKey = tmp/'test-device.pem'
+    subprocess.run(['openssl','genpkey','-algorithm','Ed25519','-out',deviceKey],check=True)
+    cli = subprocess.Popen([exe],cwd=cwd,text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+        env={**os.environ,'GRAPHLANG_DEVICE_KEY':str(deviceKey)})
     def raw(*args):
         print(*args,file=cli.stdin,flush=True)
         out = []
@@ -304,6 +333,64 @@ def main (args : List String) : IO Unit := do
     assert at(single('run',scoped('reference','details',v3)),0)==details
     assert run('publishVersion',branchKey,details)==[]
     assert single('head',branchKey)==v3
+    # The CLI and JS open the same journal. Verify the native ballot in
+    # WebCrypto, then replay it on an independent WASM replica.
+    term = symbol('native-team')
+    def group(op,node=z): return single('group',term,op,node)
+    author = group('author')
+    member = named(user=alice,client=bob)
+    assert group('create',named(member=member,author=author,state=z)) == term
+    snap = group('read')
+    proposal = named(root=single('resolve',snap,'root'),head=single('resolve',snap,'head'),state=alice)
+    change = group('propose',proposal)
+    assert raw('group',term,'propose',proposal)[0].startswith('error')
+    [(envelope,candidate)] = rows(group('evidence'))
+    assert change == candidate
+    subprocess.run(['node','--input-type=module','-',store,tmp/'independent',term,snap,envelope,alice,deviceKey],
+      input='''import {load} from './dist/graphlang-wasm.mjs'
+import assert from 'node:assert/strict'
+import {readFile} from 'node:fs/promises'
+import {createPrivateKey,createPublicKey} from 'node:crypto'
+const [path,other,id,snapshot,envelope,state,pem] = process.argv.slice(2)
+const a = await load({name:path}), b = await load({name:other})
+try {
+  const replica = await b.lookup(await b.lookup(b.stdlib,'group'),'replica')
+  const {verify} = await b.signatures()
+  const root = await a.lookup(snapshot,'root')
+  const here = await a.lookup(snapshot,'here')
+  await b.adopt(a,id)
+  const board = await b.mount(id,replica,{root:await b.adopt(a,root),here:await b.adopt(a,here)},{handlers:verify})
+  await board.local('record',await b.adopt(a,envelope))
+  const heads = []
+  for (const g of [a,b]) await g.depend(id,async v=>{heads.push(await g.lookup(v.root,'head'))})
+  assert.equal(heads.length,2)
+  assert.equal(heads[0],heads[1])
+  assert.equal((await b.call('state',heads[1])).cid,state)
+  board.close()
+  const sk = createPrivateKey(await readFile(pem))
+  const key = {
+    privateKey:await crypto.subtle.importKey('pkcs8',sk.export({format:'der',type:'pkcs8'}),'Ed25519',false,['sign']),
+    publicKey:await crypto.subtle.importKey('spki',createPublicKey(sk).export({format:'der',type:'spki'}),'Ed25519',true,['verify'])
+  }
+  const team = await a.group(id,{key})
+  const fresh = await crypto.subtle.generateKey('Ed25519',false,['sign','verify'])
+  const {author} = await b.signatures(fresh)
+  const member = await b.named({user:state,client:b.empty})
+  await (await team.read()).invite({member:await a.adopt(b,member),author:await a.adopt(b,author),via:here})
+  const peer = await load({name:other+'-joined'})
+  try {
+    await peer.adopt(a,id)
+    const initial = {root:await peer.adopt(a,(await team.read()).root),here:await peer.adopt(b,member)}
+    const joined = await peer.group(id,{key:fresh,initial})
+    await (await joined.read()).propose(peer.empty)
+    joined.close()
+  } finally { await peer.close(); team.close() }
+} finally { await a.close(); await b.close() }
+''',text=True,check=True)
+    synced = group('sync',tmp/'independent-joined')
+    assert result('state',single('resolve',synced,'head'))==z
+    assert group('sync',tmp/'independent-joined')==synced
+    print('Passed native signing, stale proposal rejection and WASM replay on an independent replica',flush=True)
     committee=symbol('committee')
     group_start=scoped('group','start',named(term=committee,scope=z,input=named(head=v3,members=record(alice,bob))))
     assert single('resolve',at(single('run',group_start),0),'receipt')==committee
@@ -373,12 +460,28 @@ def main (args : List String) : IO Unit := do
     judgment=named(scope=u,term=z)
     proofs=run('query',lib,'eval',judgment)
     assert len(proofs)==2 and proofs==[at(event,0) for event in run('run',app('eval',judgment))]
+    # Concurrent streams preserve each proof order and isolate failure.
+    streams={'@proofs':[], '@level':[], '@bad':[]}
+    for label,op,arg in [('@proofs','eval',judgment),('@level','rows',siblings),('@bad','unknown',z)]:
+        print(label,'query',lib,op,arg,file=cli.stdin,flush=True)
+    pending=set(streams)
+    while pending:
+        label,value=cli.stdout.readline().strip().split(' ',1)
+        assert label in pending
+        if value=='.': pending.remove(label)
+        else: streams[label].append(value)
+    assert streams['@proofs']==proofs and streams['@level']==level
+    assert streams['@bad'][0].startswith('error ')
     assert 'unresolved' in raw('query',lib,'merge',named(base=z,local=u,incoming=root))[0]
     # A live process observes schedule changes while still serving requests.
     schedule,source,log=map(symbol,('cron','source','cron.log'))
     value=single('resolve',lib,'value')
     evaluate=single('resolve',lib,'eval')
     cont=named(answer=make((z,value)))
+    wait=pair(cont,app('eval',judgment))
+    assert run('query',lib,'stream',record(wait))==[result('value',p) for p in proofs]
+    assert run('query',lib,'resume',named(scope=cont,term=symbol('answer'),payload=proofs[0]))==[pair(z,pair(proofs[0],value))]
+    assert not run('query',lib,'resume',named(scope=cont,term=symbol('done'),payload=proofs[0]))
     job=named(query=evaluate,source=source,continuation=cont)
     assert single('publish',source,'-',judgment)=='+'
     def watch(kind,after=None):
@@ -703,11 +806,14 @@ def main (args : List String) : IO Unit := do
             while True:
                 op,*args=call(ticket+data).split()
                 if op=='done': return results
-                if op=='open':
-                    h,*key=args
-                    data=str(len(cursors))
-                    cursors[data]=cursor(h,key)
-                elif op=='next': data=next(cursors[args[0]],'-')
+                if op in ('open','next'):
+                    if op=='open':
+                        h,*key=args
+                        token=str(len(cursors))
+                        cursors[token]=cursor(h,key)
+                    else: token=args[0]
+                    row=next(cursors[token],None)
+                    data=f'{token} {row}' if row else '-'
                 elif op in ('make','constant'): data=single('make',*args)
                 elif op=='sha256':
                     data=sha256(b'' if args[0]=='-' else bytes.fromhex(args[0])).hexdigest()
@@ -722,7 +828,8 @@ def main (args : List String) : IO Unit := do
                     data='+'
                 else: raise AssertionError((op,args))
         [built]=reactor(f'store block {z} {u} {u} {z} {u} {z}')
-        assert built==[root,blockBytes(root).hex()]
+        assert built[:2]==[root,blockBytes(root).hex()]
+        assert [[(z,u),(u,z),(u,z)][int(i)] for i in built[2:]]==rows(root)
         with io.BytesIO(blockBytes(wide)) as block:
             selected=reactor(f'store range {wide} {len(original)} {number(keys[-1])} {number(keys[-1])+1}',block=block)
         assert {(v,k) for i,v,k in selected}=={(u,keys[-1]),(z,keys[-1])}

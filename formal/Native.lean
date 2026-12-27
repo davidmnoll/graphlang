@@ -14,20 +14,27 @@ private def bounds (p : String) : IO (Nat × Nat) := do
   let scale := 16^(64-p.length)
   return (n*scale,(n+1)*scale)
 
-private def request (s : Store) (line : String) (out : IO.FS.Stream) : IO Unit := do
+private def cancellable (s : Store) : Store :=
+  -- Even a search producing no answers must release the process at EOF.
+  { s with range := fun root lo hi => do
+    let next ← s.range root lo hi
+    return do
+      if ← IO.checkCanceled then throw (IO.userError "query cancelled")
+      next }
+
+private def request (s : Store) (library : IO Nat) (line : String) (emit : String → IO Unit) : IO Unit := do
   let address := s.resolveAddress
-  let send := fun (v : Nat) => out.putStrLn (Store.cid v) *> out.flush
+  let send := fun (v : Nat) => emit (Store.cid v)
   let scan := fun h lo hi => do
     let next ← s.range h lo hi
-    while let some (_,l,r) ← next do out.putStrLn s!"{Store.cid l} {Store.cid r}"
+    while let some (_,l,r) ← next do emit s!"{Store.cid l} {Store.cid r}"
   let resolve := fun h name => do Wasm.resolve s.access s.put (← address h) name
   match line.splitOn " " with
   | ["version",h] =>
     let some (v,_) := Store.parseCid? h | throw (IO.userError "invalid address")
-    out.putStrLn v
+    emit v
   | ["stdlib"] =>
-    let some root ← installStdlib s.putRows | throw (IO.userError "invalid stdlib")
-    send root
+    send (← library)
   | "symbol" :: words => send (← symbol s.access s.put (String.intercalate " " words))
   | "put" :: pack =>
     let some n ← unpack s.putRows ((String.intercalate " " pack).replace ";" "\n")
@@ -41,7 +48,7 @@ private def request (s : Store) (line : String) (out : IO.FS.Stream) : IO Unit :
       rest := tail
     unless rest.isEmpty do throw (IO.userError "incomplete pair")
     send (← s.putRows rows)
-  | ["get",h] => out.putStrLn ((← s.exportRows (← address h)).replace "\n" ";")
+  | ["get",h] => emit ((← s.exportRows (← address h)).replace "\n" ";")
   | ["rows",h] => scan (← address h) 0 (2^256)
   | ["prefix",h,p] =>
     let (lo,hi) ← bounds p
@@ -55,14 +62,25 @@ private def request (s : Store) (line : String) (out : IO.FS.Stream) : IO Unit :
   | ["query",h,name,input] =>
     discard <| Wasm.query s.access s.put (← address h) name (← address input)
       (fun answer => do send answer; return true)
+  | ["group",term,"sync",path] =>
+    let lib ← library
+    let peer ← (Store.directory path).scratch
+    let some remote ← installStdlib peer.putRows | throw (IO.userError "invalid peer stdlib")
+    let dest ← s.deviceGroup lib (← address term)
+    send (← dest.syncFrom (← peer.deviceGroup remote (← address term)))
+  | ["group",term,operation,input] =>
+    let lib ← library
+    let device ← s.deviceGroup lib (← address term) ((← IO.getEnv "GRAPHLANG_DEVICE_KEY").map System.FilePath.mk)
+    if operation == "author" then send device.author
+    else send (← device.call operation (← address input))
   | ["head",h] =>
     if let some root ← s.head (← address h) then send root
   | ["publishVersion",k,h] =>
-    let some lib ← installStdlib s.putRows | throw (IO.userError "invalid stdlib")
+    let lib ← library
     if let some v ← publishVersion s.access s.put lib (← address h) (s.compareExchange (← address k)) then send v
   | ["publish",k,old,h] =>
     let expected ← if old == "-" then pure none else some <$> address old
-    out.putStrLn (if ← s.compareExchange (← address k) expected (← address h) then "+" else "-")
+    emit (if ← s.compareExchange (← address k) expected (← address h) then "+" else "-")
   | [op,h] =>
     unless op == "run" || op == "first" do throw (IO.userError "unknown operation")
     discard (serve s.access s.put (← address h) (fun v => do send v; return op == "run")
@@ -73,12 +91,6 @@ private def request (s : Store) (line : String) (out : IO.FS.Stream) : IO Unit :
     columns and literal keys denote themselves. Projecting a column onto
     a task yields (occurrence, task), shared by all polling processes. -/
 private def cron (s : Store) : IO Unit := do
-  -- Even a search producing no answers must release the process at EOF.
-  let s := { s with range := fun root lo hi => do
-    let next ← s.range root lo hi
-    return do
-      if ← IO.checkCanceled then throw (IO.userError "scheduler stopped")
-      next }
   let sym := symbol s.access s.put
   let key := symbol { s.access with make := s.addressRows } s.address
   let branch ← key "cron"
@@ -168,6 +180,9 @@ private def cron (s : Store) : IO Unit := do
         for (cursor,frame) in added do
           if cursor == emptyNode then discard <| wake.trySend (some (lib,cursor,frame))
         return true
+  -- Only immutable applications enter this table. Wake followers on each
+  -- new prefix, so even an infinite producer can share its first proof.
+  let producing ← Std.Mutex.new (∅ : Std.HashMap Nat (IO.Promise Unit))
   let step := fun lib checkpoint frame => do
     let (wait,_) ← split frame
     let (continuation,request) ← split wait
@@ -178,18 +193,14 @@ private def cron (s : Store) : IO Unit := do
       let after ← if more then pair payload before else pure before
       let tag ← sym port
       let targets ← IO.mkRef []
-      discard <| Wasm.query s.access s.put lib "route"
-        (← named [("scope",continuation),("term",tag)]) fun listener => do
+      discard <| Wasm.query s.access s.put lib "resume"
+        (← named [("scope",continuation),("term",tag),("payload",payload)]) fun listener => do
           targets.modify (listener :: ·)
           return true
       let listeners := (← targets.get).reverse
       let take := if more || !listeners.isEmpty then debit else none
       let mut add := if more && take.isNone then [(after,frame)] else []
-      -- A port contains (next continuation, callable) rows. Bind this
-      -- message as the argument and publish the resulting waits together.
-      for template in listeners do
-        let (next,program) ← split template
-        let suspended ← pair next (← pair payload program)
+      for suspended in listeners do
         let origin ← pair frame (← pair tag after)
         add := (emptyNode,← pair suspended origin) :: add
       let fields := [("process",frame),(port,payload)] ++ reuse.toList.map (fun v => ("reuse",v))
@@ -200,40 +211,68 @@ private def cron (s : Store) : IO Unit := do
     -- Each immutable application and answer prefix identifies one pure
     -- step. Replaying a step still goes through the same admission CAS.
     let memoKey := fun prefixNode => named [("application",request),("prefix",prefixNode)]
+    let notify : Bool → IO Unit := fun more => producing.atomically do
+      let some ready := (← get)[request]? | return
+      if more then
+        let next ← IO.Promise.new
+        modify (·.insert request next)
+      else modify (·.erase request)
+      ready.resolve ()
     let remember := fun result => do
       let k ← memoKey (← cursor.get)
       unless ← s.compareExchange k none result do
         unless (← s.head k) == some result do throw (IO.userError "inconsistent rewrite")
+      notify true
     repeat
       let before ← cursor.get
       let k ← memoKey before
-      let some result ← s.head k | break
+      let other ← producing.atomically do return (← get)[request]?
+      let some result ← s.head k | do
+        if let some ready := other then
+          if ready.result?.get.isNone then throw (IO.userError "lost producer")
+          continue
+        let acquired ← producing.atomically do
+          if (← get).contains request then return false
+          let ready ← IO.Promise.new
+          modify (·.insert request ready)
+          return true
+        unless acquired do continue
+        -- A previous producer may have finished between lookup and claim.
+        try
+          if (← s.head k).isNone then break
+        catch err =>
+          notify false
+          throw err
+        notify false
+        continue
       if result == emptyNode then
         discard <| push "done" before false (some k)
         return
       let (answer,prior) ← split result
       unless prior == before do throw (IO.userError "invalid rewrite prefix")
       unless ← push "answer" answer true (some k) do return
-    let resume ← cursor.get
-    let replay ← IO.mkRef (resume != emptyNode)
-    cursor.set emptyNode
-    let complete ← try
-      invoke s.access s.put request fun answer => do
-        if ← replay.get then
-          let prefixNode ← pair answer (← cursor.get)
-          cursor.set prefixNode
-          replay.set (prefixNode != resume)
-          return true
-        remember (← pair answer (← cursor.get))
-        push "answer" answer true none
-    catch err =>
-      if (← IO.checkCanceled) || (← replay.get) then throw err
-      discard <| push "error" (← sym err.toString) false none
-      return
-    if ← replay.get then throw (IO.userError "changed rewrite prefix")
-    if complete then
-      remember emptyNode
-      discard <| push "done" (← cursor.get) false none
+    try
+      let resume ← cursor.get
+      let replay ← IO.mkRef (resume != emptyNode)
+      cursor.set emptyNode
+      let complete ← try
+        invoke s.access s.put request fun answer => do
+          if ← replay.get then
+            let prefixNode ← pair answer (← cursor.get)
+            cursor.set prefixNode
+            replay.set (prefixNode != resume)
+            return true
+          remember (← pair answer (← cursor.get))
+          push "answer" answer true none
+      catch err =>
+        if (← IO.checkCanceled) || (← replay.get) then throw err
+        discard <| push "error" (← sym err.toString) false none
+        return
+      if ← replay.get then throw (IO.userError "changed rewrite prefix")
+      if complete then
+        remember emptyNode
+        discard <| push "done" (← cursor.get) false none
+    finally notify false
   -- Recover before starting the blocking receiver. EOF can cancel a store
   -- read here, and there must be no live receiver left waiting on failure.
   try
@@ -316,16 +355,45 @@ private def cron (s : Store) : IO Unit := do
   IO.ofExcept dispatcher.get
 
 private def serveStore (store : Store) (schedule : Bool) : IO Unit := do
+  let store := cancellable store
+  let installed ← IO.mkRef none
+  let library : IO Nat := do
+    if let some lib ← installed.get then return lib
+    let some lib ← installStdlib store.putRows | throw (IO.userError "invalid stdlib")
+    installed.set (some lib)
+    return lib
   let worker ← if schedule then some <$> IO.asTask (cron store) .dedicated else pure none
   let input ← IO.getStdin
   let out ← IO.getStdout
+  let output ← Std.Mutex.new ()
+  let write : String → IO Unit := fun msg => output.atomically do
+    out.putStrLn msg
+    out.flush
+  let run := fun (tag line : String) => do
+    let emit := fun msg => write (tag ++ msg)
+    try request store library line emit
+    catch e => emit ("error " ++ e.toString.replace "\n" " ")
+    emit "."
+  -- A tag multiplexes independent streams. Mutations retain stdin order.
+  let mut jobs : List (String × Task (Except IO.Error Unit)) := []
   repeat
     let line ← input.getLine
     if line.isEmpty then break
-    try request store line.trimAscii.toString out
-    catch e => out.putStrLn ("error " ++ e.toString.replace "\n" " ")
-    out.putStrLn "."
-    out.flush
+    let command := line.trimAscii.toString
+    if command.startsWith "@" then
+      let tag := (command.takeWhile (· != ' ')).toString
+      let body := (command.drop (tag.length + 1)).toString
+      jobs ← jobs.filterM fun (_,t) => do return !(← IO.hasFinished t)
+      if body == "cancel" then
+        if let some t := jobs.lookup tag then IO.cancel t
+      else if jobs.any (·.1 == tag) then
+        write ("error duplicate active query tag " ++ tag)
+      else if body.startsWith "query " || body.startsWith "run " || body.startsWith "first " then
+        jobs := (tag,← IO.asTask (run (tag ++ " ") body)) :: jobs
+      else
+        run (tag ++ " ") ""
+    else run "" command
+  for (_,t) in jobs do IO.ofExcept t.get
   if let some task := worker then
     IO.cancel task
     IO.ofExcept task.get

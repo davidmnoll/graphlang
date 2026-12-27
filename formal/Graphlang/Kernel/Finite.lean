@@ -833,7 +833,7 @@ private theorem mem_enumRows_iff (idx : Nat) (xs : List (FNode × FNode)) (i : N
 
 /-- The same derivation code can be collected or consumed on demand.
     The second alternative stays suspended until the first is exhausted. -/
-structure Search (α : Type) (N : Type := FNode) where
+structure Search (α : Type u) (N : Type := FNode) where
   zero : N
   boundary : N
   slot : Bool → N → (Option (Nat × N) → α) → α
@@ -849,9 +849,9 @@ def collect : Search (List TraceOut) :=
     fun xs x i f => xs.map (fun (n,evs) => (ofFRows ((fRows x).set i (f n)),evs)),
     id, fun x _ f => (enumRows 0 (fRows x)).flatMap f, fun a b => a ++ b (), fun xs f => xs.flatMap f, fun xs f => xs.map f⟩
 
-abbrev Pull (β : Type) (N : Type := FNode) := (Trace N → (Unit → β) → β) → (Unit → β) → β
+abbrev Pull (β : Type u) (N : Type := FNode) := (Trace N → (Unit → β) → β) → (Unit → β) → β
 
-def pullWith {N β : Type} (zero boundary : N)
+def pullWith {N : Type} {β : Type u} (zero boundary : N)
     (scan : N → Option (N × N) → ((Nat × N × N) → Pull β N) → Pull β N)
     (decode : Bool → N → (Option (Nat × N) → β) → β)
     (make : N → Nat → N × N → (N → β) → β) : Search (Pull β N) N where
@@ -870,7 +870,7 @@ def pull (β : Type) : Search (Pull β) :=
     (fun n _ f yield done => (enumRows 0 (fRows n)).foldr (fun x rest _ => f x yield rest) done ())
     (fun _ n k => k (decodeVarSlot n)) (fun n i r k => k (ofFRows ((fRows n).set i r)))
 
-variable {α : Type}
+variable {α : Type u}
 
 section
 variable {N : Type} [BEq N]
@@ -888,7 +888,7 @@ def Search.direct (ops : Search α N) (_pfx : FScopePath) (stack : List FScopePa
       if identity && l == ops.zero && r == ops.zero then [(x, [])] else []
     ops.emit (hits ++ ids)
 
-abbrev Visit (α : Type) (N : Type := FNode) := FScopePath → List FScopePath → N → N → α
+abbrev Visit (α : Type u) (N : Type := FNode) := FScopePath → List FScopePath → N → N → α
 
 def Search.chain (ops : Search α N) (subEval : Visit α N)
     (pfx : FScopePath) (stack : List FScopePath) (env x : N) : α :=

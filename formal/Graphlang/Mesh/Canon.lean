@@ -227,6 +227,23 @@ def discharge {N : Type} [DecidableEq N] (checks : List (Nat × N × N))
     (events : List (Hit N)) : Bool :=
   checks.all fun (_,e,t) => checks.contains (countEnvSlot events e t,e,t)
 
+theorem discharge_perm {N : Type} [DecidableEq N] (checks : List (Nat × N × N))
+    {xs ys : List (Hit N)} (h : xs.Perm ys) : discharge checks xs = discharge checks ys := by
+  have counts : ∀ e t, countEnvSlot xs e t = countEnvSlot ys e t :=
+    fun e t => (h.filter (fun (ev : Hit N) => ev.env == e && ev.slot == t)).length_eq
+  simp only [discharge, counts]
+
+/-- Commuting independent steps preserves both shared choices and linear usage. -/
+theorem schedule_admission (pfx : FScopePath) (stack : List FScopePath)
+    {env a b : FNode} {x y : FReach env a b} (h : FTraceEq x y)
+    (checks : List (Nat × FNode × FNode)) :
+    let admit := fun events => checkCoherent events && discharge checks events
+    admit (freachEvents pfx stack x) = admit (freachEvents pfx stack y) := by
+  have perm := List.perm_iff_count.mpr (ftraceEq_preserves_evCount pfx stack h)
+  apply Bool.eq_iff_iff.mpr
+  simp only [Bool.and_eq_true, checkCoherent_iff, IsCoherent, perm.mem_iff,
+    discharge_perm checks perm]
+
 theorem discharge_exact {N : Type} [DecidableEq N] (env slot : N) (n : Nat)
     (events : List (Hit N)) :
     discharge [(n,env,slot)] events = true ↔ countEnvSlot events env slot = n := by
@@ -423,12 +440,100 @@ partial def scan {β : Type} [Nonempty β] (s : Access m α σ) (cur : σ)
   let some (row,tail) ← s.next cur | return ← done ()
   visit row (fun _ => s.scan tail visit done)
 
+/-- The FIFO holds suspended premises, never their results. Each sibling
+    can still produce an answer before the next cursor position is read. -/
+private inductive Work (m : Type → Type) (α : Type) : Type 1 where
+  | read {γ : Type} (action : m γ) (resume : γ → Work m α)
+  | later (child rest : Unit → Work m α)
+  | answer (value : Trace α) (rest : Unit → Work m α)
+  | error (msg : String)
+  | end
+
+private instance : Nonempty (Work m α) := ⟨.end⟩
+
+private partial def scheduleRows (s : Access m α σ) (cur : σ)
+    (visit : (Nat × α × α) → (Unit → Work m α) → Work m α)
+    (done : Unit → Work m α) : Work m α :=
+  .read (s.next cur) fun
+    | none => done ()
+    | some (row,tail) => visit row fun _ => scheduleRows s tail visit done
+
+private def turn {β : Type} [Nonempty β] (work : Work m α)
+    (front back : List (Unit → Work m α))
+    (resume : Work m α → List (Unit → Work m α) → List (Unit → Work m α) → m β)
+    (yield : Trace α → (Unit → m β) → m β) (done : Unit → m β)
+    (fail : String → m β) : m β :=
+  match work with
+  | .read action k => do resume (k (← action)) front back
+  | .answer value more => yield value (fun _ => resume (more ()) front back)
+  | .later child more => resume (more ()) front (child :: back)
+  | .error msg => fail msg
+  | .end =>
+    match front with
+    | next :: rest => resume (next ()) rest back
+    | [] => match back.reverse with
+      | [] => done ()
+      | next :: rest => resume (next ()) rest []
+
+private partial def drain {β : Type} [Nonempty β] (work : Work m α)
+    (front back : List (Unit → Work m α))
+    (yield : Trace α → (Unit → m β) → m β) (done : Unit → m β)
+    (fail : String → m β) : m β :=
+  turn work front back (fun w f b => drain w f b yield done fail) yield done fail
+
+-- Interpret a finite suspension tree independently of its scheduling.
+private def traces : Work Id α → List (Trace α)
+  | .read a k => traces (k a)
+  | .later child rest => traces (child ()) ++ traces (rest ())
+  | .answer w rest => w :: traces (rest ())
+  | .error _ | .end => []
+
+private def remaining (w : Work Id α) (front back : List (Unit → Work Id α)) :=
+  traces w ++ (front ++ back.reverse).flatMap fun f => traces (f ())
+
+-- The least relation closed under the executable turn. A failed read or
+-- a consumer stopping early cannot certify an exhausted answer stream.
+private abbrev Run (α : Type) :=
+  Work Id α → List (Unit → Work Id α) → List (Unit → Work Id α) → List (Trace α) → Prop
+
+private def finishes (w : Work Id α) (front back : List (Unit → Work Id α))
+    (out : List (Trace α)) : Prop :=
+  ∀ R : Run α, (∀ t f b xs, turn (m := Id) (β := List (Trace α) → Prop) t f b R
+    (fun x more => fun ys => ∃ tail, ys = x :: tail ∧ more () tail)
+    (fun _ ys => ys = []) (fun _ _ => False) xs → R t f b xs) → R w front back out
+
+omit [DecidableEq α] in
+private theorem drain_perm {w : Work Id α} {front back : List (Unit → Work Id α)}
+    {out : List (Trace α)} (run : finishes w front back out) :
+    out.Perm (remaining w front back) := by
+  apply run (fun t f b xs => xs.Perm (remaining t f b))
+  intro t f b xs h
+  cases t with
+  | error => exact False.elim h
+  | read => exact h
+  | answer x next =>
+    obtain ⟨tail,rfl,ih⟩ := h
+    exact List.Perm.cons x ih
+  | later child rest =>
+    apply List.Perm.trans h
+    simp only [remaining, traces, List.reverse_cons, List.flatMap_append,
+      List.flatMap_cons, List.flatMap_nil, List.append_nil, List.append_assoc]
+    rw [← List.append_assoc _ _ (traces (child ())), ← List.append_assoc _ _ (traces (child ()))]
+    exact List.perm_append_comm
+  | «end» =>
+    cases f with
+    | cons => simpa [turn, remaining, traces] using h
+    | nil =>
+      cases eq : b.reverse with
+      | nil => simp [turn, eq] at h; simp [remaining, traces, eq, h]
+      | cons => simpa [turn, remaining, traces, eq] using h
+
 /-- Each row (premises, rule) enables one FOS introduction. Empty premises
     recurse in this grammar. A nonempty child supplies its own rules. -/
-private partial def derive {β : Type} [Nonempty β] (s : Access m α σ)
-    (ops : Search (Pull (m β) (Frame α)) (Frame α))
+private partial def derive (s : Access m α σ)
+    (ops : Search (Pull (Work m α) (Frame α)) (Frame α))
     (one left right : α) (rules : List (α × α)) (p : FScopePath) (st : List FScopePath)
-    (e x : Frame α) : Pull (m β) (Frame α) :=
+    (e x : Frame α) : Pull (Work m α) (Frame α) :=
   if e == ops.zero then ops.emit [] else
   let zero := ops.zero.id
   let hit := !(s.hit rules zero).isEmpty
@@ -436,9 +541,9 @@ private partial def derive {β : Type} [Nonempty β] (s : Access m α σ)
   let direct := if hit || identity then ops.direct p st e x hit identity else ops.emit []
   let descend := fun (key : α) q t a b =>
     (s.hit rules key).foldr (fun child rest =>
-      ops.both (fun send stop => do
-        let next ← if child == zero then pure rules else s.rows child
-        derive s ops one left right next q t a b send stop) fun _ => rest) (ops.emit [])
+      ops.both (fun send stop => .later (fun _ =>
+        .read (if child == zero then pure rules else s.rows child) fun next =>
+          derive s ops one left right next q t a b send (fun _ => .end)) stop) fun _ => rest) (ops.emit [])
   ops.both direct fun _ =>
     let chain := if (s.hit rules ops.boundary.id).isEmpty then ops.emit []
       else ops.chain (descend ops.boundary.id) p st e x
@@ -458,12 +563,13 @@ def search {β : Type} [Nonempty β] [Ord α] (s : Access m α σ) (embed : FNod
   let one ← embed fOne
   let left ← embed (scopeNode fZero)
   let right ← embed (scopeNode fOne)
-  let ops : Search (Pull (m β) (Frame α)) (Frame α) := pullWith (.link zero) (.link boundary)
+  let ops : Search (Pull (Work m α) (Frame α)) (Frame α) := pullWith (.link zero) (.link boundary)
     (fun h keys visit send stop => match h with
       | .edit _ rows => (enumRows 0 rows).foldr (fun x rest _ => visit x send rest) stop ()
       | .link n =>
-        let run := fun key rest => do
-          s.scan (← s.openRows n key) (fun (i,l,r) => visit (i,.link l,.link r) send) rest
+        let run := fun key rest =>
+          Work.read (s.openRows n key) fun cur =>
+            scheduleRows s cur (fun (i,l,r) => visit (i,.link l,.link r) send) rest
         match keys with
         | none => run none stop
         | some (x,z) =>
@@ -471,29 +577,33 @@ def search {β : Type} [Nonempty β] [Ord α] (s : Access m α σ) (embed : FNod
           else if compare x.id z.id == .lt then
             run (some x.id) (fun _ => run (some z.id) stop)
           else run (some z.id) (fun _ => run (some x.id) stop))
-    (fun hit h k => do
-      unless hit do return ← k none
-      k ((← s.slot? zero boundary h.id).map fun (d,n) => (d,.link n)))
-    (fun x i pair k => do
+    (fun hit h k =>
+      if !hit then k none else
+      .read (s.slot? zero boundary h.id) fun slot => k (slot.map fun (d,n) => (d,.link n)))
+    (fun x i pair k => .read (do
       let rows ← match x with
         | .edit _ rows => pure rows
         | .link n => do pure ((← s.rows n).map fun (l,r) => (.link l,.link r))
-      s.rebuild (rows.set i pair) >>= k)
-  s.scan (← s.openRows program none) (fun (_,key,uses) rest => do
+      s.rebuild (rows.set i pair)) k)
+  let start := scheduleRows s (← s.openRows program none) (fun (_,key,uses) rest =>
+    .read (do
     let rules ← s.rows key
     let mut checks := []
     if uses != zero then
       let mut cur ← s.openRows uses none
       while let some ((_,count,dep),tail) ← s.next cur do
-        let some n ← s.index? zero count | return ← fail "invalid multiplicity"
-        let some (e,t) ← s.singleton? dep | return ← fail "invalid dependency"
+        let some n ← s.index? zero count | return Except.error "invalid multiplicity"
+        let some (e,t) ← s.singleton? dep | return Except.error "invalid dependency"
         checks := (n,e,t) :: checks
         cur := tail
-    derive s ops one left right rules [] [] (.link env) (.link term) (fun w next =>
+    return Except.ok (rules,checks)) fun
+    | .error msg => .error msg
+    | .ok (rules,checks) => derive s ops one left right rules [] [] (.link env) (.link term) (fun w next =>
       let hits : List (Hit α) := w.2.map fun h => ⟨h.actPath,h.env.id,h.slot.id,h.rowIdx⟩
       if discharge checks hits then
-        yield (w.1.id,hits) next
-      else next ()) rest) done
+        Work.answer (w.1.id,hits) next
+      else next ()) rest) (fun _ => .end)
+  drain start [] [] yield done fail
 
 abbrev Projection (m : Type → Type) (α : Type) :=
   (α → m (List α)) → StateT (List (α × List (α × α))) m (Option (List (α × α)))
@@ -595,20 +705,26 @@ def each (s : Access m α σ) (projectRows : Projection m α)
   return .built (← s.make rows)
 
 partial def walk (s : Access m α σ) (projectRows : Projection m α)
-    (tip base : α) : m Bool := do
+    (tip base : α) (path : Option (α × (α → m Bool)) := none) : m (Option Bool) := do
   let mut cache := []
-  let mut todo := [tip]
+  let mut todo := [(tip,([] : List α))]
   let mut seen : Std.TreeMap α Unit := ∅
-  while let h :: rest := todo do
-    if h == base then return true
+  while let (h,steps) :: rest := todo do
+    if h == base then
+      if let some (_,send) := path then
+        for v in steps do unless ← send v do return some false
+      return some true
     todo := rest
     unless seen.contains h do
       seen := seen.insert h ()
       let (answer,loaded) ← projectRows (s.fibre h) cache
       cache := loaded
-      if let some rows := answer then
-        todo := rows.map Prod.fst ++ todo
-  return false
+      let mut parents := (answer.getD []).map Prod.fst
+      if let some (origin,_) := path then
+        if parents.isEmpty && h != origin then parents := [origin]
+      let upcoming := if path.isSome then h :: steps else []
+      todo := parents.map (·,upcoming) ++ todo
+  return none
 
 end Access
 end Stdlib
@@ -743,10 +859,11 @@ private def compact (data : ByteArray) (records : Array ByteArray) : ByteArray :
       emit (i+1) hi (count/2) (left ++ header ++ records[i]!.extract 16 128)
   return emit 0 data.size (pages data.size) (ByteArray.emptyWithCapacity (128*pages data.size))
 
-def tree (digest : ByteArray → m ByteArray) (rows : List (Nat × Nat))
-    (lookup : Nat → m Alphabet)
-    (keep := true) : m (Nat × ByteArray) := do
-  let pairs := (Rows.canon Rows.pairOrder (rows.map Prod.swap)).toArray
+def canonicalPairs (rows : List (Nat × Nat)) :=
+  (Rows.canon Rows.pairOrder (rows.map Prod.swap)).toArray
+
+def treeOfPairs (digest : ByteArray → m ByteArray) (pairs : Array (Nat × Nat))
+    (lookup : Nat → m Alphabet) (keep := true) : m (Nat × ByteArray) := do
   let empty ← digest ByteArray.empty
   if keep && pairs.size > 1 then
     let small ← lookup 8
@@ -760,6 +877,11 @@ def tree (digest : ByteArray → m ByteArray) (rows : List (Nat × Nat))
   let (root,records) ← merkle digest empty pairs.size (fun i => encode [pairs[i]!]) keep
   if !keep then return (root,ByteArray.empty)
   return (root,records.foldl (· ++ ·) (ByteArray.emptyWithCapacity (128*pairs.size)))
+
+def tree (digest : ByteArray → m ByteArray) (rows : List (Nat × Nat))
+    (lookup : Nat → m Alphabet)
+    (keep := true) : m (Nat × ByteArray) :=
+  treeOfPairs digest (canonicalPairs rows) lookup keep
 
 structure Packed where
   dict : Alphabet

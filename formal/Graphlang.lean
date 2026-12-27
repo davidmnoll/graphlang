@@ -319,9 +319,16 @@ def readSymbol (s : Store) (h : Nat) : IO String := do
   return text
 
 /-- A query may construct intermediate rows without writing to any source. -/
-def scratch (s : Store) : IO Store := do
+private partial def staging (s : Store) : IO (Store × (Nat → IO Unit)) := do
   let cache ← IO.mkRef (∅ : Std.HashMap Nat (Array (Nat × Nat)))
-  return { s with
+  let rec retain (h : Nat) : IO Unit := do
+    let some rows := (← cache.get)[h]? | return
+    cache.modify (·.erase h)
+    for (l,r) in rows do
+      retain l
+      retain r
+    unless (← s.putRows rows.toList) == h do invalid "staged address mismatch"
+  let view := { s with
     compareExchange := fun _ _ _ => throw (IO.userError "read-only graph")
     putRows := fun rows => do
       let h ← s.addressRows rows
@@ -344,6 +351,9 @@ def scratch (s : Store) : IO Store := do
           pos.set (i+1)
           if r ≥ lo then return some (i,l,r)
         return none }
+  return (view,retain)
+
+def scratch (s : Store) : IO Store := do return (← s.staging).1
 
 def symbol (s : Store) := Wasm.symbol s.access s.put
 
@@ -370,6 +380,198 @@ def query? (s : Store) (scope : Nat) (name : String) (input : Nat)
     (onMissing : Option (Nat → IO Unit) := none) : IO (Option Nat) := do
   let program ← Wasm.resolve s.access s.put scope name
   optionalAnswer s (← s.putRows [(input,program)]) handler onMissing
+
+def named (s : Store) (fields : List (String × Nat)) : IO Nat := do
+  s.putRows (← fields.mapM fun (name,v) => do return (v,← s.symbol name))
+
+/-- A replica handle pins its library and device capabilities, never a mutable snapshot. -/
+structure Group where
+  store : Store
+  lib : Nat
+  term : Nat
+  sdk : Nat
+  actions : Nat
+  author : Nat
+  handler : Store → Nat → Nat → Nat → IO (Option Nat)
+
+def group (s : Store) (lib term author : Nat)
+    (handler : Store → Nat → Nat → Nat → IO (Option Nat) :=
+      fun _ _ _ _ => throw (IO.userError "missing device capability")) : IO Group := do
+  let resolve := Wasm.resolve s.access s.put
+  let sdk ← resolve (← resolve (← resolve lib "group") "replica") "sdk"
+  return ⟨s,lib,term,sdk,← resolve sdk "actions",author,handler⟩
+
+/-- Publish only the reachable edit and receipt. Competing journal writes
+    re-run the graph with the new scope and the original observed head. -/
+def Group.call (g : Group) (operation : String) (input : Nat) : IO Nat := do
+  let store := g.store
+  let journal ← store.symbol "graphlang.rewrites"
+  let command ← Wasm.resolve store.access store.put g.actions operation
+  repeat
+    let (s,retain) ← store.staging
+    let run := fun name arg => do
+      let some result ← s.query? g.lib name arg | invalid s!"missing {name} result"
+      return result
+    let tip ← store.head journal
+    let scope ← match tip with
+      | some head => run "state" head
+      | none => s.putRows []
+    let found ← IO.mkRef none
+    discard <| Wasm.groupStep s.access s.put command g.term scope g.author input
+      (fun v => do
+        if (← found.get).isSome then invalid "ambiguous group result"
+        found.set (some v)
+        return true)
+      (fun msg => throw (IO.userError msg)) (g.handler s)
+    let some edit ← found.get | invalid "unresolved group command"
+    let receipt ← Wasm.resolve s.access s.put edit "receipt"
+    let mut fields := [("node",scope)]
+    for name in ["before","after"] do
+      match ← s.access.fibre edit (← s.symbol name) with
+      | [] => pure ()
+      | [v] => fields := (name,v)::fields
+      | _ => invalid "ambiguous group edit"
+    if fields.length > 1 then
+      let state ← run "change" (← s.named fields)
+      if state != scope then
+        let version ← run "commit" (← s.named (("state",state)::(tip.toList.map ("previous",·))))
+        retain version
+        retain receipt
+        unless ← store.compareExchange journal tip version do continue
+    retain receipt
+    return receipt
+  throw (IO.userError "group publication interrupted")
+
+def Group.read (g : Group) : IO Nat := do g.call "read" (← g.store.putRows [])
+
+def Group.submit (g : Group) (operation : String) (snapshot : Nat)
+    (fields : List (String × Nat)) : IO Nat := do
+  let s := g.store
+  let atVersion := Wasm.resolve s.access s.put snapshot
+  g.call operation (← s.named (("head",← atVersion "head")::("root",← atVersion "root")::fields))
+
+def Group.propose (g : Group) (snapshot state : Nat) := g.submit "propose" snapshot [("state",state)]
+def Group.approve (g : Group) (snapshot change : Nat) := g.submit "approve" snapshot [("change",change)]
+def Group.refuse (g : Group) (snapshot change : Nat) := g.submit "refuse" snapshot [("change",change)]
+def Group.revoke (g : Group) (snapshot change : Nat) := g.submit "revoke" snapshot [("change",change)]
+def Group.choose (g : Group) (snapshot option : Nat) := g.submit "choose" snapshot [("option",option)]
+def Group.kick (g : Group) (snapshot author : Nat) := g.submit "kick" snapshot [("author",author)]
+def Group.consensus (g : Group) (snapshot decision : Nat) := g.submit "consensus" snapshot [("decision",decision)]
+def Group.invite (g : Group) (snapshot member author : Nat) (endpoint : Option Nat := none) :=
+  g.submit "invite" snapshot ([("member",member),("author",author)] ++ endpoint.toList.map ("endpoint",·))
+def Group.create (g : Group) (member state : Nat) (here : Option Nat := none) : IO Nat := do
+  g.call "create" (← g.store.named ([("member",member),("author",g.author),("state",state)] ++ here.toList.map ("here",·)))
+def Group.join (g : Group) (member root snapshot : Nat) : IO Nat := do
+  g.call "join" (← g.store.named [("member",member),("author",g.author),("root",root),("snapshot",snapshot)])
+def Group.commit (g : Group) (tx : Nat) (destination prior : Option Nat := none) : IO Nat := do
+  g.call "commit" (← g.store.named ([("tx",tx)] ++ destination.toList.map ("destination",·) ++ prior.toList.map ("prior",·)))
+def Group.record (g : Group) (envelope : Nat) := g.call "record" envelope
+def Group.evidence (g : Group) : IO Cursor := do
+  g.store.range (← g.call "evidence" (← g.store.putRows [])) 0 (2^256)
+
+def Group.branch (g : Group) (root : Nat) : IO Nat := do
+  g.call "branch" (← g.store.named [("root",root)])
+def Group.add (g : Group) (snapshot key value : Nat) :=
+  g.submit "add" snapshot [("key",key),("value",value)]
+def Group.prepare (g : Group) (snapshot id result types values : Nat) : IO Nat := do
+  let get := Wasm.resolve g.store.access g.store.put snapshot
+  g.store.named [("group",g.term),("id",id),("root",← get "root"),("head",← get "head"),
+    ("types",types),("values",values),("result",result)]
+
+/-- For two locally accessible stores. Each missing block is checked before
+    insertion. A network provider must separately authenticate possession. -/
+partial def copyFrom (s source : Store) (h : Nat) : IO Nat := do
+  try
+    discard <| s.range h 0 0
+    return h
+  catch e =>
+    unless (match e with | .noFileOrDirectory .. => true | _ => false) || e.toString.startsWith "unknown node " do throw e
+  let rows ← source.getRows h
+  unless (← s.addressRows rows) == h do invalid "unverified source rows"
+  for (v,k) in rows do
+    discard (s.copyFrom source v)
+    discard (s.copyFrom source k)
+  s.putRows rows
+
+/-- A local transport can call this on a journal notification. Only signed
+    records enter the destination. Retry causal gaps after a predecessor lands. -/
+def Group.syncFrom (g peer : Group) : IO Nat := do
+  unless g.term == peer.term do invalid "different groups"
+  let s := g.store
+  let localView ← g.read
+  let remoteView ← peer.read
+  let permitted := fun (a : Group) (snapshot : Nat) (b : Group) (other : Nat) => do
+    let q ← a.store.scratch
+    let here ← Wasm.resolve q.access q.put snapshot "here"
+    let target ← Wasm.resolve b.store.access b.store.put other "here"
+    let some routes ← q.query? a.sdk "relay" (← q.named [("device",here),("snapshot",snapshot)])
+      | invalid "unavailable group route"
+    if (← q.access.fibre routes target).isEmpty then invalid "missing group grant"
+  permitted g localView peer remoteView
+  permitted peer remoteView g localView
+  let log ← Wasm.resolve s.access s.put localView "evidence"
+  let other ← Wasm.resolve peer.store.access peer.store.put remoteView "evidence"
+  let q ← s.scratch
+  let remote ← q.putRows (← peer.store.getRows other)
+  let edits ← IO.mkRef []
+  discard <| Wasm.query q.access q.put g.sdk "diff" (← q.named [("local",log),("remote",remote)]) fun row => do
+    if !(← q.access.fibre row (← q.symbol "before")).isEmpty then
+      let envelope ← Wasm.resolve q.access q.put row "key"
+      edits.modify (envelope :: ·)
+    return true
+  let mut pending ← edits.get
+  while !pending.isEmpty do
+    let mut blocked := []
+    for envelope in pending do
+      discard (s.copyFrom peer.store envelope)
+      try discard (g.record envelope)
+      catch e =>
+        if e.toString != "unresolved group application" then throw e
+        blocked := envelope :: blocked
+    if blocked.length == pending.length then break
+    pending := blocked
+  g.read
+
+/-- The device owns the private key. Only public keys and signatures are graph values.
+    Applications can supply their own signing and verification handlers to Store.group. -/
+def deviceGroup (s : Store) (lib term : Nat) (key : Option System.FilePath := none) : IO Group := do
+  let resolve := Wasm.resolve s.access s.put
+  let replica ← resolve (← resolve lib "group") "replica"
+  let sign ← resolve replica "sign"
+  let verify ← resolve replica "verify"
+  let openssl := fun args => do
+    let result ← IO.Process.output { cmd := "openssl", args, stdin := .null }
+    unless result.exitCode == 0 do throw (IO.userError "Ed25519 operation failed")
+  let some header := bytesOf? "302a300506032b6570032100" | invalid "Ed25519 header"
+  let author ← match key with
+    | none => s.putRows []
+    | some path => IO.FS.withTempDir fun dir => do
+      let pub := dir / "public.der"
+      openssl #["pkey","-in",path.toString,"-pubout","-outform","DER","-out",pub.toString]
+      let data ← IO.FS.readBinFile pub
+      unless data.size == header.size+32 && data.extract 0 header.size == header do invalid "expected an Ed25519 key"
+      Wasm.byteRecord s.access s.put (data.extract header.size data.size)
+  s.group lib term author fun view cap _ input => IO.FS.withTempDir fun dir => do
+    let field := Wasm.resolve view.access view.put input
+    let message ← if cap == sign then pure input else field "message"
+    let file := dir / "message"
+    let sig := dir / "signature"
+    IO.FS.writeBinFile file ("graphlang signed node\x00" ++ cid message).toUTF8
+    let args := #["pkeyutl","-rawin","-in",file.toString]
+    if cap == sign then
+      let some path := key | throw (IO.userError "missing device signing key")
+      openssl (args ++ #["-sign","-inkey",path.toString,"-out",sig.toString])
+      return some (← Wasm.byteRecord view.access view.put (← IO.FS.readBinFile sig))
+    unless cap == verify do throw (IO.userError "missing group capability")
+    let bytes := fun fieldName => do octets (← orderedItems (← view.getRows (← field fieldName)))
+    let publicKey ← bytes "author"
+    let signature ← bytes "signature"
+    unless publicKey.size == 32 && signature.size == 64 do invalid "invalid ballot"
+    let pub := dir / "public.der"
+    IO.FS.writeBinFile pub (header ++ publicKey)
+    IO.FS.writeBinFile sig signature
+    openssl (args ++ #["-verify","-pubin","-keyform","DER","-inkey",pub.toString,"-sigfile",sig.toString])
+    return some message
 
 def importKey (s : Store) (lib : Nat) (alias : String) (origin : Option String := none) : IO Nat := do
   let role ← s.symbol alias
@@ -565,19 +767,8 @@ def encode (c : Codec) (value : Value) : IO Nat := do
     put [(← put [(t.named, ← c.symbol name)], ← put rows)]
 
 private def foldPages (c : Codec) (h : Nat) (init : α)
-    (step : α → Array Nat → IO α) : IO α := do
-  let t := c.types.layout
-  let mut pending := [(h,none)]
-  let mut out := init
-  repeat
-    let some (leaf,rest) ← t.next? c.store.access c.index pending | invalid "invalid page structure"
-    let rows ← c.store.getRows leaf
-    if rows.length > t.width || (leaf != h && rows.isEmpty) then invalid "invalid leaf size"
-    unless rest.isEmpty || rows.length == t.width do invalid "short interior page"
-    out ← step out (← orderedItems rows)
-    if rest.isEmpty then return out
-    pending := rest
-  return out
+    (step : α → Array Nat → IO α) : IO α :=
+  c.types.layout.foldPages c.store.access c.index orderedItems invalid h init step
 
 private def readBytes (c : Codec) (h : Nat) : IO ByteArray :=
   c.foldPages h ByteArray.empty fun out items => do return out ++ (← octets items)
@@ -596,15 +787,8 @@ def decode (c : Codec) (h : Nat) : IO Value := do
     return .str text
   if kind == t.list then return .seq (← c.foldPages v #[] fun out items => pure (out ++ items))
   if kind == t.integer then
-    let #[bits,sign] ← orderedItems (← s.getRows v) | invalid "expected bits and extension"
-    let xs ← orderedItems (← s.getRows bits)
-    let z ← c.index 0
-    let u ← c.index 1
-    if (sign != z && sign != u) || xs.back? == some sign then invalid "invalid sign extension"
-    let mut n : Int := if sign == u then -1 else 0
-    for b in xs.reverse do
-      unless b == z || b == u do invalid "expected a bit"
-      n := 2*n + if b == u then 1 else 0
+    let some n ← Wasm.integer? (fun h => do orderedItems (← s.getRows h)) (← c.index 0) (← c.index 1) v true
+      | invalid "invalid integer"
     return .int n
   let some (family,name) ← s.access.singleton? kind | invalid "unknown constructor"
   unless family == t.named do invalid "unknown constructor"

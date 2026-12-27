@@ -92,6 +92,34 @@ def PageLayout.next? (t : PageLayout N) (s : Stdlib.Access m N σ)
       stack := (child,some childHeight) :: stack
   return none
 
+def PageLayout.foldPages (t : PageLayout N) (s : Stdlib.Access m N σ)
+    (index : Nat → m N) (ordered : List (N × N) → m (Array β)) (fail : String → m α)
+    (h : N) (init : α) (step : α → Array β → m α) : m α := do
+  let mut pending := [(h,none)]
+  let mut out := init
+  repeat
+    let some (leaf,rest) ← t.next? s index pending | return ← fail "invalid page structure"
+    let rows ← s.rows leaf
+    if rows.length > t.width || (leaf != h && rows.isEmpty) then return ← fail "invalid leaf size"
+    unless rest.isEmpty || rows.length == t.width do return ← fail "short interior page"
+    out ← step out (← ordered rows)
+    if rest.isEmpty then return out
+    pending := rest
+  return out
+
+def integer? (items : N → m (Array N)) (z u v : N) (signed : Bool) : m (Option Int) := do
+  let (bits,sign) ← if signed then do
+    let #[bits,sign] ← items v | return none
+    pure (bits,sign)
+  else pure (v,z)
+  let xs ← items bits
+  if (sign != z && sign != u) || xs.back? == some sign then return none
+  let mut n : Int := if sign == u then -1 else 0
+  for b in xs.reverse do
+    unless b == z || b == u do return none
+    n := 2*n + if b == u then 1 else 0
+  return some n
+
 private def witness (s : Stdlib.Access m N σ) (put : FNode → m N) (w : Trace N)
     (position : Nat → m N := fun i => put (fIndex i)) : m N := do
   let hits ← w.2.mapM fun h => do
@@ -223,24 +251,116 @@ private def focus (s : Stdlib.Access m N σ) (put : FNode → m N) (input config
 
 private abbrev Stack (N : Type) := List (Except (Nat × N) (List (N × N)))
 
+private abbrev Run (m : Type → Type) (N : Type) := N → (N → m Bool) → m Bool
+
+-- A suspended row pairs a continuation with an application. The routing
+-- program produces new suspended rows; it may suppress, fan out or redirect.
+private partial def forward (s : Stdlib.Access m N σ) (run : Run m N)
+    (fail : String → m Bool) (route zero port scope term payload : N)
+    (next value origin : N) (send : N → N → m Bool) : m Bool := do
+  if next == zero then return ← send value origin
+  let input ← s.make [(next,scope),(port,term),(value,payload)]
+  run (← s.make [(input,route)]) fun wait => do
+    let some (tail,request) ← s.singleton? wait | return ← fail "invalid suspended application"
+    run request fun result => do
+      let proof ← s.make [(result,← s.make [(origin,wait)])]
+      forward s run fail route zero port scope term payload tail result proof send
+
+-- Stream a dependent bind. A second input supplies the preceding relation.
+-- The plan defines routing, which proofs to reuse and how to report withdrawals.
+private def bindStream [MonadStateOf (Stack N) m] (s : Stdlib.Access m N σ) (put : FNode → m N)
+    (run : Run m N) (emit : Nat → N → m Bool) (fail : String → m Bool) (plan args : N) : m Bool := do
+  let z ← put fZero
+  let u ← put fOne
+  let [route] ← s.fibre plan z | return ← fail "missing continuation program"
+  let [wait] ← s.fibre args z | return ← fail "missing suspended application"
+  let some (next,request) ← s.singleton? wait | return ← fail "invalid suspended application"
+  let sym := symbol s put
+  let scope ← sym "scope"
+  let term ← sym "term"
+  let push := forward s run fail route z (← sym "answer") scope term (← sym "payload") next
+  let previous ← s.fibre args u
+  if previous.isEmpty then
+    if (← s.fibre args (← put (fIndex 2))).isEmpty then
+      return ← run request fun proof => push proof proof fun v _ => emit 0 v
+    let after ← sym "after"
+    let witness ← sym "witness"
+    return ← run request fun proof => push proof proof fun v w => do
+      emit 0 (← s.make [(v,after),(w,witness)])
+  let [prior] := previous | return ← fail "ambiguous prior relation"
+  let [reuse] ← s.fibre plan u | return ← fail "missing reuse program"
+  let [withdraw] ← s.fibre plan (← put (fIndex 2)) | return ← fail "missing withdrawal program"
+  let after ← sym "after"
+  let witness ← sym "witness"
+  let openFrame := modifyThe (Stack N) (.ok [] :: ·)
+  let add := fun row => modifyThe (Stack N) fun
+    | .ok rs :: rest => .ok (row :: rs) :: rest
+    | other => other
+  let finish : m (List (N × N)) := do
+    let .ok rs :: rest ← getThe (Stack N) | return []
+    set rest
+    return rs
+  openFrame
+  let more ← run request fun proof => do
+    let .ok seen :: _ ← getThe (Stack N) | return ← fail "missing proof frame"
+    if seen.any (·.2 == proof) then return true
+    let lookup ← s.make [(prior,scope),(proof,term)]
+    openFrame
+    let keep ← run (← s.make [(lookup,reuse)]) fun saved => do add (saved,proof); return true
+    let saved ← finish
+    unless keep do return false
+    match saved with
+    | [row] => add row
+    | [] =>
+      openFrame
+      let ok ← push proof proof fun v w => do
+        add (v,w)
+        emit 0 (← s.make [(v,after),(w,witness)])
+      let outputs ← finish
+      unless ok do return false
+      add (← s.make outputs,proof)
+    | _ => return ← fail "ambiguous proof reuse"
+    return true
+  let rows ← finish
+  unless more do return false
+  let current ← s.make rows
+  if current != prior then
+    let changes ← s.make [(prior,← sym "before"),(current,after)]
+    unless ← run (← s.make [(changes,withdraw)]) (emit 0) do return false
+  emit 0 (← s.make [(current,← sym "answers")])
+
+
 /-- An application pairs the argument with a callable graph. The graph
     binds a plan, an optional input projection and an optional output key. -/
 private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m N σ) (put : FNode → m N) (request : N)
     (emit : Nat → N → m Bool) (fail : String → m Bool)
     (external : Option (N → N → N → m (Option N)) := none)
-    (valueOnly : Bool := false) : m Bool := do
+    (valueOnly : Bool := false)
+    (first : Option (N → N → m (Option (Option N))) := none) : m Bool := do
   let some (input,program) ← s.singleton? request | return ← fail "expected one application"
   let some (config,cap) ← s.singleton? program | return ← fail "expected a callable node"
   let key := fun i => put (fIndex i)
   -- Compose ordinary callables, forwarding unanswered requests unchanged.
   for required in ← s.fibre config (← key 7) do
-    for (field,_) in ← s.rows required do
+    for (field,guard) in ← s.rows required do
       match ← s.fibre input field with
-      | [] => return ← emit 3 field
+      | [] =>
+        -- A guard refutes this alternative. A hole requests a witness.
+        if guard == (← key 1) then return true
+        return ← emit 3 field
       | [_] => pure ()
       | _ => return ← emit 1 input
   let next ← s.fibre config (← key 3)
   if next.length > 1 then return ← fail "ambiguous continuation"
+  -- Only a tail application inherits first-answer demand. A continuation
+  -- may reject an answer, and a collection may need every witness.
+  let tail := fun arg fn => do
+    if let some observe := first then
+      match ← observe arg fn with
+      | some (some v) => return ← emit 0 v
+      | some none => return true
+      | none => pure ()
+    dispatchCore s put (← s.make [(arg,fn)]) emit fail external valueOnly first
   let answer := emit 0
   let emit := fun tag value => do
     if let [callee] := next then
@@ -250,7 +370,7 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
         for layout in ← s.fibre config (← key 8) do
           let (some captured,_) ← (← s.projection layout) (s.fibre input) [] | return true
           argument ← s.make (captured ++ (← s.rows argument))
-        return ← dispatchCore s put (← s.make [(argument,callee)]) emit fail external valueOnly
+        return ← tail argument callee
     if valueOnly && tag == 0 then
       let [v] ← s.fibre value (← key 0) | return ← fail "expected a witness"
       return ← answer v
@@ -483,10 +603,14 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
     | .streamed more => return more
     | .built result => emit 0 result
     | .missing keys => do emit 1 (← record s put keys)
-  let walk := fun (plan args : N) (_ : Option N) => do
+  let walk := fun (plan args : N) (output : Option N) => do
     let [tip] ← s.fibre args (← key 0) | return ← fail "missing or ambiguous origin"
     let [base] ← s.fibre args (← key 1) | return ← fail "missing or ambiguous target"
-    emit 0 (← put (if ← s.walk (← s.projection plan) tip base then fOne else fZero))
+    let result ← s.walk (← s.projection plan) tip base (output.map (·,emit 0))
+    if output.isSome then
+      let some more := result | return ← fail "Disconnected context history"
+      return more
+    emit 0 (← put (if result.isSome then fOne else fZero))
   -- Bound requires uniqueness. A successful hit alone cannot establish it.
   let bindFrame := fun (_ args : N) (output : Option N) => do
     let [env] ← s.fibre args (← key 0) | return ← fail "missing context"
@@ -530,8 +654,18 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
       let some t ← layout spec | return ← fail "invalid collection layout"
       emit 0 (← t.pack s.make key (fun xs => record s put xs.toList) (rows.reverse.map Prod.fst).toArray)
   let handlers : Bindings (N → N → Option N → m Bool) := [
+    (scopeNode (scopeNode (scopeNode (scopeNode fOne))),fun p a _ => do
+      let run : Run m N := fun req send =>
+        dispatchCore s put req (fun tag v => do
+          if tag == 0 then return ← send v
+          discard <| emit tag v
+          return false) fail external
+      bindStream s put run emit fail p a),
     -- Evaluate an application produced by another graph program.
-    (scopeNode (scopeNode (scopeNode (scopeNode fZero))),fun _ args _ =>
+    (scopeNode (scopeNode (scopeNode (scopeNode fZero))),fun _ args _ => do
+      if next.isEmpty && first.isSome then
+        let some (arg,fn) ← s.singleton? args | return ← fail "expected one application"
+        return ← tail arg fn
       dispatchCore s put args emit fail external),
     (scopeNode (scopeNode (scopeNode scopeKey)),collect),
     (scopeNode (scopeNode scopeKey),scan),
@@ -560,7 +694,8 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
 private def dispatch (s : Stdlib.Access m N σ) (put : FNode → m N) (request : N)
     (emit : Nat → N → m Bool) (fail : String → m Bool)
     (external : Option (N → N → N → m (Option N)))
-    (valueOnly : Bool := false) : m Bool := do
+    (valueOnly : Bool := false)
+    (first : Option (N → N → m (Option (Option N))) := none) : m Bool := do
   -- Structural keys and capability nodes are constant within this invocation.
   -- Reuse their handles across continuations, never across store boundaries.
   let access : Stdlib.Access (StateT (Stack N) (StateT (List (FNode × N)) m)) N σ :=
@@ -574,6 +709,7 @@ private def dispatch (s : Stdlib.Access m N σ) (put : FNode → m N) (request :
   let run := dispatchCore access constant request
     (fun i v => liftM (emit i v)) (fun msg => liftM (fail msg))
     (external.map fun f a b c => liftM (f a b c)) valueOnly
+    (first.map fun f a b => liftM (f a b))
   return (← run [] []).1.1
 
 /-- Encode events only for consumers of the raw transport protocol. -/
@@ -581,6 +717,32 @@ def serve (s : Stdlib.Access m N σ) (put : FNode → m N) (request : N)
     (send : N → m Bool) (fail : String → m Bool)
     (external : Option (N → N → N → m (Option N)) := none) (valueOnly : Bool := false) : m Bool :=
   dispatch s put request (fun i v => do send (← s.make [(v,← put (fIndex i))])) fail external valueOnly
+
+/-- A group command is a graph of two programs with separate capability scopes.
+    Only the returned edit is eligible for conditional publication. -/
+def groupStep (s : Stdlib.Access m N σ) (put : FNode → m N)
+    (command term scope author input : N) (send : N → m Bool) (fail : String → m Bool)
+    (handler : N → N → N → m (Option N)) : m Bool := do
+  let key := symbol s put
+  let field := fun name => do s.fibre command (← key name)
+  let run := fun fn grants arg emit => do
+    let frame ← s.make [(term,← key "term"),(scope,← key "scope"),(author,← key "author"),(arg,← key "input")]
+    dispatch s put (← s.make [(frame,fn)]) emit fail (some fun cap cfg args => do
+      if (← s.fibre grants cap).isEmpty then
+        discard (fail "missing group capability grant")
+        return none
+      handler cap cfg args)
+  let [apply] ← field "apply" | return ← fail "invalid group command"
+  let [allowed] ← field "applying" | return ← fail "missing application grants"
+  let result := fun tag value => if tag == 0 then send value else fail "unresolved group application"
+  let finish := fun value => run apply allowed value result
+  match ← field "prepare" with
+  | [] => finish input
+  | [plan] =>
+    let [grants] ← field "preparing" | return ← fail "missing preparation grants"
+    run plan grants input fun tag value =>
+      if tag == 0 then finish value else fail "unresolved group preparation"
+  | _ => fail "ambiguous group preparation"
 
 def resolve (s : Stdlib.Access IO N σ) (put : FNode → IO N) (scope : N) (name : String) : IO N := do
   let [program] ← s.fibre scope (← symbol s put name)
@@ -651,13 +813,15 @@ private def makeRows (rows : List (String × String)) (constant := false) : Host
   fun k => .ask (String.intercalate " " ((if constant then "constant" else "make") :: rows.flatMap (fun (a,b) => [a,b]))) k constant
 
 private def remote : Stdlib.Access Host String String where
-  openRows h key := ask ("open " ++ h ++ (key.map (" " ++ ·)).getD "")
+  -- Opening is lazy. The first demand returns a row and its continuation.
+  openRows h key := pure ("open " ++ h ++ (key.map (" " ++ ·)).getD "")
   next cur := do
-    let row ← ask ("next " ++ cur)
+    if cur.isEmpty then return none
+    let row ← ask cur
     if row == "-" then return none
-    let [i,l,r] := row.splitOn " " | return ← failed "expected a row"
+    let [tail,i,l,r] := row.splitOn " " | return ← failed "expected a row"
     let some idx := i.toNat? | return ← failed "expected a row position"
-    return some ((idx,l,r),cur)
+    return some ((idx,l,r),if tail == "-" then "" else "next " ++ tail)
   make rows := makeRows rows
   hit := Stdlib.Access.lookup
 
@@ -685,12 +849,62 @@ private def storage (request : String) (send : String → Host Bool) : Host Unit
   let (owner,parts) ← match request.splitOn " " with
     | "account" :: account :: rest => do pure ((← address account) + 1, rest)
     | rest => pure (0,rest)
+  let index := fun i => intern (fIndex i)
+  let ordered := fun (rows : List (String × String)) => do
+    let mut items := #[]
+    let zero ← index 0
+    let mut pos := zero
+    for _ in rows do
+      let [v] := remote.hit rows pos | return ← failed "missing or duplicate position"
+      items := items.push v
+      pos ← remote.make [(zero,pos)]
+    return items
   match parts with
+  | ["number",kind,h,rhs] =>
+    unless kind == "nat" || kind == "int" do failed "invalid numeric type"
+    let some n ← integer? (fun v => do ordered (← remote.rows v)) (← index 0) (← index 1) h (kind == "int")
+      | failed "invalid bit record"
+    if rhs == "value" then discard (send (toString n))
+    else
+      let some k := rhs.toInt? | failed "expected an integer"
+      discard (send (if n < k then "-1" else if n == k then "0" else "1"))
   | ["bytes",data] => discard (send (← byteRecord remote intern (← bytesOf data)))
-  | ["octets",h] =>
-    let rows ← (← remote.rows h).mapM fun (v,k) => do return (← address v,← address k)
-    let dict ← letters (max 8 rows.length)
-    let some bytes := (dict.ordered? rows).bind dict.octets? | failed "expected a byte record"
+  | "structuralBytes" :: h :: spec =>
+    let zero ← index 0
+    let one ← index 1
+    let decode := fun (out : ByteArray) (items : Array String) => do
+      let mut bytes := out
+      for item in items do
+        let bits ← ordered (← remote.rows item)
+        unless bits.size == 8 do failed "expected eight bits"
+        let mut byte := 0
+        for bit in bits.reverse do
+          unless bit == zero || bit == one do failed "expected a bit"
+          byte := 2*byte + if bit == one then 1 else 0
+        bytes := bytes.push byte
+      return bytes
+    let bytes ← match spec with
+      | [] => do decode ByteArray.empty (← ordered (← remote.rows h))
+      | [layout] => do
+        let some t ← pageLayout? remote index layout | return ← failed "invalid page layout"
+        t.foldPages remote index ordered failed h ByteArray.empty decode
+      | _ => failed "invalid byte request"
+    discard (send (hex bytes))
+  | "octets" :: h :: spec =>
+    let decode := fun (out : ByteArray) (items : Array Nat) => do
+      let dict ← letters 8
+      let some bytes := dict.octets? items | return ← failed "expected a byte record"
+      return out ++ bytes
+    let positions := fun (rows : List (String × String)) => do
+      let pairs ← rows.mapM fun (v,k) => do return (← address v,← address k)
+      let some items := (← letters (max 8 pairs.length)).ordered? pairs | return ← failed "invalid byte positions"
+      return items
+    let bytes ← match spec with
+      | [] => do decode ByteArray.empty (← positions (← remote.rows h))
+      | [layout] => do
+        let some t ← pageLayout? remote index layout | return ← failed "invalid page layout"
+        t.foldPages remote index positions failed h ByteArray.empty decode
+      | _ => failed "invalid byte request"
     discard (send (hex bytes))
   | ["pgInit"] => sql Store.Postgres.init
   | ["pgSize",h] => sql (Store.Postgres.size (← address h) owner)
@@ -708,14 +922,23 @@ private def storage (request : String) (send : String → Host Bool) : Host Unit
       rows := (← address v,← address k) :: rows
       rest := tail
     unless rest.isEmpty do return ← failed "invalid pair"
-    let (h,bytes) ← Store.tree digest rows letters
+    let pairs := Store.canonicalPairs rows
+    let (h,bytes) ← Store.treeOfPairs digest pairs letters
     if parts.head? == some "pgPut" then
       let query := Store.Postgres.put h bytes rows owner
       let mut result ← ask ("sql " ++ query)
       if result == "check" then result ← ask ("sql " ++ query)
       if result != "ok" then return ← failed "unknown child or damaged node"
       discard (send (Store.cid h))
-    else discard (send s!"{Store.cid h} {hex bytes}")
+    else
+      -- The caller still holds the input handles. Return their canonical
+      -- positions from the very array that was hashed, including deduplication.
+      let mut positions : Std.HashMap (Nat × Nat) Nat := ∅
+      for pair in rows.reverse, i in [:rows.length] do positions := positions.insert pair.swap i
+      let order ← pairs.toList.mapM fun p => do
+        let some i := positions[p]? | return ← failed "missing canonical row"
+        return toString i
+      discard (send (String.intercalate " " (Store.cid h :: hex bytes :: order)))
   | ["locate",h,size] =>
     let read := fun (i : Nat) => do bytesOf (← ask s!"read {i}")
     let some (start,count) ← Store.locate digest read ((← sizeOfField size)/128) (← address h)
@@ -754,6 +977,21 @@ private def start (request : String) : Host Unit := do
     let invoke := fun cap config args => do
       let result ← ask s!"invoke {cap} {config} {args}"
       return if result == "-" then none else some result
+    if request.startsWith "group " then
+      let [_,command,term,scope,author,input] := request.splitOn " "
+        | return ← failed "expected group command, term, scope, author and input"
+      discard (groupStep remote intern command term scope author input send failed invoke)
+      return
+    if request.startsWith "first " then
+      let observe := fun arg fn => do
+        match ← ask s!"derive {arg} {fn}" with
+        | "?" => return none
+        | "-" => return some none
+        | v => return some (some v)
+      discard <| dispatch remote intern (request.drop 6).toString (fun i v => do
+        discard (send (← remote.make [(v,← intern (fIndex i))]))
+        return false) failed (some invoke) false (some observe)
+      return
     let valueOnly := request.startsWith "value "
     let id := if valueOnly then (request.drop 6).toString else request
     discard (serve remote intern id send failed (some invoke) valueOnly)
