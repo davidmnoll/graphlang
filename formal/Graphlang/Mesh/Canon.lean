@@ -666,10 +666,20 @@ private def alphabet (digest : ByteArray → m ByteArray) (n : Nat) (known : Alp
   if !known.values.isEmpty then return {known with keys}
   let mut dict : Alphabet := {keys}
   let positions := (keys.extract 0 8).toList.map Prod.fst
+  -- The 256 byte records share most branches. Retain only the dictionary
+  -- after construction, never a digest cache of user data.
+  let shared : ByteArray → StateT (Std.HashMap ByteArray ByteArray) m ByteArray := fun block => do
+    let cache ← getThe (Std.HashMap ByteArray ByteArray)
+    if let some h := cache[block]? then return h
+    let h ← liftM (digest block)
+    modifyThe (Std.HashMap ByteArray ByteArray) (·.insert block h)
+    return h
+  let mut memo : Std.HashMap ByteArray ByteArray := ∅
   for b in [:256] do
     let pairs := (byteRows positions keys[0]!.1 keys[1]!.1 b.toUInt8).map Prod.swap
     let rows := (Rows.canon Rows.pairOrder pairs).toArray
-    let (v,_) ← merkle digest empty rows.size (fun i => encode [rows[i]!]) false
+    let ((v,_),next) ← (merkle (m := StateT _ m) shared empty rows.size (fun i => encode [rows[i]!]) false).run memo
+    memo := next
     dict := {dict with values := dict.values.push v, codes := dict.codes.insert v b.toUInt8,
                        encoded := dict.encoded.push ((encode [(v,0)]).extract 0 32)}
   return dict
@@ -738,7 +748,7 @@ def tree (digest : ByteArray → m ByteArray) (rows : List (Nat × Nat))
     (keep := true) : m (Nat × ByteArray) := do
   let pairs := (Rows.canon Rows.pairOrder (rows.map Prod.swap)).toArray
   let empty ← digest ByteArray.empty
-  if pairs.size > 1 then
+  if keep && pairs.size > 1 then
     let small ← lookup 8
     if small.codes.contains pairs[0]!.2 then
       let dict ← lookup pairs.size

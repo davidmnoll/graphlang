@@ -109,8 +109,10 @@ emcc $FLAGS $INC -c "$ROOT/formal/shim.c" -o "$B/obj/shim.o"
 objects=()
 while read -r m p; do objects+=("$B/obj/lean/$m.o"); done < "$B/closure.txt"
 em++ $FLAGS "$B/obj/shim.o" "${objects[@]}" "$B"/obj/rt/*.o "$B"/obj/uv/*.o \
-  --no-entry -o "$HERE/dist/graphlang.wasm" \
+  --no-entry -o "$B/graphlang.wasm" \
   -s ALLOW_MEMORY_GROWTH=1 -s STACK_SIZE=8MB -s FILESYSTEM=0 \
   -s EXPORTED_FUNCTIONS=_graphlang_start,_graphlang_call,_malloc,_free
+$PY "$ROOT/formal/closure.py" --index-wasm "$ROOT/formal/.lake/stdlib.rows" "$B/graphlang.wasm"
+mv "$B/graphlang.wasm" "$HERE/dist/graphlang.wasm"
 cp "$HERE/graphlang-wasm.mjs" "$HERE/dist/"
 ls -l "$HERE/dist/graphlang.wasm"

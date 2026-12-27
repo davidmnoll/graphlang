@@ -103,6 +103,44 @@ def locate(file, key):
         pos = ptr//2-1
     raise ValueError('unknown node')
 
+def library_hashes(text):
+    hashes = []
+    for line in text.splitlines():
+        pairs = []
+        for item in ([] if line == '-' else line.split()):
+            a,b = item.split(':')
+            if not a.isdecimal() or not b.isdecimal():
+                raise ValueError('bad stdlib row')
+            pairs.append(hashes[int(b)] + hashes[int(a)])
+        if not line or pairs != sorted(set(pairs)):
+            raise ValueError('invalid stdlib block')
+        hashes.append(tree(pairs))
+    return hashes
+
+def index_wasm(rows, wasm):
+    # Relocate the verified closure to CID order. Each entry gives the
+    # digest and the start of its rows, whose endpoints are table indices.
+    import struct
+    from pathlib import Path
+    text = Path(rows).read_text()
+    hashes = library_hashes(text)
+    order = sorted(range(len(hashes)), key=hashes.__getitem__)
+    position = {old:new for new,old in enumerate(order)}
+    table = bytearray(struct.pack('<II',len(order),position[len(order)-1]))
+    edges = bytearray()
+    lines = text.splitlines()
+    for i in order:
+        table.extend(hashes[i] + struct.pack('<I',len(edges)))
+        if lines[i] != '-':
+            for pair in lines[i].split():
+                edges.extend(struct.pack('<II',*(position[int(x)] for x in pair.split(':'))))
+    def leb(n):
+        return bytes([n]) if n < 128 else bytes([128 | (n & 127)]) + leb(n >> 7)
+    name = b'graphlang.stdlib'
+    payload = leb(len(name)) + name + table + edges
+    with open(wasm,'ab') as out:
+        out.write(b'\0' + leb(len(payload)) + payload)
+
 # Follow a native store branch. Only configured members vote. One agreeing
 # replica can supply all immutable blocks, each checked against its address.
 def sync_stdlib(directory):
@@ -182,17 +220,7 @@ def sync_stdlib(directory):
         visit(root)
         return '\n'.join(lines) + '\n'
     def check(text, expected):
-        hashes = []
-        for line in text.splitlines():
-            pairs = []
-            for item in ([] if line == '-' else line.split()):
-                a,b = item.split(':')
-                if not a.isdecimal() or not b.isdecimal():
-                    raise ValueError('bad stdlib row')
-                pairs.append(hashes[int(b)] + hashes[int(a)])
-            if not line or pairs != sorted(set(pairs)):
-                raise ValueError('invalid stdlib block')
-            hashes.append(tree(pairs))
+        hashes = library_hashes(text)
         if address(hashes[-1]) != expected:
             raise ValueError('invalid stdlib snapshot')
     def install(file,text):
@@ -223,6 +251,9 @@ def sync_stdlib(directory):
     print('stdlib',status,root)
 
 if __name__ == '__main__':
+    if sys.argv[1] == '--index-wasm':
+        index_wasm(*sys.argv[2:])
+        sys.exit(0)
     if sys.argv[1] == '--stdlib':
         sync_stdlib(sys.argv[2])
         sys.exit(0)

@@ -1,5 +1,6 @@
 const optional = name => import(/* @vite-ignore */ name)
 const encoder = new TextEncoder()
+const isRead = message=>typeof message==='string' && /^(account )?read /.test(message)
 const decoder = new TextDecoder()
 
 async function read(url) {
@@ -283,111 +284,197 @@ function versionOf(h) {
   if (!match || BigInt(match[2]) >= 1n<<256n) throw Error('Invalid Graphlang address')
   return match[1]
 }
-// A bulk copy is an explicit observation of an answer. Send only requested
-// descendants, in transport pages. No page size bounds graph evaluation.
-const copies = new WeakMap()
+// A bulk copy walks only the offered root. Insertion order defines the
+// wire dictionary, so a page can span any number of dependency levels.
+const senders = new WeakMap()
+const upstream = new WeakMap()
 const pageBytes = 64 * 1024
-async function* pages(store,allowed,keys) {
+// A receipt belongs to a receiving store and a live channel. It records
+// complete checked closures only. A local CID alone proves no possession.
+const transfers = new WeakMap()
+function receipts(send,target,source) {
+  if (!source || !target || upstream.has(target)) return
+  if (!transfers.has(send)) transfers.set(send,new WeakMap())
+  const stores = transfers.get(send)
+  if (!stores.has(target)) stores.set(target,new Map())
+  const peers = stores.get(target)
+  if (!peers.has(source)) peers.set(source,new Set())
+  return peers.get(source)
+}
+
+async function present(store,h) {
+  try {
+    const file = await storage.get(store).open(h)
+    await file.close?.()
+    return true
+  } catch (e) {
+    if (e.code==='ENOENT' || /^(unknown node|missing node)/i.test(e.message)) return false
+    throw e
+  }
+}
+
+// Bound concurrent node observations per channel, including separate
+// transfers. This controls IO pressure only, never evaluation depth.
+const pools = new WeakMap()
+function transferPool(send,limit) {
+  if (!pools.has(send)) {
+    const waiting = []
+    let active = 0
+    pools.set(send,async run=>{
+      if (active===limit) await new Promise(resolve=>waiting.push(resolve))
+      else active++
+      try { return await run() }
+      finally {
+        if (waiting.length) waiting.shift()()
+        else active--
+      }
+    })
+  }
+  return pools.get(send)
+}
+
+// A challenge covers one block's canonical rows. Its children are
+// independently checked or fetched before any new blocks are installed.
+async function evidence(store,h,nonce,children) {
+  let data = 'Graphlang rows '+nonce+' '+h+' '
+  for await (const [v,k] of store.rows(h)) {
+    children.add(v).add(k)
+    data += v+k
+    if (data.length>=pageBytes) data = await digestText(data)
+  }
+  return digestText(data)
+}
+
+async function* pages(copy,h) {
+  const ids = new Map()
+  function encode(key) {
+    if (ids.has(key)) return '@'+ids.get(key)+';'
+    ids.set(key,ids.size)
+    copy.reached.add(key)
+    return key
+  }
   let page = ''
-  for (const h of keys) {
-    if (!allowed.delete(h)) throw Error('Not a descendant of this answer')
-    for await (const [value,key] of store.rows(h)) {
-      allowed.add(value)
-      allowed.add(key)
-      page += value+key
-      if (page.length >= pageBytes) { yield '+'+page; page = '' }
-    }
-    page += '.'
+  for await (const [v,k] of copy.from.rows(h)) {
+    page += encode(v)+encode(k)
+    if (page.length>=pageBytes) { yield '+'+page; page='' }
   }
   yield '='+page
 }
 
 async function adopt(target,from,root,migrate=false) {
-  const pull = copies.get(from)
-  const seen = new Set(), pending = new Set([root])
-  const missing = async h => {
-    if (seen.has(h)) return false
-    seen.add(h)
-    // A peer must supply a complete answer even if its addresses happen
-    // to exist locally. Otherwise a guessed private child becomes readable.
-    if (pull || migrate) return true
-    const open = storage.get(target)
-    if (!open) return true
-    try {
-      const file = await open(h)
-      await file.close?.()
-      return false
-    } catch (e) {
-      if (e.code === 'ENOENT' || /^(unknown node|missing node)/i.test(e.message)) return true
-      throw e
-    }
-  }
-  const needed = new Set()
-  while (pending.size) {
-    const batch = []
-    for (const h of pending) {
-      pending.delete(h)
-      if (await missing(h)) { batch.push(h); needed.add(h) }
-      if (batch.length * (h.length+1) >= pageBytes) break
-    }
-    if (!batch.length) continue
-    if (pull) await pull(batch)
-    for (const h of batch) {
-      for await (const [v,k] of await from.store.rows(h)) {
-        if (!seen.has(v)) pending.add(v)
-        if (!seen.has(k)) pending.add(k)
+  const remote = upstream.get(from.store)
+  if (remote) {
+    if (!remote.routes.has(root)) throw Error('Object unavailable in this modality')
+    const destination = !migrate && storage.get(target)
+    const {keys,blocks,known} = await remote.collect(root,destination && target)
+    if (destination) {
+      destination.install(blocks,storage.get(from.store).staged)
+      for (const h of keys) {
+        remote.verified(target).add(h)
+        known?.add(h)
       }
+      return root
     }
   }
-  // Install only complete subgraphs. A failed transfer cannot make an
-  // incomplete parent look like an existing local node on the next attempt.
+  const local = !migrate && !upstream.has(target) && !remote && storage.has(target)
   const translated = new Map()
   async function install(h) {
     if (translated.has(h)) return translated.get(h)
-    if (!needed.delete(h)) return h
+    translated.set(h,h)
+    if (local && await present(target,h)) return h
     const rows = []
     for await (const [v,k] of await from.store.rows(h)) {
       rows.push([await install(v),await install(k)])
     }
     const next = await target.make(rows)
     if (!migrate && next !== h) throw Error('Copied node address mismatch')
+    remote?.verified(target).add(h)
     translated.set(h,next)
     return next
   }
   return install(root)
 }
 
-function persistent(io,exchange,symbol,address,reader) {
+// Only the public library index and its verified immutable blocks are shared.
+// Addresses in the index use the same byte order as the native pack.
+function libraryIndex(module) {
+  const [buffer] = WebAssembly.Module.customSections(module,'graphlang.stdlib')
+  if (!buffer) throw Error('Missing Graphlang library index. Rebuild the WASM binary and wrapper together.')
+  const table = new DataView(buffer)
+  const word = i=>table.getUint32(i,true)
+  const count = word(0), offset = i=>8+36*i, edges = offset(count)
+  const digest = i=>BigInt('0x'+hex(new Uint8Array(buffer,offset(i),32)))
+  const start = i=>i===count ? buffer.byteLength : edges+word(offset(i)+32)
+  return {blocks:new Map(),root:digest(word(4)),rows(n,version) {
+    let lo=0, hi=count
+    while (lo<hi) {
+      const mid=Math.floor((lo+hi)/2)
+      if (digest(mid)<n) lo=mid+1
+      else hi=mid
+    }
+    if (lo===count || digest(lo)!==n) return
+    const cid = pos=>version+'-'+digest(word(pos)).toString().padStart(78,'0')
+    const rows=[]
+    for (let p=start(lo),end=start(lo+1);p<end;p+=8) rows.push([cid(p),cid(p+4)])
+    return rows
+  }}
+}
+
+function persistent(io,exchange,symbol,address,reader,library) {
   const staged = new Map(), made = new Map(), saved = new Set()
   async function first(command) {
     for await (const result of exchange('store '+command)) return result
     throw new Error('Missing store response')
   }
-  async function make(rows) {
+  async function make(rows,blocks=staged,index=made,previous) {
     const flat = Array.from(rows,([v,k])=>[v,k]).flat()
     for (const h of flat) address(h)
     const words = flat.length ? ' '+flat.join(' ') : ''
     if (made.has(words)) return made.get(words)
+    if (index.has(words)) return index.get(words)
+    // Reuse a serialization only after the kernel asks to construct
+    // exactly these rows again. Reads never consult a previous frame.
+    const prior = previous?.deref()
+    const cid = prior?.index.get(words)
+    if (cid && prior.blocks.has(cid)) {
+      blocks.set(cid,prior.blocks.get(cid))
+      index.set(words,cid)
+      return cid
+    }
     const [h,block] = await first('block'+words)
-    if (!staged.has(h)) staged.set(h,{words,children:new Set(flat),bytes:unhex(block)})
-    made.set(words,h)
+    if (!staged.has(h) && !blocks.has(h)) blocks.set(h,{words,children:new Set(flat),bytes:unhex(block)})
+    index.set(words,h)
     return h
   }
-  function open(h) {
-    address(h)
-    const bytes = staged.get(h)?.bytes
+  async function materialize(h) {
+    const known = staged.get(h) ?? library.blocks.get(h)
+    if (known) return known
+    const rows = library.rows(address(h),versionOf(h))
+    if (!rows) return
+    // Lean constructs the block and checks the build-time address on demand.
+    if (await make(rows)!==h) throw Error('Invalid embedded library address')
+    const block = staged.get(h)
+    library.blocks.set(h,block)
+    return block
+  }
+  function blockFile(h,item) {
+    const bytes = item?.bytes
     return bytes ? {size:bytes.length,read:i=>bytes.subarray(i*128,i*128+128)} : io.open(h)
   }
-  async function* range(h,lower,upper) {
+  async function open(h) {
     address(h)
-    const item = staged.get(h)
+    return blockFile(h,await materialize(h))
+  }
+  async function* range(h,lower,upper,local) {
+    address(h)
+    const item = local ?? await materialize(h)
     // Only memoize completed observations of transient immutable nodes.
     // Disk cursors authenticate each requested record on every open.
     const key = lower+' '+upper
     const known = item?.cache?.get(key)
     if (known) { yield* known; return }
     const seen = item && []
-    const file = await open(h)
+    const file = await blockFile(h,item)
     try {
       for await (const [i,v,k] of exchange(`store range ${h} ${file.size} ${lower} ${upper}`,{file})) {
         const row = Object.freeze([Number(i),v,k])
@@ -398,15 +485,22 @@ function persistent(io,exchange,symbol,address,reader) {
       if (seen?.length) (item.cache ??= new Map()).set(key,seen)
     } finally { await file.close?.() }
   }
-  async function write(roots,ref) {
+  async function write(roots,ref,incoming) {
+    const remote = upstream.get(incoming?.store)
     const batch = new Map(), seen = new Set(), stack = roots.map(h=>[h,false])
     while (stack.length) {
       const [h,ready] = stack.pop()
       address(h)
-      const item = staged.get(h)
-      if (ready) { batch.set(h,item); continue }
-      if (seen.has(h) || saved.has(h)) continue
+      if (ready) { batch.set(h,await materialize(h)); continue }
+      if (seen.has(h)) continue
       seen.add(h)
+      // Only retained edges cross the durability boundary. A local hit
+      // cannot substitute for proof that the sender possesses that subtree.
+      if (remote?.routes.has(h) && !library.blocks.has(h) && !remote.verified(store).has(h)) {
+        await adopt(store,incoming,h)
+      }
+      if (saved.has(h)) continue
+      const item = await materialize(h)
       if (!item) {
         const file = await io.open(h)
         await file.close?.()
@@ -419,8 +513,36 @@ function persistent(io,exchange,symbol,address,reader) {
     for (const h of batch.keys()) saved.add(h)
     return moved
   }
+  // Each suspended evaluation owns its scratch blocks. Only reachable
+  // outputs and values crossing a handler boundary escape the frame.
+  let recent
+  function frame() {
+    const blocks = new Map(), index = new Map(), previous = recent
+    recent = new WeakRef({blocks,index})
+    return {
+      make:rows=>make(rows,blocks,index,previous),
+      async *rows(h) {
+        if (!blocks.has(h)) { yield* store.rows(h); return }
+        for await (const [,v,k] of range(h,0,1n<<256n,blocks.get(h))) yield [v,k]
+      },
+      seek(h,key) {
+        if (!blocks.has(h)) return store.seek(h,key)
+        const n = address(key)
+        return range(h,n,n+1n,blocks.get(h))
+      },
+      retain(...stack) {
+        while (stack.length) {
+          const h = stack.pop(), item = blocks.get(h)
+          if (!item || staged.has(h)) continue
+          staged.set(h,item)
+          made.set(item.words,h)
+          for (const child of item.children) stack.push(child)
+        }
+      }
+    }
+  }
   const store = {
-    make,
+    make:rows=>make(rows),
     async *rows(h) {
       const source = reader(h)
       if (source !== store) { yield* await source.rows(h); return }
@@ -442,25 +564,34 @@ function persistent(io,exchange,symbol,address,reader) {
       await file.close?.()
       return h
     },
-    async publish(name,expected,next) {
+    async publish(name,expected,next,incoming) {
       const key = typeof name==='string' ? await symbol(name) : name.key
       const encode = async h => {
         address(h)
         return unhex((await first('encodeHead '+key+' '+h))[0])
       }
       const old = expected === undefined ? undefined : await encode(expected)
-      return write([next,key],{key,expected,next,old,bytes:await encode(next)})
+      return write([next,key],{key,expected,next,old,bytes:await encode(next)},incoming)
     },
     close: () => io.close?.()
   }
-  storage.set(store,open)
+  storage.set(store,{open,staged,frame,install(keys,blocks) {
+    for (const h of keys) {
+      address(h)
+      if (!blocks.has(h)) throw Error('Incomplete answer')
+    }
+    for (const h of keys) {
+      if (staged.has(h)) continue
+      const block = blocks.get(h)
+      staged.set(h,block)
+      made.set(block.words,h)
+    }
+  }})
   return store
 }
 
-export async function load({bytes,store,postgres,deviceKey:signingKey,versions=new Map(),name='.graphlang',endpoint,credentials,indexedDB=globalThis.indexedDB,[provider]:source,[workspace]:access,[hosting]:checkout}={}) {
-  bytes ??= await read(new URL('./graphlang.wasm', import.meta.url))
-  const {instance} = await WebAssembly.instantiate(bytes,{})
-  const check = ()=>access?.signal.throwIfAborted()
+async function instantiate(bytes) {
+  const {instance,module} = await WebAssembly.instantiate(bytes,{})
   const wasm = instance.exports
   wasm._initialize()
   if (wasm.graphlang_start() !== 0) throw new Error('Lean initialization failed')
@@ -482,24 +613,36 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
       if (output) wasm.free(output)
     }
   }
+  return {call,library:libraryIndex(module)}
+}
+
+export async function load(options={}) {
+  const bytes = options.bytes ?? await read(new URL('./graphlang.wasm', import.meta.url))
+  return openGraph(await instantiate(bytes),{...options,bytes})
+}
+
+async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,deviceKey:signingKey,versions=new Map(),name='.graphlang',endpoint,credentials,indexedDB=globalThis.indexedDB,[provider]:source,[workspace]:access,[hosting]:checkout}={}) {
+  if (!Number.isSafeInteger(transferConcurrency) || transferConcurrency<1) throw RangeError('Expected positive transferConcurrency')
+  const {call,library} = runtime
+  const check = ()=>access?.signal.throwIfAborted()
   const handle = h => {
     if (typeof h !== 'string' || !h || /[\s\0]/.test(h)) throw new Error('invalid link')
     return h
   }
-  async function* scan(h,key) {
+  async function* scan(h,key,source=store) {
     if (key !== undefined) {
-      if (!store.seek) throw Error('A keyed query requires a store.seek handler')
-      yield* await store.seek(h,key)
+      if (!source.seek) throw Error('A keyed query requires a store.seek handler')
+      yield* await source.seek(h,key)
       return
     }
     let i = 0
-    for await (const [l,r] of await store.rows(h)) yield [i++,l,r]
+    for await (const [l,r] of await source.rows(h)) yield [i++,l,r]
   }
   const emptyDigest = crypto.subtle.digest('SHA-256',new Uint8Array()).then(b=>hex(new Uint8Array(b)))
-  async function* exchange(request, {handlers, signal, file, sql} = {}) {
+  async function* exchange(request, {handlers, signal, file, sql, incoming, scratch} = {}) {
     check()
     const token = crypto.randomUUID()
-    const cursors = new Map()
+    const cursors = new Map(), imports = new Map()
     let data = request
     try {
       for (;;) {
@@ -517,21 +660,30 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
           data = hex(record)
         } else if (op === 'open') {
           data = crypto.randomUUID()
-          cursors.set(data,scan(...args))
+          const [h,key] = args
+          const remote = upstream.get(incoming?.store)
+          const origin = imports.get(h)
+          const reader = origin ?? (remote?.routes.has(h) ? incoming.store : scratch ?? store)
+          const cursor = scan(h,key,reader)
+          cursors.set(data,{cursor,origin})
         } else if (op === 'next') {
-          const {value,done} = await cursors.get(args[0]).next()
+          const {cursor,origin} = cursors.get(args[0])
+          const {value,done} = await cursor.next()
+          if (origin && !done) for (const h of value.slice(1)) imports.set(h,origin)
           if (done) cursors.delete(args[0])
           data = done ? '-' : [value[0],handle(value[1]),handle(value[2])].join(' ')
-        } else if (op === 'make') {
+        } else if (op === 'make' || op === 'constant') {
           const rows = []
           for (let i=0; i<args.length; i+=2) rows.push([args[i],args[i+1]])
-          data = handle(await store.make(rows))
+          data = handle(await (op==='constant' ? store : scratch ?? store).make(rows))
         } else if (op === 'invoke') {
           const [cap,config,input] = args
           const handler = handlers?.get(cap)
           if (typeof handler !== 'function') throw new Error('No handler in scope for capability ' + cap)
-          const reply = await handler(input, config)
-          data = reply === undefined ? '-' : handle(reply)
+          scratch?.retain(cap,config,input)
+          const reply = await handler(input, config, incoming)
+          if (reply?.store) imports.set(handle(reply.root),reply.store)
+          data = reply === undefined ? '-' : handle(reply?.root ?? reply)
         } else if (op === 'result') {
           yield request.startsWith('store ') ? args : args[0]
           data = '+'
@@ -539,7 +691,7 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
       }
     } finally {
       call(token + ' ')
-      for (const cursor of cursors.values()) await cursor.return()
+      for (const {cursor} of cursors.values()) await cursor.return()
     }
   }
   async function firstOf(iter) {
@@ -564,21 +716,22 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
     }
     return BigInt(h.slice(dataVersion.length+1))
   }
+  const custom = !!store
   if (postgres !== undefined) {
     if (store || source) throw Error('Multiple storage handlers')
-    store = persistent(await postgresStore(postgres,exchange,access?.owner),exchange,symbol,address,reader)
+    store = persistent(await postgresStore(postgres,exchange,access?.owner),exchange,symbol,address,reader,library)
   }
   if (!store) {
     const io = (typeof source === 'function' ? await source(exchange) : source) ??
       (indexedDB ? await indexed(name,indexedDB,access?.key) : await directory(name,exchange))
-    store = persistent(io,exchange,symbol,address,reader)
+    store = persistent(io,exchange,symbol,address,reader,library)
   }
   // A shared reference lives in the owner's store. Its keys cannot alias
   // ordinary branch names. Proposals use one owner-wide relation.
   if (access?.changes) {
     const write = store.publish
-    store.publish = async (branch,expected,next)=>{
-      const moved = await write(branch,expected,next)
+    store.publish = async (branch,expected,next,incoming)=>{
+      const moved = await write(branch,expected,next,incoming)
       if (moved) {
         const key = typeof branch==='string' ? await symbol(branch) : branch.key
         for (const notify of access.changes) notify(access.owner,key)
@@ -594,7 +747,8 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
     store.head = key=>head(branch(key))
     store.publish = (key,...args)=>durable.publish(branch(key),...args)
   }
-  const stdlib = await firstOf(exchange('stdlib'))
+  // External stores assign their own node identities.
+  const stdlib = custom ? await firstOf(exchange('stdlib')) : dataVersion+'-'+library.root.toString().padStart(78,'0')
   const byteRecord = async raw=>(await firstOf(exchange('store bytes '+hex(raw))))[0]
   const octets = async h=>unhex((await firstOf(exchange('store octets '+handle(h))))[0])
   const readText = async h=>new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(await octets(h))
@@ -612,10 +766,20 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
   // A scope is just a relation. Only its demanded alias has to be functional.
   async function bindingIn(scope, name) {
     const term = await symbol(name)
+    // Only complete, functional projections on local immutable blocks.
+    // No replay of effectful queries, remote reads or witness streams.
+    const block = custom ? undefined : storage.get(store).staged.get(scope) ?? library.blocks.get(scope)
+    const cached = block?.bindings?.get(wholeKey)?.get(term)
+    if (cached) return cached
     let found
-    for await (const witness of evaluate(wholeKey, {scope,term})) {
+    for await (const value of evaluate(wholeKey, {scope,term}, undefined, true)) {
       if (found !== undefined) throw new Error('Ambiguous binding ' + name)
-      found = await at(witness,0)
+      found = value
+    }
+    if (block && found) {
+      block.bindings ??= new Map()
+      if (!block.bindings.has(wholeKey)) block.bindings.set(wholeKey,new Map())
+      block.bindings.get(wholeKey).set(term,found)
     }
     return found
   }
@@ -633,12 +797,12 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
       throw new Error('Alias already bound in scope: ' + name,{cause:error})
     }
   }
-  async function named(fields) {
+  async function named(fields,dest=store) {
     const rows = []
     for (const [name,value] of Object.entries(fields)) {
       if (value !== undefined) rows.push([handle(value),await symbol(name)])
     }
-    return store.make(rows)
+    return dest.make(rows)
   }
   const indices = [await store.make([])]
   async function index(n) {
@@ -654,21 +818,31 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
     for (const [i,v] of values.entries()) if (v !== undefined) rows.push([handle(v),await index(i)])
     return store.make(rows)
   }
-  async function at(h,i) {
-    for await (const [,v] of scan(h,await index(i))) return v
+  async function at(h,i,src=store) {
+    for await (const [,v] of scan(h,await index(i),src)) return v
   }
-  async function apply(program,input) {
-    const argument = typeof input === 'string' ? handle(input) : await named(input)
-    return store.make([[argument,handle(program)]])
+  async function apply(program,input,dest=store) {
+    const argument = typeof input === 'string' ? handle(input) : await named(input,dest)
+    return dest.make([[argument,handle(program)]])
   }
-  async function* evaluate(program,input,options) {
-    for await (const event of stream(await apply(program,input),options)) {
-      const result = await at(event,0)
+  async function* evaluate(program,input,options,valueOnly=false) {
+    const scratch = storage.get(store)?.frame()
+    const request = handle(await apply(program,input,scratch))
+    for await (const event of exchange(valueOnly ? 'value '+request : request,{...options,scratch})) {
+      const result = await at(event,0,scratch)
       if (result === undefined) {
+        scratch?.retain(event)
+        const missingKey = await at(event,3)
+        if (missingKey !== undefined && options?.onMissing) {
+          await options.onMissing(missingKey)
+          return
+        }
         const error = new Error('Unresolved graph request')
         error.event = event
+        error.missingKey = missingKey
         throw error
       }
+      scratch?.retain(result)
       yield result
     }
   }
@@ -711,12 +885,15 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
     }
   }
   // Bootstrap the whole-key evaluator with the store's exact-key cursor.
-  let wholeKey
-  for await (const [,program] of scan(stdlib,await symbol('lookup'))) {
-    if (wholeKey !== undefined) throw new Error('Ambiguous stdlib lookup')
-    wholeKey = program
+  let wholeKey = custom ? undefined : library.wholeKey
+  if (!wholeKey) {
+    for await (const [,program] of scan(stdlib,await symbol('lookup'))) {
+      if (wholeKey !== undefined) throw new Error('Ambiguous stdlib binding')
+      wholeKey = program
+    }
+    if (!wholeKey) throw new Error('Missing stdlib binding')
+    if (!custom) library.wholeKey = wholeKey
   }
-  if (!wholeKey) throw new Error('Missing stdlib lookup')
   const empty = await index(0)
   const capability = async (key,plan = empty) => store.make([[await record(plan),handle(key)]])
   // Authorize exactly one mutable head. The graph constructs the version
@@ -842,15 +1019,34 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
     }
     return pair(await store.make(left),await pair(value,await store.make(bound)))
   }
-  const contextHead = 'graphlang.context'
+  const contextHead = 'graphlang.rewrites'
+  // Import a pre-journal context once as the genesis state.
+  let initialized
+  async function contextTip() {
+    const head = await store.head(contextHead)
+    if (head || initialized) return head
+    const state = await store.head('graphlang.context')
+    if (state) await store.publish(contextHead,undefined,await invoke('commit',{state}))
+    initialized = true
+    return store.head(contextHead)
+  }
+  let latest
+  async function stateOf(version) {
+    if (!version) return empty
+    const block = storage.get(store)?.staged.get(version)
+    if (block && latest?.block===block) return latest.state
+    const state = await invoke('state',version)
+    if (block && state) latest = {block,state}
+    return state
+  }
   // Offers are capabilities of this connection. Disconnect drops their
   // entire scope, including on process termination.
   let offers
   const references = new Map()
-  const contextScope = async term => {
+  const offered = async term => {
     if (offers && term) for await (const _ of scan(offers,term)) return offers
-    return (await store.head(contextHead)) ?? empty
   }
+  const contextScope = async term => await offered(term) ?? stateOf(await contextTip())
   async function announce(term,root,contexts) {
     contexts ??= [{session:await text(access.sid)}]
     const after = await store.make(await Promise.all(contexts.map(async fields=>[await clause(fields,root),term])))
@@ -886,33 +1082,81 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
   }
   // A subscription belongs to the authenticated channel. Only transport
   // continuations are ephemeral. Definitions survive reopening the store.
-  function refresh(sub,scope) {
+  // Replay an earlier answer only while the same context still has a
+  // derivation for the term. Revocation also interrupts outstanding pulls.
+  async function authorized(sub) {
+    if (!sub.active) return false
+    const scope = await contextScope(sub.term)
+    if (scope===sub.scope) return sub.active
+    // A delivery can span many nodes while another version is queued.
+    // Check the current head every time, share its proof only for this
+    // subscription and its original bound context.
+    const bound = sub.bound
+    if (sub.replay?.scope===scope && sub.replay.bound===bound) return sub.active
+    const context = await contextFor(scope,sub.ch,sub.context)
+    const proof = await invoke('replay',{scope,term:sub.term,context,bound})
+    if (!proof || !sub.active || sub.bound!==bound) return false
+    sub.replay = {scope,bound,proof}
+    return true
+  }
+  async function observe(sub,scope) {
+    const results = []
+    const deliver = async (value,old) => {
+      if (sub.ch!==local) {
+        if (value && !await authorized(sub)) return sub.active
+        // A retraction must not disclose an answer withheld on revocation.
+        if (old && !sub.sent.delete(old)) return sub.active
+        if (value && sub.live) sub.sent.add(value)
+      }
+      if (sub.active && await sub.emit(value,old) === false) sub.active = false
+      return sub.active
+    }
+    if (!sub.active || sub.scope===scope) return
+    const context = await contextFor(scope,sub.ch,sub.context)
+    sub.scope = scope
+    sub.bound = context
+    await runIn(scope,sub.term,context,async (root,proof)=>{
+      if (sub.live) results.push([root,proof])
+      return sub.results === undefined ? deliver(root) : sub.active
+    })
+    if (!sub.live || !sub.active) return
+    const after = await store.make(results)
+    if (sub.results !== undefined) {
+      await query('delta',{before:sub.results,after},async change=>{
+        for await (const [,root] of scan(change,await symbol('before')))
+          if (!await deliver(undefined,root)) return false
+        for await (const [,root] of scan(change,await symbol('after')))
+          if (!await deliver(root)) return false
+        return sub.active
+      })
+    }
+    sub.results = after
+  }
+  function refresh(sub) {
+    // A wake is only a hint. Replay from the listener's last version even
+    // when several writes share a single filesystem notification.
+    const transientScope = offers
     sub.pending = sub.pending.then(async()=>{
       if (!sub.active) return
-      const results = []
-      const deliver = async (value,old) => {
-        if (sub.active && await sub.emit(value,old) === false) sub.active = false
-        return sub.active
+      if (transientScope) for await (const _ of scan(transientScope,sub.term)) {
+        sub.version = await contextTip()
+        sub.initial = true
+        return observe(sub,transientScope)
       }
-      scope = await (scope ?? contextScope(sub.term))
-      if (!sub.active || sub.scope===scope) return
-      sub.scope = scope
-      await runIn(scope,sub.term,await contextFor(scope,sub.ch,sub.context),async (root,proof)=>{
-        if (sub.live) results.push([root,proof])
-        return sub.results === undefined ? deliver(root) : sub.active
-      })
-      if (!sub.live || !sub.active) return
-      const after = await store.make(results)
-      if (sub.results !== undefined) {
-        await query('delta',{before:sub.results,after},async change=>{
-          for await (const [,root] of scan(change,await symbol('before')))
-            if (!await deliver(undefined,root)) return false
-          for await (const [,root] of scan(change,await symbol('after')))
-            if (!await deliver(root)) return false
-          return sub.active
-        })
+      const tip = await contextTip()
+      const pending = []
+      if (sub.initial && sub.version!==tip) {
+        for (let v=tip; v!==sub.version; v=await invoke('parents',v)) {
+          if (!v) throw Error('Disconnected context history')
+          pending.push(v)
+        }
+      } else pending.push(tip)
+      sub.initial = true
+      for (const version of pending.reverse()) {
+        if (!sub.active) return
+        await observe(sub,await stateOf(version))
+        sub.version = version
       }
-      sub.results = after
     })
     return sub.pending
   }
@@ -937,7 +1181,7 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
   }
   async function listen(ch,id,term,context,emit,live) {
     if (ch.demands.has(id)) return denied()
-    const sub = {ch,term,context,emit,live,active:true,pending:Promise.resolve()}
+    const sub = {ch,term,context,emit,live,sent:new Set(),active:true,pending:Promise.resolve()}
     ch.demands.set(id,sub)
     try {
       if (live) {
@@ -985,14 +1229,16 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
   }
   async function updateScope(edit,branch=contextHead,refs=store) {
     for (;;) {
-      const head = await refs.head(branch)
-      const node = head ?? empty
+      const journal = branch===contextHead && refs===store
+      const head = journal ? await contextTip() : await refs.head(branch)
+      const node = journal ? await stateOf(head) : head ?? empty
       const effect = await edit(node)
       const {before,after} = effect
       if (!before && !after) return denied()
       const scope = await invoke('change',{node,before,after})
-      if (scope === head) return {...effect,scope}
-      if (!await refs.publish(branch,head,scope)) continue
+      if (scope === node) return {...effect,scope}
+      const next = journal ? await invoke('commit',{state:scope,previous:head}) : scope
+      if (!await refs.publish(branch,head,next,effect.incoming)) continue
       if (branch !== contextHead && refs !== transient) return {...effect,scope}
       const keys = new Set()
       for (const delta of [before,after]) if (delta)
@@ -1002,7 +1248,7 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
         if (!target) return
         const {ch,id,sub} = target
         const retire = () => { if (ch.demands.get(id) === sub) stop(ch,id) }
-        refresh(sub,scope).then(()=>{if (!sub.active) retire()},retire)
+        refresh(sub).then(()=>{if (!sub.active) retire()},retire)
       })
       return {...effect,scope}
     }
@@ -1025,7 +1271,15 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
         signal?.throwIfAborted()
         await listen(ch,id,term,env,(root,old)=>onResult(root && {store,root,lookup,query,call:invoke},old),live)
       } else {
-        ch.sinks.set(id,async (root,old,token)=>onResult(root && await view(ch.send,term,root,token),old))
+        ch.sinks.set(id,async (root,old,token)=>{
+          if (!root) return onResult(undefined,old)
+          // During delivery read the pinned answer. A retained view must
+          // subsequently derive the exact root again from the live term.
+          let key = token
+          const incoming = await view(ch.send,()=>key,root,token)
+          try { return await onResult(incoming,old) }
+          finally { key = term }
+        })
         handler(term)
         await ch.send([live?'listen':'query',id,term].join(' '))
       }
@@ -1037,17 +1291,20 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
   // A sub-peer names an exact path. No prefix or ancestor confers authority.
   const subpeer = (parent,role) => invoke('subpeer',{parent,role})
   const receivers = new Map()
-  function accept(term,receive,{grant=term,resident=false,relay=false}={}) {
+  function accept(term,receive,{grant=term,relay=false,reply=false}={}) {
     if (receivers.has(term)) throw Error('Handler already in scope')
-    const entry = {grant,receive,resident,relay}
+    const entry = {grant,receive,relay,reply}
     receivers.set(term,entry)
     return () => { if (receivers.get(term) === entry) receivers.delete(term) }
   }
   // Only this delivery authorizes pulling the submitted graph. Neither the
   // destination program nor an arbitrary store operation comes from the wire.
   async function offer(ch,root,send,sub,from=store) {
-    const token = crypto.randomUUID()
-    const copy = {from,allowed:new Set([root])}
+    if (!senders.has(ch.send)) senders.set(ch.send,new WeakMap())
+    const stores = senders.get(ch.send)
+    if (!stores.has(from)) stores.set(from,crypto.randomUUID())
+    const token = crypto.randomUUID()+(upstream.has(from) ? '' : '.'+stores.get(from))
+    const copy = {from,root,sub,streams:new Map(),reached:new Set([root])}
     if (sub) sub.delivery = token
     ch.copies ??= new Map()
     ch.copies.set(token,copy)
@@ -1055,7 +1312,7 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
     finally {
       if (sub) delete sub.delivery
       ch.copies.delete(token)
-      await copy.stream?.return()
+      for (const stream of copy.streams.values()) await stream.return()
     }
   }
   async function submit(peer,term,root,from=store) {
@@ -1079,29 +1336,31 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
       grant = await subpeer(await lookup(program,'namespace'),term)
       fn = await lookup(program,'forward')
     }
-    return {grant,authority,receive:async (input,_,source)=>{
+    return {grant,authority,receive:async ({root:input},_,source)=>{
       const fresh = await text(crypto.randomUUID())
       const edit = await updateScope(async scope=>effectOf(fn,{scope,term,input,actor:source.actor,
-        snapshot:await source.permit(scope),program,directory:await directoryRoot(),fresh},source.signal))
+        snapshot:await source.permit(scope),program,directory:await directoryRoot(),fresh},source.signal,undefined,source.view))
       return edit.receipt
     }}
   }
   // A live call uses the same one-use copy tickets in both directions.
   // The return sink is private to this channel and this invocation.
-  async function exchangeCall(ch,op,destination,term,input) {
+  async function exchangeCall(ch,op,destination,term,input,receive,from=store) {
     const id = crypto.randomUUID()
-    let answer
+    if (typeof receive!=='function') throw TypeError('Expected a remote result callback')
+    let answer, received = false
     ch.sinks.set(id,async (root,_,token)=>{
-      if (!root || answer!==undefined) return denied()
-      const value = await view(ch.send,term,root,token)
-      try { answer = await adopt(store,value,root) }
+      if (!root || received) return denied()
+      received = true
+      const value = await view(ch.send,token,root,token)
+      try { answer = await receive(value) }
       finally { value.close() }
       return false
     })
     try {
-      const status = await offer(ch,input,token=>ch.send([op,destination,term,input,token,id].join(' ')))
-      if (status==='none' && !answer) return
-      if (status!=='ok' || !answer) return denied()
+      const status = await offer(ch,input,token=>ch.send([op,destination,term,input,token,id].join(' ')),undefined,from)
+      if (status==='none' && !received) return
+      if (status!=='ok' || !received) return denied()
       return answer
     } finally { ch.sinks.delete(id) }
   }
@@ -1119,18 +1378,25 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
     if (!target) return denied()
     return target
   }
-  function remoteHandler(device,term,{direct=!endpoint}={}) {
+  async function callPeer(peer,term,input,receive) {
+    const ch = channels.get(peer)
+    if (access || source || !ch?.device) return denied()
+    address(term)
+    address(input)
+    return exchangeCall(ch,'direct',ch.device,term,input,receive)
+  }
+  function remoteHandler(device,term,{direct=!endpoint,receive}={}) {
     address(device)
     address(term)
     return async input=>{
       if (access || source) return denied()
       if (direct) {
         const target = await deviceChannel(device,await lookup(stdlib,'services'))
-        return exchangeCall(target,'direct',device,term,input)
+        return callPeer(target.key,term,input,receive)
       }
       const ch = channels.get(await connected())
       if (!ch?.actor) return denied()
-      return exchangeCall(ch,'relay',device,term,input)
+      return exchangeCall(ch,'relay',device,term,input,receive)
     }
   }
   async function transfer(ch,op,device,term,input,token,id) {
@@ -1144,15 +1410,27 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
       if (!ch.res) return denied()
       const scope = await lookup(stdlib,'services')
       const target = await deviceChannel(device,scope)
-      const data = await view(ch.send,term,input,token)
+      // Construct the envelope in the incoming view. The relay can serve
+      // the actor locally and forward only demanded edges of the argument.
+      const data = await view(ch.send,token,input,token)
       try {
-        const body = await invoke('delivery',{actor:ch.actor,input:await adopt(store,data,input)},{scope})
-        result = await exchangeCall(target,'invoke',device,term,body)
+        const actor = await data.adopt(graph,ch.actor)
+        const body = await data.call('delivery',{actor,input},{scope})
+        return await exchangeCall(target,'invoke',device,term,body,async answer=>{
+          await offer(ch,answer.root,key=>ch.send(['answer',id,answer.root,key].join(' ')),undefined,answer.store)
+          return 'ok'
+        },data.store) ?? 'none'
       } finally { data.close() }
     } else {
       // Only our authenticated outward connection can attest an origin.
       // Inbound clients cannot supply an actor or invoke an unexported port.
-      if (ch!==session || ch.res || device!==ch.device || !receivers.get(term)?.relay) return denied()
+      const entry = receivers.get(term)
+      if (device!==ch.device) return denied()
+      // Returning a full result to an inbound caller requires explicit export.
+      // Neither a submission port nor a relay grant alone allows that read.
+      if (ch.res) {
+        if (op!=='direct' || !entry?.reply) return denied()
+      } else if (ch!==session || !entry?.relay) return denied()
       // A direct request retains this connection's server context.
       // Only a relayed envelope supplies a distinct client principal.
       result = await deliver(ch,term,input,token,op==='invoke')
@@ -1177,20 +1455,20 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
       if (!grant || ch.lifetime.signal.aborted || receivers.get(term) !== mounted) return denied()
       return grant
     }
-    if (entry.resident) await references.get(entry.grant)?.()
+    await references.get(entry.grant)?.()
     if (!relayed) await permit(await contextScope(entry.grant))
-    const incoming = await view(ch.send,term,root,token)
+    const incoming = await view(ch.send,token,root,token)
     try {
-      let value = entry.resident && !relayed ? root : await adopt(store,incoming,root)
       if (relayed) {
-        const actor = await lookup(value,'actor')
+        const actor = await incoming.lookup(root,'actor')
+        await adopt(store,incoming,actor)
         const fields = {side:await symbol('client')}
         for (const key of ['user','client','session']) fields[key] = await lookup(actor,key)
         ch = {...ch,actor,fields,principal:await frame(fields),identity:undefined}
-        value = await lookup(value,'input')
+        incoming.root = await incoming.lookup(root,'input')
       }
       const grant = await permit(await contextScope(entry.grant))
-      const receipt = await entry.receive(value,grant,{peer:ch.key,identity:ch.identity,actor:ch.actor,signal:ch.lifetime.signal,permit})
+      const receipt = await entry.receive(incoming,grant,{view:incoming,peer:ch.key,identity:ch.identity,actor:ch.actor,signal:ch.lifetime.signal,permit})
       if (receipt === undefined || receipt === 'ok') return 'ok'
       address(receipt)
       return receipt
@@ -1202,10 +1480,13 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
     const scope = await lookup(await lookup(stdlib,'group'),'replica')
     const algorithm = 'Ed25519'
     const bytes = message=>encoder.encode('graphlang signed node\0'+message)
-    const verify = new Map([[await lookup(scope,'verify'),async request=>{
-      const message = await lookup(request,'message')
-      const signature = await octets(await lookup(request,'signature'))
-      const key = await crypto.subtle.importKey('raw',await octets(await lookup(request,'author')),algorithm,false,['verify'])
+    const verify = new Map([[await lookup(scope,'verify'),async (request,_,incoming)=>{
+      const read = h=>upstream.get(incoming?.store)?.routes.has(h) ? incoming : graph
+      const field = name=>read(request).lookup(request,name)
+      const raw = h=>read(h).octets(h)
+      const message = await field('message')
+      const signature = await raw(await field('signature'))
+      const key = await crypto.subtle.importKey('raw',await raw(await field('author')),algorithm,false,['verify'])
       if (await crypto.subtle.verify(algorithm,key,signature,bytes(message))) return message
     }]])
     if (!keys) return {verify}
@@ -1214,11 +1495,190 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
       byteRecord(new Uint8Array(await crypto.subtle.sign(algorithm,keys.privateKey,bytes(message))))]])
     return {author,sign,verify}
   }
+  // A signing key belongs to a device, never to a replicated graph. Browser
+  // keys stay non-exportable. Node keeps the key outside project checkouts.
+  const groupScope = async ()=>lookup(await lookup(stdlib,'group'),'replica')
+  async function enrollment() {
+    if (access || source) return denied()
+    if (endpoint) await connected()
+    const member = endpoint ? session?.device :
+      await invoke('member',(await localPrincipal()).actor,{scope:await lookup(stdlib,'home')})
+    if (!member || session?.identity?.visitor || session?.identity?.app) return denied()
+    return member
+  }
+  async function storedKey(member,create) {
+    const algorithm = 'Ed25519'
+    const generate = extractable=>crypto.subtle.generateKey(algorithm,extractable,['sign','verify'])
+    const namespace = endpoint ? new URL(endpoint,globalThis.location?.href).href : ''
+    if (indexedDB) {
+      const id = await digestText(JSON.stringify([name,namespace,member]))
+      const opening = indexedDB.open('graphlang.device.keys',1)
+      opening.onupgradeneeded = ()=>opening.result.createObjectStore('keys')
+      const db = await new Promise((resolve,reject)=>{
+        opening.onsuccess = ()=>resolve(opening.result)
+        opening.onerror = ()=>reject(opening.error)
+      })
+      try {
+        const fresh = create && await generate(false)
+        return await new Promise((resolve,reject)=>{
+          const tx = db.transaction('keys',create?'readwrite':'readonly')
+          const keys = tx.objectStore('keys'), prior = keys.get(id)
+          prior.onsuccess = ()=>{ if (fresh && !prior.result) keys.add(fresh,id) }
+          tx.oncomplete = ()=>resolve(prior.result ?? (fresh || undefined))
+          tx.onabort = ()=>reject(tx.error)
+        })
+      } finally { db.close() }
+    }
+    if (!globalThis.process?.versions?.node) return denied()
+    const fs = await import('node:fs/promises')
+    const {join,resolve} = await import('node:path')
+    const dir = join((await import('node:os')).homedir(),'.graphlang','devices')
+    const file = join(dir,await digestText(JSON.stringify([resolve(name),namespace,member])))
+    let encoded
+    try { encoded = await fs.readFile(file) }
+    catch (error) {
+      if (error.code!=='ENOENT') throw error
+      if (!create) return
+      await fs.mkdir(dir,{recursive:true,mode:0o700})
+      const temp = join(dir,crypto.randomUUID())
+      const fresh = await generate(true)
+      try {
+        await fs.writeFile(temp,new Uint8Array(await crypto.subtle.exportKey('pkcs8',fresh.privateKey)),{mode:0o600,flag:'wx'})
+        try { await fs.link(temp,file) } catch (e) { if (e.code!=='EEXIST') throw e }
+      } finally { await fs.rm(temp,{force:true}) }
+      encoded = await fs.readFile(file)
+    }
+    const {createPublicKey,createPrivateKey} = await import('node:crypto')
+    const publicKey = createPublicKey(createPrivateKey({key:encoded,format:'der',type:'pkcs8'}))
+    return {privateKey:await crypto.subtle.importKey('pkcs8',encoded,algorithm,false,['sign']),
+      publicKey:await crypto.subtle.importKey('spki',publicKey.export({format:'der',type:'spki'}),algorithm,true,['verify'])}
+  }
+  async function groupMember() {
+    const member = await enrollment()
+    const {author} = await signatures(signingKey ?? await storedKey(member,true))
+    return {member,author}
+  }
+  async function createGroup({state=empty,endpoint:address,id}={}) {
+    const scope = await groupScope()
+    const founder = await invoke('card',await groupMember(),{scope})
+    const decision = await invoke('quorum',{threshold:await index(1)},{scope})
+    const seed = await invoke('bootstrap',{founder,decision,state},{scope})
+    const here = address ? await text(new URL(address,globalThis.location?.href).href) : await lookup(seed,'here')
+    return group(id ?? await text(crypto.randomUUID()),{initial:{root:await lookup(seed,'root'),here}})
+  }
+  // The invitation pins the approved root. A transport may supply its
+  // contents but cannot substitute a different roster or decision program.
+  async function joinGroup(id,{root}={}) {
+    address(root)
+    const peer = await connected()
+    const {member,author} = await groupMember()
+    let initial
+    await depend(id,async view=>{
+      if (!view || initial) return denied()
+      const snapshot = await adopt(store,view,view.root)
+      if (await lookup(snapshot,'root')!==root) return denied()
+      const keys = await lookup(root,'keys')
+      await query('lookup',{scope:keys,term:author},async answer=>{
+        if (initial || await at(answer,0)!==member) return denied()
+        initial = {root,here:member}
+      })
+    },{peer})
+    if (!initial) return denied()
+    return group(id,{initial})
+  }
+  // Private to the instance that performed the IO. Journal transitions
+  // can be retried by updateScope. External calls must stay outside it.
+  const journals = new Map()
+  function effects(group) {
+    if (!journals.has(group)) journals.set(group,openJournal(group))
+    return journals.get(group)
+  }
+  async function openJournal(group) {
+    const scope = await lookup(stdlib,'effects')
+    const key = await invoke('key',{group},{scope})
+    const context = await frame({local:empty})
+    const current = async term=>localResult(term,await contextScope(term),context)
+    const handlers = new Map()
+    let closed = false
+    const transition = async (op,args)=>{
+      const fn = await lookup(scope,op), input = await named(args)
+      return (await updateScope(scope=>effectOf(fn,{group,scope,input}))).receipt
+    }
+    const completeUndo = (id,witness)=>transition('complete',{id,witness})
+    async function undo(id) {
+      if (closed) return denied()
+      // The durable claim also leaves a manual task if the inverse
+      // fails, gives no witness, or the device exits during the call.
+      const entry = await transition('claim',{id})
+      const table = []
+      for (const cap of handlers.keys()) table.push([await capability(cap),cap])
+      const witness = await invoke('reverse',{entry,handlers:await store.make(table)},{scope,handlers})
+      return witness ? completeUndo(id,witness) : entry
+    }
+    async function reconcile(snapshot,book) {
+      if (!snapshot || !book) return
+      for await (const [entry,id] of await store.rows(book)) {
+        await query('due',{entry,snapshot},async ()=>{
+          try { await undo(id) }
+          catch (error) {
+            // A concurrent claim or a failed inverse leaves the journal
+            // authoritative. Never repeat an uncertain external action.
+            if (error.event===undefined) console.warn('Effect reversal failed. Check the local undo task.',id)
+          }
+        },{scope})
+      }
+    }
+    async function register(cap,perform,{reverse,title='Undo effect',snapshot}={}) {
+      if (closed) return denied()
+      if (typeof perform!=='function' || (reverse!==undefined && typeof reverse!=='function'))
+        throw TypeError('Expected effect handlers')
+      const inverse = reverse && await subpeer(group,cap)
+      if (inverse) {
+        if (handlers.has(inverse) && handlers.get(inverse)!==reverse) throw Error('Reversal already registered')
+        handlers.set(inverse,reverse)
+      }
+      const label = await text(title)
+      let active = true
+      const handler = async (input,config)=>{
+        if (!active || closed) return denied()
+        const id = await text(crypto.randomUUID())
+        const source = snapshot ?? await current(group) ?? denied()
+        await transition('begin',{id,snapshot:source,capability:cap,input,title:label,reverse:inverse})
+        const result = await perform(input,config,id)
+        if (result===undefined) return
+        const entry = await transition('finish',{id,result})
+        await reconcile(await current(group),await pair(entry,id))
+        return result
+      }
+      handler.close = ()=>{
+        active = false
+        if (inverse && handlers.get(inverse)===reverse) handlers.delete(inverse)
+      }
+      return handler
+    }
+    async function entries(book) {
+      const result = []
+      if (book) for await (const [entry,id] of await store.rows(book)) {
+        const item = {id,entry}
+        for (const field of ['started','record','task','proof','witness'])
+          item[field] = await bindingIn(entry,field)
+        result.push(item)
+      }
+      return result
+    }
+    return {close:()=>{closed=true;handlers.clear();journals.delete(group)},register,undo,completeUndo,read:async ()=>entries(await current(key)),
+      watch:(receive,{signal}={})=>depend(key,async v=>{if(v) return receive(await entries(v.root))},{live:true,signal}),
+      follow:()=>depend(group,async v=>{if(v) await reconcile(v.root,await current(key))},{live:true})}
+  }
+  async function effect(group,cap,perform,options) {
+    return (await effects(group)).register(cap,perform,options)
+  }
   // The UI operates on a particular observed version. Keep the head in
   // the signed proposal even if a newer version arrives during editing.
   async function group(id,{initial,key=signingKey}={}) {
-    const scope = await lookup(await lookup(stdlib,'group'),'replica')
-    const {author,sign,verify} = await signatures(key)
+    const scope = await groupScope()
+    const device = endpoint && await enrollment()
+    const {author,sign,verify} = await signatures(key ?? await storedKey(device || await enrollment(),false))
     const board = await mount(id,scope,initial,{handlers:verify})
     const context = await frame({local:empty})
     const current = async ()=>await localResult(id,await contextScope(id),context) ?? denied()
@@ -1227,16 +1687,20 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
       if (!answer) throw Error('Group request unavailable: '+name)
       return answer
     }
-    async function cast(root,change,operation) {
+    async function cast(root,head,change,operation) {
+      const snapshot = await current()
+      await required('prepare',{snapshot,root,head})
       if (!sign) throw Error('Missing device signing key')
-      const input = await required(operation,{group:id,root,author,change},sign)
+      if (device && device!==session?.device) return denied()
+      const input = await required(operation,{group:id,root,author,change,snapshot},sign)
       await board.local('record',input)
       return change
     }
-    async function vote(change,operation) {
-      const snapshot = await current()
+    async function vote(change,operation,branch) {
+      const currentView = await current()
+      const snapshot = branch ? await required('branch',{snapshot:currentView,root:branch}) : currentView
       await required('review',{snapshot,change})
-      return cast(await lookup(snapshot,'root'),change,operation)
+      return cast(await lookup(snapshot,'root'),await lookup(snapshot,'head'),change,operation)
     }
     async function describeRoot(root) {
       const members = []
@@ -1244,7 +1708,7 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
         members.push({member,author,user:await lookup(member,'user'),client:await lookup(member,'client')})
       return {members,decision:await lookup(root,'decision'),writes:await lookup(root,'writes')}
     }
-    async function describe(snapshot) {
+    async function describe(snapshot,history=snapshot) {
       const root = await lookup(snapshot,'root'), head = await lookup(snapshot,'head')
       const config = await describeRoot(root), proposals = []
       for await (const [,change] of await store.rows(await lookup(snapshot,'requests'))) {
@@ -1254,11 +1718,23 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
           votes.push({member,choice:await readText(choice)})
         const revision = await bindingIn(change,'revision')
         proposals.push({id:change,votes,approved:!!await bindingIn(review,'approved'),
-          ...(revision && {...await describeRoot(revision),state:await lookup(revision,'state'),revision}),
+          ...(revision && {...await describeRoot(revision),state:await lookup(revision,'state'),revision,
+            choice:await bindingIn(revision,'choice'),discarded:await bindingIn(revision,'discarded')}),
           key:await bindingIn(change,'key'),value:await bindingIn(change,'value')})
       }
-      const propose = async (name,args)=>cast(root,await required(name,{root,head,...args}),'endorse')
-      return {root,head,state:await invoke('state',head),...config,proposals,
+      const node = await bindingIn(root,'merge')
+      let merge
+      if (node) {
+        const options = []
+        for await (const [,option] of await store.rows(await lookup(node,'options'))) {
+          const tip = await required('branch',{snapshot:history,root:option})
+          options.push({option,root:await lookup(tip,'root'),state:await invoke('state',await lookup(tip,'head'))})
+        }
+        merge = {node,base:await lookup(node,'base'),options}
+      }
+      const propose = async (name,args)=>cast(root,head,await required(name,{root,head,...args}),'endorse')
+      return {root,head,state:await invoke('state',head),...config,proposals,merge,
+        choose:option=>propose('choose',{snapshot:history,option}),
         propose:state=>propose('propose',{state}),
         invite:async ({member,author,endpoint})=>propose('invite',{member,author,
           endpoint:endpoint && await text(new URL(endpoint,globalThis.location?.href).href)}),
@@ -1271,22 +1747,203 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
           }
           return propose('consensus',{decision})
         },
-        add:async (key,value)=>cast(root,await named({key,value}),'endorse')}
+        add:async (key,value)=>cast(root,head,await named({key,value}),'endorse')}
     }
-    return {id,close:board.close,read:async ()=>describe(await current()),
+    const transaction = await lookup(stdlib,'transaction')
+    const txCall = (name,args)=>invoke(name,args,{scope:transaction})
+    const queueKey = destination=>txCall('queue',{group:id,destination:destination?.id ?? destination})
+    async function requirements(tx,missing) {
+      const types = await lookup(tx,'types'), result = []
+      for await (const [,key] of await store.rows(missing ?? empty)) {
+        const name = await readText(key)
+        result.push({name,type:await lookup(types,name)})
+      }
+      return result
+    }
+    async function commit(tx,destination,prior) {
+      // Evaluate the supplied result program without authority to sign,
+      // perform IO, or modify the store. Only the fixed transition gets keys.
+      const plan = await txCall('plan',{tx})
+      if (!plan) throw Error('Transaction has no result')
+      if (!sign || (device && device!==session?.device)) return denied()
+      destination = destination?.id ?? destination
+      const key = destination===undefined ? undefined : await queueKey(destination)
+      const input = await named({tx,destination,prior,key,author,plan})
+      const fn = await lookup(transaction,'commit')
+      const handlers = new Map([...sign,...verify])
+      let receipt
+      try {
+        const edit = await updateScope(scope=>effectOf(fn,{scope,term:id,input},undefined,handlers))
+        receipt = edit.receipt
+      } catch (error) {
+        if (error.event!==undefined && destination===undefined) {
+          const missing = await requirements(tx,await bindingIn(plan,'missing'))
+          if (missing.length) throw Object.assign(Error('Unresolved transaction inputs: '+missing.map(x=>x.name).join(', '),
+            {cause:error}),{missing})
+        }
+        throw error
+      }
+      const task = await bindingIn(receipt,'task')
+      return {id:await lookup(receipt,'id'),head:await bindingIn(receipt,'head'),
+        change:await bindingIn(receipt,'change'),task:task && await describeTask(task,destination)}
+    }
+    async function describeTask(node,destination) {
+      const tx = await lookup(node,'tx')
+      const holes = await bindingIn(node,'missing') ?? empty
+      const missing = await requirements(tx,holes)
+      return {node,id:await lookup(tx,'id'),request:await lookup(node,'request'),
+        change:await bindingIn(node,'change'),missing,
+        async provide(alias,value) {
+          await lookup(holes,alias)
+          const name = await symbol(alias)
+          if (typeof value==='function') {
+            // Avoid prompting for an already satisfied or superseded task.
+            // The conditional write checks the same row again after the IO.
+            let live = false
+            await depend(await queueKey(destination),v=>{ if (v.root===node) live=true })
+            if (!live || !sign || (device && device!==session?.device)) return denied()
+            await required('prepare',{snapshot:await current(),root:await lookup(tx,'root'),head:await lookup(tx,'head')})
+            const prompt = await txCall('prompt',{tx,name})
+            const result = await lookup(prompt,'result')
+            const handlers = new Map([[await lookup(prompt,'handler'),value]])
+            value = await invoke('run',{operation:name,result,request:node},{scope:await lookup(stdlib,'io'),handlers})
+            if (value===undefined) throw Error('No valid IO witness')
+          }
+          const next = await txCall('supply',{tx,name,value})
+          return commit(next,destination,node)
+        }}
+    }
+    async function tasks(destination) {
+      const list = []
+      await depend(await queueKey(destination),async v=>{list.push(await describeTask(v.root,destination))})
+      return list
+    }
+    async function watchTasks(destination,receive,{signal}={}) {
+      return depend(await queueKey(destination),async (view,old)=>
+        receive(view && await describeTask(view.root,destination),old),{live:true,signal})
+    }
+    // Each queue has one live set of ports. The graph joins open requirements
+    // to those ports. Only the callbacks and their lifetimes are local.
+    const subscriptions = new Map()
+    async function handleTasks(destination,handlers,{signal,onError=console.error}={}) {
+      const key = await queueKey(destination)
+      const io = await lookup(stdlib,'io'), ports = new Map()
+      for (const {name,result,run} of handlers) {
+        const port = await invoke('handler',{operation:await symbol(name),result},{scope:io})
+        if (!port || ports.has(port) || typeof run!=='function') throw Error('Invalid or duplicate IO handler')
+        ports.set(port,{name,run})
+      }
+      const bindings = await store.make([...ports.keys()].map(port=>[port,port]))
+      signal?.throwIfAborted()
+      if (subscriptions.has(key)) throw Error('Task handlers already registered for this scope')
+      const controller = new AbortController()
+      const stop = ()=>{
+        if (controller.signal.aborted) return
+        signal?.removeEventListener('abort',stop)
+        subscriptions.delete(key)
+        controller.abort()
+      }
+      subscriptions.set(key,stop)
+      signal?.addEventListener('abort',stop,{once:true})
+      try {
+        await depend(key,async view=>{
+          if (!view) return
+          const entry = view.root
+          const fail = error=>{
+            if (!controller.signal.aborted) onError(error,entry)
+          }
+          try {
+            const port = await txCall('route',{entry,bindings})
+            if (!port || controller.signal.aborted) return
+            const {name,run} = ports.get(port)
+            const task = await describeTask(entry,destination)
+            // A suspended prompt must not block other deliveries or teardown.
+            void task.provide(name,async request=>{
+              controller.signal.throwIfAborted()
+              const value = await run(request,controller.signal)
+              controller.signal.throwIfAborted()
+              return value
+            }).catch(fail)
+          } catch (error) { fail(error) }
+        },{live:true,signal:controller.signal})
+      } catch (error) { stop(); throw error }
+      return stop
+    }
+    async function prepare() {
+      const snapshot = await current()
+      const root = await lookup(snapshot,'root'),head = await lookup(snapshot,'head')
+      const token = await text(crypto.randomUUID()), slots = new Map()
+      const templates = {scope:await lookup(stdlib,'template')}
+      let program = lookup(transaction,'identity'), busy = false, finished = false
+      const edit = ()=>{
+        if (busy || finished) throw Error('Transaction is already committing or committed')
+      }
+      return {
+        addVar(name) {
+          edit()
+          if (typeof name!=='string' || !name || name.includes('\0') || slots.has(name))
+            throw Error('Expected a unique variable name')
+          const slot = {type:empty}
+          const variable = {
+            setType(type) { edit(); slot.type=type; return variable },
+            setVal(value) { edit(); slot.value=value; return variable }
+          }
+          slots.set(name,{slot,variable})
+          return variable
+        },
+        setProgram(fn) { edit(); program=fn },
+        setResult(value) {
+          edit()
+          for (const [name,{variable}] of slots) if (value===variable) {
+            program=symbol(name).then(key=>invoke('input',{key},templates))
+            return
+          }
+          program=invoke('literal',{value},templates)
+        },
+        async commit(destination) {
+          edit()
+          busy=true
+          try {
+            const types = [], values = []
+            for (const [name,{slot}] of slots) {
+              const key = await symbol(name)
+              types.push([handle(await slot.type),key])
+              if (slot.value!==undefined) values.push([handle(await slot.value),key])
+            }
+            const tx = await named({group:id,id:token,root,head,types:await store.make(types),
+              values:await store.make(values),result:await program})
+            const result = await commit(tx,destination)
+            finished = true
+            return result
+          } finally { busy=false }
+        }
+      }
+    }
+    const journal = await effects(id)
+    let stop
+    try { stop = await journal.follow() } catch (error) { board.close(); throw error }
+    return {id,prepare,tasks,watchTasks,handleTasks,close:()=>{
+      for (const cancel of subscriptions.values()) cancel()
+      stop();journal.close();board.close()
+    },effect:journal.register,effects:journal.read,
+      watchEffects:journal.watch,undo:journal.undo,completeUndo:journal.completeUndo,read:async branch=>{
+      const snapshot = await current()
+      return branch ? describe(await required('branch',{snapshot,root:branch}),snapshot) : describe(snapshot)
+    },
       watch:(receive,{signal}={})=>depend(id,async view=>{
         if (view) return receive(await describe(view.root))
       },{live:true,signal}),
-      approve:change=>vote(change,'endorse'),refuse:change=>vote(change,'refuse')}
+      approve:(change,branch)=>vote(change,'endorse',branch),refuse:(change,branch)=>vote(change,'refuse',branch),
+      revoke:(change,branch)=>vote(change,'revoke',branch)}
   }
-  async function effectOf(fn,args,signal,handlers) {
+  async function effectOf(fn,args,signal,handlers,incoming) {
     let effect
-    for await (const answer of evaluate(fn,args,{signal,handlers})) {
+    for await (const answer of evaluate(fn,args,{signal,handlers,incoming})) {
       if (effect !== undefined) return denied()
       effect = answer
     }
     if (!effect || signal?.aborted) return denied()
-    const fields = {}
+    const fields = {incoming}
     for (const name of ['before','after','receipt','spawn']) {
       for await (const [,value] of scan(effect,await symbol(name))) {
         if (fields[name] !== undefined) return denied()
@@ -1329,7 +1986,7 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
       const actor = source?.actor
       const edit = await updateScope(async scope=>{
         const snapshot = await source?.permit(scope)
-        const effect = await effectOf(fn,{term,scope,input,actor,snapshot,program},source?.signal,handlers)
+        const effect = await effectOf(fn,{term,scope,input,actor,snapshot,program},source?.signal,handlers,source?.view)
         if (!active) return denied()
         return effect
       })
@@ -1347,7 +2004,7 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
       }
       for await (const [fn,role] of await store.rows(await lookup(program,'ports'))) {
         const key = await subpeer(term,role)
-        stops.push(accept(key,(input,_,source)=>run(fn,input,source),{grant,relay}))
+        stops.push(accept(key,({root},_,source)=>run(fn,root,source),{grant,relay}))
       }
       if (initial !== undefined)
         await run(await lookup(program,'start'),typeof initial === 'string' ? initial : await named(initial))
@@ -1370,25 +2027,30 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
           const snapshot = await permit(await contextScope(term))
           for await (const plan of evaluate(follow,{term,snapshot,peer:path},live)) {
             // Subscriptions enumerate a set, so a dependent delivery may
-            // precede its prerequisite. Keep only local CIDs while connected.
+            // precede its prerequisite. Pin queued inputs before the
+            // delivery ticket expires. An immediate result needs no queue.
             // Retry blocked deliveries after progress, never in a busy loop.
             const seen = new Map()
             const forward = (role,deliver)=>{
               if (!seen.has(role)) seen.set(role,new Set())
               const sent = seen.get(role), blocked = new Set()
               const attempt = async input=>{
-                live.signal.throwIfAborted()
+                if (live.signal.aborted) return false
                 try { await deliver(input); return true }
                 catch (error) {
-                  if (!error.denied && error.event===undefined) throw error
+                  if (!live.signal.aborted && !error.denied && error.event===undefined) throw error
                   return false
                 }
               }
               return async view=>{
                 if (!view || sent.has(view.root)) return
                 sent.add(view.root)
-                const input = view.store===store ? view.root : await adopt(store,view,view.root)
-                if (!await attempt(input)) { blocked.add(input); return }
+                if (!await attempt(view)) {
+                  if (live.signal.aborted) return
+                  const root = view.store===store ? view.root : await adopt(store,view,view.root)
+                  blocked.add({root,store})
+                  return
+                }
                 let progress
                 do {
                   progress = false
@@ -1403,21 +2065,44 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
               const fn = await lookupPort(program,role)
               if (!fn) return denied()
               await upstream.depend(await subpeer(term,role),
-                forward(role,input=>run(fn,input,{permit,signal:live.signal})),{...live,peer})
+                forward(role,view=>run(fn,view.root,{permit,signal:live.signal,view})),{...live,peer})
             }
             for await (const [,role] of scan(plan,await symbol('push'))) {
               const key = await subpeer(term,role)
-              await depend(key,forward(role,input=>upstream.submit(peer,key,input,store)),live)
+              await depend(key,forward(role,view=>upstream.submit(peer,key,view.root,store)),live)
             }
           }
         }
-        observersOfSources.add(attach)
-        stops.push(()=>{ observersOfSources.delete(attach); lifetime.abort() })
-        await Promise.all([...sources.values()].map(attach))
+        const start = link=>attach(link).catch(error=>{
+          if (lifetime.signal.aborted && error===lifetime.signal.reason) return
+          if (link.signal.aborted && error===link.signal.reason) return
+          throw error
+        })
+        observersOfSources.add(start)
+        stops.push(()=>{ observersOfSources.delete(start); lifetime.abort() })
+        await Promise.all([...sources.values()].map(start))
       }
       return {term,close,local:async (role,input)=>dispatch(role,input,(await localPrincipal()).actor),
         [hosting]:dispatch}
     } catch (error) { close(); throw error }
+  }
+  async function descend(from,copy,root,path) {
+    if (path.length%3) return denied()
+    let h = root
+    for (let i=0;i<path.length;i+=3) {
+      const [v,k,side] = path.slice(i,i+3)
+      address(v); address(k)
+      if (side!=='v' && side!=='k') return denied()
+      const edge = h+' '+v+' '+k
+      if (!copy?.edges?.has(edge)) {
+        let found = false
+        for await (const [,value] of from.seek(h,k)) if (v === value) { found = true; break }
+        if (!found) return denied()
+        if (copy) (copy.edges ??= new Set()).add(edge)
+      }
+      h = side === 'v' ? v : k
+    }
+    return h
   }
   async function supply(message,ch) {
     if (message.startsWith('account ') && !access && !source) {
@@ -1431,19 +2116,34 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
     if (op === 'cancel') { stop(ch,alias); return 'ok' }
     if (op === 'pull') {
       const copy = ch.copies?.get(alias)
-      if (!copy || copy.busy) return denied()
-      copy.busy = true
-      try {
-        if (root) {
-          if (copy.stream) return denied()
-          copy.stream = pages(copy.from,copy.allowed,message.split(' ').slice(2))
+      const nonce = root, mode = offset
+      if (!copy || !/^[0-9a-f-]{36}$/.test(nonce) || (copy.sub && !await authorized(copy.sub))) return denied()
+      const forward = upstream.get(copy.from)
+      let value
+      if (forward && copy.root===forward.root) {
+        value = await forward.pull(message.slice(('pull '+alias).length))
+      } else {
+        const h = path.shift()
+        if (mode) {
+          address(h)
+          if (copy.streams.has(nonce)) return denied()
+          if (path.length) {
+            if (h!==await descend(copy.from,copy,copy.root,path)) return denied()
+          } else if (!copy.reached.has(h) || (forward && h===copy.root)) return denied()
+          if (mode==='!') value = '='
+          else if (mode==='#') value = '='+await evidence(copy.from,h,nonce,copy.reached)
+          else if (mode==='?') copy.streams.set(nonce,pages(copy,h))
+          else return denied()
         }
-        if (!copy.stream) return denied()
-        const {value} = await copy.stream.next()
-        if (!value || !ch.copies.has(alias)) return denied()
-        if (value.startsWith('=')) copy.stream = undefined
-        return value
-      } finally { copy.busy = false }
+        if (!value) {
+          const stream = copy.streams.get(nonce)
+          if (!stream) return denied()
+          value = (await stream.next()).value
+          if (value?.startsWith('=')) copy.streams.delete(nonce)
+        }
+      }
+      if (!value || !ch.copies.has(alias) || (copy.sub && !await authorized(copy.sub))) return denied()
+      return value
     }
     if (op === 'answer' || op === 'retract') {
       const sink = ch.sinks.get(alias)
@@ -1465,35 +2165,81 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
       },op==='listen')
       return 'ok'
     }
-    if (op !== 'read' && op !== 'size') return denied()
-    address(alias)
+    if (op !== 'read') return denied()
     address(root)
+    const copy = ch.copies?.get(alias)
+    const from = copy?.from ?? store
     let h
-    const scope = await contextScope(alias)
-    await runIn(scope,alias,await contextFor(scope,ch),value=>{
-      if (value === root) { h = value; return false }
-    })
-    if (!h || path.length % 3) return denied()
-    for (let i=0;i<path.length;i+=3) {
-      const [v,k,side] = path.slice(i,i+3)
-      address(v); address(k)
-      let found = false
-      for await (const [,value] of store.seek(h,k)) if (v === value) { found = true; break }
-      if (!found) return denied()
-      h = side === 'v' ? v : k
+    if (copy) {
+      if (copy.root!==root || (copy.sub && !await authorized(copy.sub))) return denied()
+      h = root
+    } else {
+      if (alias.length===36) return denied()
+      address(alias)
+      const scope = await contextScope(alias)
+      await runIn(scope,alias,await contextFor(scope,ch),value=>{
+        if (value === root) { h = value; return false }
+      })
     }
-    const file = await storage.get(store)(h)
-    try {
-      if (op === 'size') return String(file.size)
-      const i = Number(offset)
-      if (op !== 'read' || !Number.isSafeInteger(i) || i < 0 || i*128 >= file.size) return denied()
-      return hex(await file.read(i))
-    } finally { await file.close?.() }
+    if (!h) return denied()
+    // One authenticated root per batch. Each positional read still
+    // proves its own path. A failed sibling has a separate status.
+    const jobs = [offset,...path].join(' ').split(',')
+    const bytes = new Uint8Array(jobs.length*136)
+    const sizes = new DataView(bytes.buffer)
+    await Promise.all(jobs.map(async (job,n)=>{
+      const [offset,...path] = job.split(' ')
+      const base = n*136
+      try {
+        const h = await descend(from,copy,root,path)
+        const file = await storage.get(from).open(h)
+        try {
+          const i = offset==='root' ? Math.floor(file.size/256) : Number(offset)
+          if (file.size || offset!=='root') {
+            if (!Number.isSafeInteger(i) || i<0 || i*128>=file.size) return denied()
+            const row = await file.read(i)
+            if (row.length!==128) return denied()
+            bytes.set(row,base+8)
+          }
+          sizes.setFloat64(base,file.size)
+        } finally { await file.close?.() }
+      } catch { bytes.fill(0,base,base+136); sizes.setFloat64(base,-1) }
+    }))
+    return bytes
   }
   // Keep the result cursor isolated. Each read must still follow a live
   // derivation and exact edges from its answer.
   async function view(send,alias,root,token) {
     const routes = new Map([[root,'']])
+    // Coalesce concurrent reads only within this delivery. Never reuse
+    // an in-flight authorization after the pinned ticket changes.
+    const batches = new Map()
+    function rpc(position) {
+      const key = typeof alias==='function' ? alias() : alias
+      if (!batches.has(key)) {
+        const jobs = new Map()
+        batches.set(key,jobs)
+        queueMicrotask(async ()=>{
+          batches.delete(key)
+          try {
+            const bytes = await send('read '+key+' '+root+' '+[...jobs.keys()].join(','))
+            if (!(bytes instanceof Uint8Array) || bytes.length!==136*jobs.size) return denied()
+            const sizes = new DataView(bytes.buffer,bytes.byteOffset)
+            let p = 0
+            for (const {resolve,reject} of jobs.values()) {
+              const size = sizes.getFloat64(p)
+              if (Number.isSafeInteger(size) && size>=0 && !(size%128))
+                resolve({size,row:bytes.subarray(p+8,p+136)})
+              else reject(Error('Object unavailable in this modality'))
+              p += 136
+            }
+          } catch (error) { for (const job of jobs.values()) job.reject(error) }
+        })
+      }
+      const jobs = batches.get(key)
+      if (!jobs.has(position)) jobs.set(position,Promise.withResolvers())
+      return jobs.get(position).promise
+    }
     const io = {
       observed(h,v,k) {
         if (!routes.has(h)) return
@@ -1504,39 +2250,84 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
       async open(h) {
         const path = routes.get(h)
         if (path === undefined) return denied()
-        const rpc = (op,i) => send([op,alias,root,i].join(' ')+path)
-        const size = Number(await rpc('size',0))
-        if (!Number.isSafeInteger(size) || size<0) throw Error('Invalid block size')
-        return {size,read:async i=>unhex(await rpc('read',i))}
+        const {size,row} = await rpc('root'+path)
+        return {size,read:async i=>i===Math.floor(size/256) ? row : (await rpc(i+path)).row}
       },
       head:denied,write:denied
     }
     const width = root.length
     const decoder = reactors.get(handler(root))
     if (!decoder) throw Error('Missing remote reader for '+versionOf(root))
-    const result = {...await load({bytes:decoder,[provider]:io}),root}
-    copies.set(result,async keys=>{
-      let request = 'pull '+token+' '+keys.join(' ')
-      let rows = [], index = 0
-      for (;;) {
-        const page = await send(request)
-        if (!/^[+=]/.test(page)) return denied()
-        for (let i=1;i<page.length;) {
-          if (page[i]==='.') {
-            if (await result.store.make(rows) !== keys[index++]) throw Error('Invalid answer address')
-            rows = []
-            i++
-          } else {
-            if (page.length-i < 2*width) throw Error('Incomplete answer row')
-            rows.push([page.slice(i,i+width),page.slice(i+width,i+2*width)])
-            i += 2*width
-          }
+    const result = {...await openGraph(decoder,{[provider]:io}),root}
+    const pull = suffix=>send('pull '+token+suffix)
+    const verified = new WeakMap()
+    upstream.set(result.store,{root,pull,routes,collect,verified(target) {
+      if (!verified.has(target)) verified.set(target,new Set())
+      return verified.get(target)
+    }})
+    const schedule = transferPool(send,transferConcurrency)
+    async function collect(requested,target) {
+      const known = receipts(send,target,token.split('.')[1])
+      const keys = new Set([requested]), blocks = []
+      async function observeNode(h) {
+        const nonce = crypto.randomUUID()
+        const mode = known?.has(h) ? '!' : target && await present(target,h) ? '#' : '?'
+        const path = h===requested ? routes.get(h) : ''
+        let page = await pull(' '+nonce+' '+mode+' '+h+path)
+        if (mode==='!') {
+          if (page!=='=') return denied()
+          return
         }
-        if (page.startsWith('=')) break
-        request = 'pull '+token
+        const children = new Set()
+        if (mode==='#') {
+          if (page!=='='+await evidence(target,h,nonce,children)) return denied()
+        } else {
+          const rows = [], ids = []
+          for (;;) {
+            if (!/^[+=]/.test(page)) return denied()
+            let i = 1
+            const readKey = ()=>{
+              if (page[i]==='@') {
+                const last = page.indexOf(';',++i)
+                if (last<=i) return denied()
+                const key = ids[Number(page.slice(i,last))]
+                i = last+1
+                return key ?? denied()
+              }
+              const key = page.slice(i,i+width)
+              i += width
+              if (versionOf(key)!==result.dataVersion) return denied()
+              children.add(key)
+              ids.push(key)
+              return key
+            }
+            while (i<page.length) rows.push([readKey(),readKey()])
+            if (page.startsWith('=')) break
+            page = await pull(' '+nonce)
+          }
+          if (await result.store.make(rows)!==h) throw Error('Invalid answer address')
+          blocks.push(h)
+        }
+        // Publish work to the pool only after authenticating the parent.
+        for (const child of children) if (!known?.has(child)) keys.add(child)
       }
-      if (rows.length || index !== keys.length) throw Error('Incomplete answer')
-    })
+      // Set iteration discovers newly appended children. Refill a slot as
+      // soon as any branch finishes, without waiting for a whole level.
+      const pending = keys.values(), done = Promise.withResolvers()
+      let active = 0, started = 0, failure
+      function fill() {
+        while (!failure && active<transferConcurrency && started<keys.size) {
+          const h = pending.next().value
+          started++
+          active++
+          schedule(()=>observeNode(h)).catch(e=>{failure=e}).finally(()=>{active--;fill()})
+        }
+        if (!active) failure ? done.reject(failure) : done.resolve()
+      }
+      fill()
+      await done.promise
+      return {keys,blocks,known}
+    }
     return result
   }
   // The stream ticket is private transport state, never the principal or
@@ -2033,12 +2824,14 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
         identityKey = sessionIdentity(identity,ch.id)
       } catch { return revoke() }
       try {
-        let message = ''
-        for await (const chunk of req) message += chunk.toString()
+        const chunks = []
+        for await (const chunk of req) chunks.push(Buffer.from(chunk))
+        const body = Buffer.concat(chunks)
+        const message = body.toString('utf8')
         if (!tickets.has(ticket)) return denied()
         if (message === 'join') {
-          if (ch.joined) return denied()
-          ch.joined = true
+          if (ch.joining) return denied()
+          ch.joining = true
           if (identity) {
             const subject = await text(identity.user)
             const appKey = app && await text(app)
@@ -2060,6 +2853,8 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
             Object.assign(ch,await principalFor(ch,'client',identity))
           }
           if (!tickets.has(ticket)) return denied()
+          // A disconnect during authentication has no presence row to remove.
+          ch.joined = true
           await presence(ch.id,ch.library,ch.principal)
           if (!tickets.has(ticket)) return denied()
           joined(ch)
@@ -2086,10 +2881,12 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
           return res.end(request.message)
         }
         if (message.startsWith('reply ')) {
-          const [,id,result] = message.split(' ')
+          const [,id] = message.split(' ')
+          const start = ('reply '+id+' ').length
           const pending = ch.pending.get(id)
           if (!pending) return denied()
           ch.pending.delete(id)
+          const result = isRead(pending.message) && body.length>start+1 ? body.subarray(start) : message.slice(start)
           if (!result || result === '-') pending.reject(Error('Object unavailable in this modality'))
           else pending.resolve(result)
           return res.end('ok')
@@ -2190,7 +2987,8 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
           try {
             result = await supply(await send('receive '+id),current)
           } catch {}
-          await send('reply '+id+' '+result).catch(()=>{ if (session === current) disconnect() })
+          const prefix = 'reply '+id+' '
+          await send(result instanceof Uint8Array ? await new Blob([prefix,result]).arrayBuffer() : prefix+result).catch(()=>{ if (session === current) disconnect() })
           return
         }
         const [ticket,library] = args
@@ -2213,7 +3011,7 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
             const response = await fetch(url,{method:'POST',headers,body,credentials:'omit',redirect:'error'})
             if (response.status === 401 && session === ch) suspend()
             if (!response.ok || session !== ch) return denied()
-            return response.text()
+            return isRead(body) ? new Uint8Array(await response.arrayBuffer()) : response.text()
           }
           const [confirmed,sid] = (await send('join')).split(' ')
           if (confirmed !== identityKey) return denied()
@@ -2307,7 +3105,7 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
     const owner = await text(await digestTextBytes(unhex(secret)))
     const key = indexedDB && await browserKeys(unhex(secret),name)
     connection.signal.throwIfAborted()
-    const account = await load({bytes,postgres,indexedDB,name:name+'/accounts/'+owner,[workspace]:{...connection,owner,key,changes}})
+    const account = await load({bytes,postgres,indexedDB,transferConcurrency,name:name+'/accounts/'+owner,[workspace]:{...connection,owner,key,changes}})
     if (connection.shared) await account.adopt(graph,connection.shared)
     return account
   }
@@ -2384,14 +3182,14 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
     })()
   }
   async function imported(location,options) {
-    const source = await importStore(location,{...options,bytes,versions,[hosting]:addSource})
+    const source = await importStore(location,{transferConcurrency,...options,bytes,versions,[hosting]:addSource})
     return {...source,async bind(scope,name,alias=name,{head=false}={}) {
       const key = await named({store:await text(String(location)),[head?'head':'term']:await symbol(alias)})
       const read = async ()=>{
         let answer
         await source.depend(alias,async view=>{
           if (answer !== undefined) throw Error('Ambiguous import')
-          answer = await adopt(store,view,view.root)
+          answer = view
         },{head})
         if (answer === undefined) throw Error('Missing import')
         return answer
@@ -2425,7 +3223,7 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
     })
     lifetime?.addEventListener('abort',off,{once:true})
   }
-  async function observePaths(id,terms,receive,signal) {
+  async function observePaths(id,terms,receive,signal,persist) {
     const program = await lookup(stdlib,'services')
     const self = (await localPrincipal()).user
     const offers = new Map()
@@ -2441,7 +3239,7 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
           if (prior!==empty) {
             const peer = await lookup(prior,'peer')
             const link = sources.get(peer)
-            if (link) selected[name] = {...link,node:prior}
+            if (link) selected[name] = {...link,node:prior,view:offers.get(peer)[name].view}
           }
         }
         if (!signal.aborted) await receive(selected)
@@ -2465,10 +3263,10 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
             if (values[name]?.root!==old) return
             delete values[name]
           } else {
-            const data = await adopt(store,view,view.root)
-            const node = await invoke(name,{id,peer,data},{scope:program})
+            await persist?.(view)
+            const node = await invoke(name,{id,peer,data:view.root},{scope:program,incoming:view})
             if (!node) return denied()
-            values[name] = {root:view.root,node}
+            values[name] = {root:view.root,node,view}
           }
           await refresh()
         },{peer,signal:live,live:true})
@@ -2527,7 +3325,8 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
       try { await pending.catch(()=>{}); await apply({}) } finally { routes.delete(id) }
     }
     try {
-      await observePaths(id,await paths(id),selection=>pending=apply(selection),control.signal)
+      await observePaths(id,await paths(id),selection=>pending=apply(selection),control.signal,
+        view=>adopt(store,view,view.root))
       return stop
     } catch (error) { await stop(); throw error }
   }
@@ -2555,7 +3354,7 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
         const root = selected && await lookup(selected.node,'snapshot')
         if (root===previous) return
         previous = root
-        return receive(root && {store,root,lookup,query,call:invoke,readText})
+        return receive(root && {...selected.view,root})
       },options)
     }
     async function submitProject(input) {
@@ -2568,26 +3367,29 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
     }
     return {
       projectId,depend:(_,receive,options)=>read(projectId,receive,options),
-      async project() {
-        let root
-        await read(projectId,async view=>{root=await adopt(store,view,view.root)})
-        return root ?? denied()
+      async project(receive=v=>v.root) {
+        let answer, found = false
+        await read(projectId,async view=>{
+          if (view) { found=true; answer=await receive(view) }
+        })
+        if (!found) return denied()
+        return answer
       },
-      async receipt(key) {
-        let root
-        await read(key,async view=>{root=await adopt(store,view,view.root)})
-        return root
+      async receipt(key,receive=v=>v.root) {
+        let answer
+        await read(key,async view=>{ if (view) answer=await receive(view) })
+        return answer
       },
-      watchReceipt:(key,receive,options)=>read(key,async view=>{
-        if (view) return receive(await adopt(store,view,view.root))
+      watchReceipt:(key,receive,options)=>read(key,view=>{
+        if (view) return receive(view.root,view)
       },{...options,live:true}),
       ...(write ? {submitProject} : {})
     }
   }
-  const graph = {store,stdlib,remoteProject,bytes:byteRecord,octets,readText,dataVersion,versionOf,handler,authClient,...(!access && !source && !endpoint ? {sso} : {}),
+  const graph = {store,stdlib,remoteProject,callPeer,bytes:byteRecord,octets,readText,dataVersion,versionOf,handler,authClient,...(!access && !source && !endpoint ? {sso} : {}),
     migrate:(root,from=handler(root))=>adopt(store,from,root,true),
     identity:peer=>channels.get(peer)?.identity,detachSession:()=>leave('detach'),closeSession:()=>leave('close'),
-    empty,subpeer,accept,submit,remoteHandler,mount,group,signatures,adopt:(from,root)=>adopt(store,from,root),reference,fromAlias,intern,register,onPeer,connected,reconnect,frame,clause,rewrite,depend,close,peers:async()=>{await updates;return peers},text,symbol,lookup,bind,named,evaluate,query,call:invoke,capability,
+    empty,subpeer,accept,submit,remoteHandler,mount,group,effect,signatures,adopt:(from,root)=>adopt(store,from,root),reference,fromAlias,intern,register,onPeer,connected,reconnect,frame,clause,rewrite,depend,close,peers:async()=>{await updates;return peers},text,symbol,lookup,bind,named,evaluate,query,call:invoke,capability,
     index,record,at,apply,stream,first,resolve}
   if (access && !access.shared && (!access.send || (access.ownerSession && access.side==='client'))) {
     graph.review = async (fn,input)=>{
@@ -2687,10 +3489,10 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
           }
           access.changes.add(notify)
           access.signal.addEventListener('abort',()=>access.changes.delete(notify),{once:true})
-          const options = {grant:inbox,resident:true}
+          const options = {grant:inbox}
           for await (const [fn,role] of store.rows(await lookup(policy,'reviews')))
-            accept(await subpeer(inbox,role),input=>graph.review(fn,input),options)
-          accept(await subpeer(inbox,publish),async receipt=>{
+            accept(await subpeer(inbox,role),({root})=>graph.review(fn,root),options)
+          accept(await subpeer(inbox,publish),async ({root:receipt})=>{
             const shared = await lookup(await lookup(receipt,'source'),'workspace')
             return applyReceipt(shared,receipt)
           },options)
@@ -2720,10 +3522,11 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
       if (access.waiting && access.waiting!==empty) {
         const waiting = await adopt(store,access.issuer,access.waiting)
         for await (const [fn,key] of store.rows(waiting)) {
-          accept(key,async (input,snapshot,{actor,signal})=>{
+          accept(key,async (view,snapshot,{actor,signal})=>{
             const term = host?.workspace ?? key
+            const input = view.root
             const args = {term,input,actor,snapshot}
-            const effect = await updateScope(scope=>effectOf(fn,{...args,scope},signal),
+            const effect = await updateScope(scope=>effectOf(fn,{...args,scope},signal,undefined,view),
               host ? 'graphlang.submissions' : contextHead)
             if (host) {
               for (const node of [fn,input,actor,snapshot]) await host.adopt(graph,node)
@@ -2741,9 +3544,10 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
     // A storage capability cannot open another provider or mint identities.
     for (const key of ['register','reconnect','detachSession','closeSession']) delete graph[key]
   } else if (!source) {
+    Object.assign(graph,{createGroup,groupMember})
     graph.importStore = imported
     graph.routeProject = routeProject
-    if (endpoint) { graph.createProject = createProject; addSource(graph) }
+    if (endpoint) { Object.assign(graph,{createProject,joinGroup}); addSource(graph) }
     const permission = async (name,user)=>directoryEdit(await lookup(await directoryPrograms(),name),await named({user:await text(user)}))
     graph.grantProjectCreation = user=>permission('grantProjectCreation',user)
     graph.revokeProjectCreation = user=>permission('revokeProjectCreation',user)
@@ -2757,20 +3561,20 @@ export async function load({bytes,store,postgres,deviceKey:signingKey,versions=n
       async reply(fn,term,input,args,source) {
         return (await updateScope(async scope=>{
           await source?.permit(scope)
-          return effectOf(fn,{term,input,scope,...args},source?.signal)
+          return effectOf(fn,{term,input,scope,...args},source?.signal,undefined,source?.view)
         })).receipt
       }
     }})
     graph.account = ()=>accountFor(session)
     if (endpoint && indexedDB) Object.assign(graph,{offlineAccount,forgetAccount})
   }
-  reactors.set(graph,bytes)
+  reactors.set(graph,runtime)
   return graph
 }
 
-// Reading a view streams the source. Calling a bound import explicitly
-// adopts the answer so it can participate in local graph construction.
-export async function importStore(location,{credentials,signal,bytes,versions,[hosting]:route}={}) {
+// Bound imports lend the active evaluation a cursor. Retaining the
+// imported closure requires explicit adoption during delivery.
+export async function importStore(location,{credentials,signal,bytes,versions,transferConcurrency,[hosting]:route}={}) {
   signal?.throwIfAborted()
   const path = String(location)
   const remote = /^https?:\/\//i.test(path)
@@ -2788,7 +3592,7 @@ export async function importStore(location,{credentials,signal,bytes,versions,[h
     const {head,open} = await directory(name,exchange)
     return {head,open,write:deny}
   }
-  const g = await load({bytes,versions,endpoint:remote ? path : undefined,credentials,[provider]:source})
+  const g = await load({bytes,versions,transferConcurrency,endpoint:remote ? path : undefined,credentials,[provider]:source})
   const lifetime = new AbortController()
   const close = ()=>{
     lifetime.abort()
@@ -2838,7 +3642,7 @@ async function watchQueue(g,id,options,accept,complete) {
 
 // A checkout wakes its own store. Only the closure of the explicitly
 // selected public root goes into Git. A clone needs no private store.
-export async function openProject(path,{bytes,create,identity,endpoint,credentials}={}) {
+export async function openProject(path,{bytes,create,identity,endpoint,credentials,transferConcurrency}={}) {
   const {join,resolve} = await import('node:path')
   const fs = await import('node:fs/promises')
   const {execFile} = await import('node:child_process')
@@ -2851,16 +3655,26 @@ export async function openProject(path,{bytes,create,identity,endpoint,credentia
   catch (e) { if (e.code!=='EEXIST') throw e }
   const exe = await executable()
   const snapshot = async (...args)=>(await promisify(execFile)(exe,['--snapshot',root,...args])).stdout.trim()
-  const g = await load({bytes,name,endpoint,credentials,[hosting]:true})
+  const g = await load({bytes,name,endpoint,credentials,transferConcurrency,[hosting]:true})
   const program = await g.lookup(g.stdlib,'project')
   const publish = async (previous,next)=>{
     await g.store.save(next)
     return await snapshot(previous ?? '-',next)==='+'
   }
+  // Git may replace the snapshot independently of the process. Cache only
+  // stable reads. Publication still compares the actual root under lock.
+  let verified
+  async function stamp() {
+    const {dev,ino,size,mtimeNs,ctimeNs} = await fs.stat(join(root,'graphlang.rows'),{bigint:true})
+    return [dev,ino,size,mtimeNs,ctimeNs].join('/')
+  }
   async function read() {
+    const before = await stamp()
+    if (verified?.stamp===before) return verified.root
     const h = await snapshot()
     if (h==='-') throw Error('Missing project')
     if (identity && await g.lookup(h,'id')!==identity) throw Error('Project identity changed')
+    if (before===await stamp()) verified={stamp:before,root:h}
     return h
   }
   try {
@@ -2922,9 +3736,9 @@ export async function openProject(path,{bytes,create,identity,endpoint,credentia
     }
     const localSubmit = async (actor,input)=>reply(submit,identity,input,{actor,snapshot:await read()})
     for (const term of [direct,via]) {
-      g.accept(term,async (input,snapshot,source)=>{
+      g.accept(term,async ({root:input},snapshot,source)=>{
         const effect = await g.call('forward',{term,scope:g.empty,actor:source.actor,input,snapshot},
-          {scope:await g.lookup(g.stdlib,'services')})
+          {scope:await g.lookup(g.stdlib,'services'),incoming:source.view})
         return receiveItem(await g.lookup(effect,'receipt'),source)
       },{grant:await service(term)})
     }
@@ -3107,17 +3921,17 @@ export async function openProject(path,{bytes,create,identity,endpoint,credentia
             try {
               const {user} = await g.localPrincipal()
               const context = await target.frame({user:await target.adopt(g,user)})
-              cancel = await target.depend(key,async v=>v && receive(await g.adopt(target,v.root)),{context,live:true,signal})
+              cancel = await target.depend(key,async v=>v && receive(v.root,{...target,root:v.root}),{context,live:true,signal})
               signal?.throwIfAborted()
               subscriptions.add(stop)
               signal?.addEventListener('abort',stop,{once:true})
               return stop
             } catch (e) { await stop(); throw e }
           },
-          receipt:key=>visit(async target=>{
+          receipt:(key,receive=v=>v.root)=>visit(async target=>{
             const {user} = await g.localPrincipal()
             const value = await target[hosting].status(key,await target.adopt(g,user))
-            if (value) return g.adopt(target,value)
+            if (value) return receive({...target,root:value})
           }),
           ...(submit ? {submitProject:input=>visit(target=>target[hosting].receive(g,input))} : {})
         }
@@ -3128,7 +3942,7 @@ export async function openProject(path,{bytes,create,identity,endpoint,credentia
 
 // Prepare a local grant for the exact immutable command shown to the user.
 // Never pass these handlers to the template that produced the command.
-export async function subprocess(g,command,{cwd}={}) {
+export async function subprocess(g,command,{cwd,reverse}={}) {
   if (!globalThis.process?.versions?.node) throw Error('No subprocess handler in this runtime')
   const {resolve} = await import('node:path')
   const {spawn} = await import('node:child_process')
@@ -3161,15 +3975,18 @@ export async function subprocess(g,command,{cwd}={}) {
     const policy = await g.lookup(g.stdlib,'home')
     const port = await g.subpeer(home,action)
     if (child) throw Error('Subprocess outside grant')
-    const stop = g.accept(port,async (input,snapshot,source)=>{
+    const stop = g.accept(port,async ({root:input},snapshot,source)=>{
       const {actor,signal} = source
       const permit = await g.call('authorize',{home,snapshot,actor,action,input},
         {scope:policy,handlers:review,signal})
       if (!permit) throw Error('No launch authorization')
-      const pid = await g.call('launch',{permit,snapshot:await source.permit()},{scope,handlers,signal})
+      const latest = await source.permit()
+      const run = await g.effect(home,action,handlers.get(key),{
+        snapshot:latest,reverse,title:'Undo launch of '+program})
+      const pid = await g.call('launch',{permit,snapshot:latest},{scope,handlers:new Map([[key,run]]),signal})
       if (!pid) throw Error('No launch receipt')
       return pid
-    },{grant:home,resident:true,relay})
+    },{grant:home,relay})
     const revoke = ()=>{ offers.delete(revoke); stop() }
     offers.add(revoke)
     return {port,revoke}

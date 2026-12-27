@@ -14,6 +14,23 @@ with tempfile.TemporaryDirectory() as cwd:
     probe = tmp/'Imports.lean'
     probe.write_text('''import Graphlang
 open Graphlang Fos.Core.Finite
+def checkInputs (s : Store) (lib : Nat) : IO Unit := do
+  let tx ← Wasm.resolve s.access s.put lib "transaction"
+  let strings ← Wasm.resolve s.access s.put lib "string"
+  let ty ← Wasm.resolve s.access s.put strings "type"
+  let data ← Wasm.resolve s.access s.put lib "data"
+  let key ← s.symbol "title"
+  let empty ← s.putRows []
+  let types ← s.putRows [(ty,key)]
+  let missing := fun values => do
+    let args ← s.putRows [(types,← s.symbol "types"), (values,← s.symbol "values")]
+    s.query? tx "missing" args
+  assert! (← missing empty) == some (← s.putRows [(empty,key)])
+  let some title ← s.query? data "string" (← s.putRows [(← s.symbol "Post",← s.symbol "value")])
+    | throw (IO.userError "missing typed title")
+  assert! (← missing (← s.putRows [(title,key)])) == some empty
+  IO.println "Passed native typed transaction requirements"
+
 def checkRelative (src dest next : Store) (lib title live : Nat) (path root : System.FilePath) : IO Unit := do
   let some remoteLib ← installStdlib src.putRows | throw (IO.userError "missing source library")
   let nested ← src.importNode remoteLib "scl" (.inl "section") (some "remote")
@@ -71,6 +88,7 @@ def main (args : List String) : IO Unit := do
   let src := Store.directory path true
   let dest := Store.directory (root / "dmn") true
   let some lib ← installStdlib dest.putRows | throw (IO.userError "bad library")
+  checkInputs dest lib
   let catalog ← dest.putRows [(← dest.symbol path.toString, ← dest.symbol "scl")]
   let live ← dest.importNode lib "scl" (.inl "section")
   let post ← dest.putRows [(live,← dest.symbol "slot")]
@@ -149,7 +167,16 @@ def main (args : List String) : IO Unit := do
   assert! (← callSite index) == some source
   assert! (← callSite inputs) == some title
   assert! (← callSite index) == some source
-  IO.println "Passed independent frontmatter defaults on a pinned template"
+  let author ← dest.symbol "author"
+  let required ← make "input" [("key",author)]
+  let incomplete ← dest.putRows [(required,← dest.symbol "body"),(defaults,← dest.symbol "frontmatter")]
+  let child ← dest.importNode lib "local" (.inr incomplete)
+  let given ← dest.putRows [(child,← dest.symbol "block"),(inputs,← dest.symbol "params")]
+  let reported ← IO.mkRef #[]
+  let answer ← cyclic.query? templates "include" given (onMissing := some fun h => reported.modify (·.push h))
+  assert! answer.isNone
+  assert! (← reported.get) == #[author]
+  IO.println "Passed pinned template defaults and a missing key inside an import"
   let failed ← try discard (cyclic.getRows loop); pure false catch e => pure (e.toString.contains "cyclic import")
   assert! failed
   let missing ← dest.importNode lib "scl" (.inl "missing")
@@ -681,7 +708,7 @@ def main (args : List String) : IO Unit := do
                     data=str(len(cursors))
                     cursors[data]=cursor(h,key)
                 elif op=='next': data=next(cursors[args[0]],'-')
-                elif op=='make': data=single('make',*args)
+                elif op in ('make','constant'): data=single('make',*args)
                 elif op=='sha256':
                     data=sha256(b'' if args[0]=='-' else bytes.fromhex(args[0])).hexdigest()
                 elif op=='read':

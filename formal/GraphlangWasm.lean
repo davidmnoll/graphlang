@@ -227,16 +227,21 @@ private abbrev Stack (N : Type) := List (Except (Nat × N) (List (N × N)))
     binds a plan, an optional input projection and an optional output key. -/
 private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m N σ) (put : FNode → m N) (request : N)
     (emit : Nat → N → m Bool) (fail : String → m Bool)
-    (external : Option (N → N → N → m (Option N)) := none) : m Bool := do
+    (external : Option (N → N → N → m (Option N)) := none)
+    (valueOnly : Bool := false) : m Bool := do
   let some (input,program) ← s.singleton? request | return ← fail "expected one application"
   let some (config,cap) ← s.singleton? program | return ← fail "expected a callable node"
   let key := fun i => put (fIndex i)
   -- Compose ordinary callables, forwarding unanswered requests unchanged.
   for required in ← s.fibre config (← key 7) do
     for (field,_) in ← s.rows required do
-      unless (← s.fibre input field).length == 1 do return ← emit 1 input
+      match ← s.fibre input field with
+      | [] => return ← emit 3 field
+      | [_] => pure ()
+      | _ => return ← emit 1 input
   let next ← s.fibre config (← key 3)
   if next.length > 1 then return ← fail "ambiguous continuation"
+  let answer := emit 0
   let emit := fun tag value => do
     if let [callee] := next then
       if tag == 0 then
@@ -245,7 +250,10 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
         for layout in ← s.fibre config (← key 8) do
           let (some captured,_) ← (← s.projection layout) (s.fibre input) [] | return true
           argument ← s.make (captured ++ (← s.rows argument))
-        return ← dispatchCore s put (← s.make [(argument,callee)]) emit fail external
+        return ← dispatchCore s put (← s.make [(argument,callee)]) emit fail external valueOnly
+    if valueOnly && tag == 0 then
+      let [v] ← s.fibre value (← key 0) | return ← fail "expected a witness"
+      return ← answer v
     emit tag value
   let evaluate := fun (plan args : N) (_ : Option N) => do
     let field := fun (i : Nat) => do s.fibre args (← key i)
@@ -260,16 +268,19 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
     for extra in ← field 4 do scope ← s.make ((← s.rows scope) ++ (← s.rows extra))
     -- Only an empty local search may ask for grants. A stopped consumer
     -- must also stop the enclosing scan, even after earlier answers.
-    let run := fun e (output : N → m Bool) => s.search (β := Option Bool) put evaluator e term
+    let run := fun e (output : Trace N → m Bool) => s.search (β := Option Bool) put evaluator e term
       (fun w more => do
-        unless ← output (← witness s put w) do return some false
+        unless ← output w do return some false
         return some ((← more ()).getD true))
       (fun _ => pure none) (fun msg => some <$> fail msg)
-    if let some keepGoing ← run scope (emit 0) then return keepGoing
+    if let some keepGoing ← run scope (fun w => do
+      -- Only omit encoding an unobserved proof at the terminal consumer.
+      if valueOnly && next.isEmpty then return ← answer w.1
+      emit 0 (← witness s put w)) then return keepGoing
     let [grants] ← field 3 | return true
     unless ← emit 1 request do return false
     return ← s.scan (← s.openRows grants none) (fun (_,graph,slot) next => do
-      let result ← run graph fun w => do emit 2 (← record s put [slot,w])
+      let result ← run graph fun w => do emit 2 (← record s put [slot,← witness s put w])
       if result == some false then return false
       next ()) (fun _ => pure true)
   let image := fun (plan args : N) (output : Option N) => do
@@ -403,17 +414,24 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
     let u ← key 1
     let two ← key 2
     let boundary ← put scopeKey
+    let single := !(← s.fibre config (← key 11)).isEmpty
     let mut cur ← s.openRows source none
     let mut pos := z
     let mut cache := []
     while let some ((i,v,k),tail) ← s.next cur do
-      let hit := rowHit [] source k i (← s.slot? z boundary k)
-      let proof ← witness s put (v,[hit]) (fun _ => pure pos)
-      let cols := [(k,z),(v,u),(proof,two)]
-      let (rows,loaded) ← project (pure ∘ s.hit cols) cache
+      if single then
+        if (← s.next tail).isSome then return true
+      -- Construct the proof only when a guard or projection observes it.
+      let column := fun col => do
+        if col == two then
+          let hit := rowHit [] source k i (← s.slot? z boundary k)
+          return [← witness s put (v,[hit]) (fun _ => pure pos)]
+        return s.hit [(k,z),(v,u)] col
+      let (rows,loaded) ← project column cache
       cache := loaded
       if let some rs := rows then
         unless ← emit 0 (← s.make rs) do return false
+      if single then return true
       pos ← s.make [(z,pos)]
       cur := tail
     return true
@@ -541,20 +559,28 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
 
 private def dispatch (s : Stdlib.Access m N σ) (put : FNode → m N) (request : N)
     (emit : Nat → N → m Bool) (fail : String → m Bool)
-    (external : Option (N → N → N → m (Option N))) : m Bool := do
-  let access : Stdlib.Access (StateT (Stack N) m) N σ :=
+    (external : Option (N → N → N → m (Option N)))
+    (valueOnly : Bool := false) : m Bool := do
+  -- Structural keys and capability nodes are constant within this invocation.
+  -- Reuse their handles across continuations, never across store boundaries.
+  let access : Stdlib.Access (StateT (Stack N) (StateT (List (FNode × N)) m)) N σ :=
     { openRows := fun h k => liftM (s.openRows h k), next := fun c => liftM (s.next c),
       make := fun rows => liftM (s.make rows), hit := s.hit }
-  let run := dispatchCore access (fun n => liftM (put n)) request
+  let constant := fun (n : FNode) => do
+    if let some h := (← getThe (List (FNode × N))).lookup n then return h
+    let h ← liftM (put n)
+    modifyThe (List (FNode × N)) ((n,h) :: ·)
+    return h
+  let run := dispatchCore access constant request
     (fun i v => liftM (emit i v)) (fun msg => liftM (fail msg))
-    (external.map fun f a b c => liftM (f a b c))
-  return (← run []).1
+    (external.map fun f a b c => liftM (f a b c)) valueOnly
+  return (← run [] []).1.1
 
 /-- Encode events only for consumers of the raw transport protocol. -/
 def serve (s : Stdlib.Access m N σ) (put : FNode → m N) (request : N)
     (send : N → m Bool) (fail : String → m Bool)
-    (external : Option (N → N → N → m (Option N)) := none) : m Bool :=
-  dispatch s put request (fun i v => do send (← s.make [(v,← put (fIndex i))])) fail external
+    (external : Option (N → N → N → m (Option N)) := none) (valueOnly : Bool := false) : m Bool :=
+  dispatch s put request (fun i v => do send (← s.make [(v,← put (fIndex i))])) fail external valueOnly
 
 def resolve (s : Stdlib.Access IO N σ) (put : FNode → IO N) (scope : N) (name : String) : IO N := do
   let [program] ← s.fibre scope (← symbol s put name)
@@ -563,19 +589,25 @@ def resolve (s : Stdlib.Access IO N σ) (put : FNode → IO N) (scope : N) (name
 
 def invoke (s : Stdlib.Access IO N σ) (put : FNode → IO N) (request : N)
     (onResult : N → IO Bool)
-    (external : Option (N → N → N → IO (Option N)) := none) : IO Bool := do
+    (external : Option (N → N → N → IO (Option N)) := none)
+    (onMissing : Option (N → IO Unit) := none) : IO Bool := do
   dispatch s put request (fun tag answer =>
     if tag == 0 then onResult answer
+    else if tag == 3 then do
+      let some report := onMissing | throw (IO.userError "unresolved graph request")
+      report answer
+      return false
     else throw (IO.userError "unresolved graph request"))
     (fun msg => throw (IO.userError msg)) external
 
 /-- Deliver one answer at a time. False means the consumer stopped early. -/
 def query (s : Stdlib.Access IO N σ) (put : FNode → IO N) (scope : N) (name : String)
     (input : N) (onResult : N → IO Bool)
-    (external : Option (N → N → N → IO (Option N)) := none) : IO Bool := do
+    (external : Option (N → N → N → IO (Option N)) := none)
+    (onMissing : Option (N → IO Unit) := none) : IO Bool := do
   let program ← resolve s put scope name
   let request ← s.make [(input,program)]
-  invoke s put request onResult external
+  invoke s put request onResult external onMissing
 
 /-- Supply a compare-exchange on a single head to the library's publication
     program. A stale predecessor produces no version. -/
@@ -602,7 +634,7 @@ private inductive Reply where
   | finish (status : String)
   | memo (step : BaseIO Store.Alphabet) (resume : Store.Alphabet → Reply)
   | later (resume : Unit → Reply)
-  | ask (request : String) (resume : String → Reply)
+  | ask (request : String) (resume : String → Reply) (constant : Bool := false)
 
 private def Host (α : Type) := (α → Reply) → Reply
 
@@ -615,6 +647,9 @@ private def failed {α : Type} (msg : String) : Host α :=
 
 private def ask (msg : String) : Host String := fun k => .ask msg k
 
+private def makeRows (rows : List (String × String)) (constant := false) : Host String :=
+  fun k => .ask (String.intercalate " " ((if constant then "constant" else "make") :: rows.flatMap (fun (a,b) => [a,b]))) k constant
+
 private def remote : Stdlib.Access Host String String where
   openRows h key := ask ("open " ++ h ++ (key.map (" " ++ ·)).getD "")
   next cur := do
@@ -623,11 +658,11 @@ private def remote : Stdlib.Access Host String String where
     let [i,l,r] := row.splitOn " " | return ← failed "expected a row"
     let some idx := i.toNat? | return ← failed "expected a row position"
     return some ((idx,l,r),cur)
-  make rows := ask (String.intercalate " " ("make" :: rows.flatMap (fun (a,b) => [a,b])))
+  make rows := makeRows rows
   hit := Stdlib.Access.lookup
 
 private partial def intern (n : FNode) : Host String := do
-  remote.make (← (fRows n).mapM fun (l,r) => do return (← intern l, ← intern r))
+  makeRows (← (fRows n).mapM fun (l,r) => do return (← intern l, ← intern r)) true
 
 open Store (hex)
 private def bytesOf (text : String) : Host ByteArray := do
@@ -719,9 +754,12 @@ private def start (request : String) : Host Unit := do
     let invoke := fun cap config args => do
       let result ← ask s!"invoke {cap} {config} {args}"
       return if result == "-" then none else some result
-    discard (serve remote intern request send failed (some invoke))
+    let valueOnly := request.startsWith "value "
+    let id := if valueOnly then (request.drop 6).toString else request
+    discard (serve remote intern id send failed (some invoke) valueOnly)
 
-private initialize pending : IO.Ref (Std.TreeMap String (String → Reply)) ← IO.mkRef ∅
+private abbrev Constants := Std.HashMap String String
+private initialize pending : IO.Ref (Std.TreeMap String (String → Reply × Constants)) ← IO.mkRef ∅
 
 @[export graphlang_eval]
 def eval (input : String) : IO String := do
@@ -730,16 +768,24 @@ def eval (input : String) : IO String := do
   let saved := (← pending.get).get? token
   pending.modify (·.erase token)
   if data.isEmpty then return "done"
-  let mut current := match saved with
+  let (initial, constants) := match saved with
     | some resume => resume data
-    | none => start data (fun _ => .finish "done")
+    | none => (start data (fun _ => .finish "done"), ∅)
+  let mut current := initial
   repeat
     match current with
     | .memo action resume => current := resume (← action)
     | .later resume => current := resume ()
     | .finish status => return status
-    | .ask request resume =>
-      pending.modify (·.insert token resume)
+    | .ask request resume constant =>
+      -- Repeated subterms of structural constants never cross the bridge twice.
+      -- Data rows and capability replies are streamed without retaining them.
+      if constant then
+        if let some h := constants[request]? then
+          current := resume h
+          continue
+      pending.modify (·.insert token fun h =>
+        (resume h, if constant then constants.insert request h else constants))
       return request
 
 end Graphlang.Wasm

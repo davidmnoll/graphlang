@@ -355,19 +355,21 @@ def capability (s : Store) (key : Nat) (plan : Option Nat := none) : IO Nat := d
   s.putRows [(← Wasm.record s.access s.put [plan],key)]
 
 private def optionalAnswer (s : Store) (request : Nat)
-    (handler : Option (Nat → Nat → Nat → IO (Option Nat)) := none) : IO (Option Nat) := do
+    (handler : Option (Nat → Nat → Nat → IO (Option Nat)) := none)
+    (onMissing : Option (Nat → IO Unit) := none) (put : FNode → IO Nat := s.put) : IO (Option Nat) := do
   let found ← IO.mkRef none
-  discard <| Wasm.invoke s.access s.put request (fun v => do
+  discard <| Wasm.invoke s.access put request (fun v => do
     if (← found.get).isSome then throw (IO.userError "expected a functional graph query")
     found.set (some v)
-    return true) handler
+    return true) handler onMissing
   found.get
 
 /-- For partial functions such as lenses. Use Wasm.query to stream alternatives. -/
 def query? (s : Store) (scope : Nat) (name : String) (input : Nat)
-    (handler : Option (Nat → Nat → Nat → IO (Option Nat)) := none) : IO (Option Nat) := do
+    (handler : Option (Nat → Nat → Nat → IO (Option Nat)) := none)
+    (onMissing : Option (Nat → IO Unit) := none) : IO (Option Nat) := do
   let program ← Wasm.resolve s.access s.put scope name
-  optionalAnswer s (← s.putRows [(input,program)]) handler
+  optionalAnswer s (← s.putRows [(input,program)]) handler onMissing
 
 def importKey (s : Store) (lib : Nat) (alias : String) (origin : Option String := none) : IO Nat := do
   let role ← s.symbol alias
@@ -419,10 +421,6 @@ def withImports (s : Store) (lib catalog : Nat)
   let resolve := Wasm.resolve q.access q.put
   let imports ← resolve lib "imports"
   let program ← resolve imports "resolve"
-  -- Index the keys of this view's dispatch relation once. Only a matching
-  -- constructor can have an import rule, and the graph selects that rule.
-  let rules ← resolve imports "rules"
-  let constructors := Std.HashSet.ofList ((← q.getRows rules).map Prod.snd)
   let bindings ← q.symbol "imports"
   let headKey ← resolve imports "readHead"
   let cidKey ← resolve imports "readCid"
@@ -430,7 +428,16 @@ def withImports (s : Store) (lib catalog : Nat)
   let node ← q.symbol "node"
   let fixed ← IO.mkRef (∅ : Std.HashMap Nat Nat)
   let mounts ← IO.mkRef (∅ : Std.HashMap String Store)
-  let handle := fun cap _ args => do
+  -- Structural constants belong to the snapshot. Resolver intermediates
+  -- are private to one observation and never enter the document store.
+  let constants ← IO.mkRef ([] : List (FNode × Nat))
+  let put := fun n => do
+    if let some h := (← constants.get).lookup n then return h
+    let h ← q.put n
+    constants.modify ((n,h) :: ·)
+    return h
+  let handle := fun (frame : Store) cap _ args => do
+    let resolve := Wasm.resolve frame.access put
     let path ← s.readSymbol (← resolve args "location")
     unless cap == headKey || cap == cidKey do throw (IO.userError "unmounted import capability")
     let source ← match (← mounts.get)[path]? with
@@ -450,8 +457,9 @@ def withImports (s : Store) (lib catalog : Nat)
     owners.modify (·.insert root source)
     pure (some root)
   let follow := fun (h : Nat) => do
+    if let some target := (← fixed.get)[h]? then return target
+    let frame ← q.scratch
     let mut here := h
-    let mut stream : Option Cursor := none
     let mut seen : Std.HashSet Nat := ∅
     repeat
       if seen.contains here then throw (IO.userError "cyclic import")
@@ -459,39 +467,15 @@ def withImports (s : Store) (lib catalog : Nat)
       if let some target := (← fixed.get)[here]? then
         here := target
         break
-      let cursor ← q.range here 0 (2^256)
-      let some first ← cursor | do
-        stream := some (pure none)
-        break
-      unless constructors.contains first.2.1 do
-        -- A full scan can resume the original cursor after the constructor probe.
-        let pending ← IO.mkRef (some first)
-        stream := some (do
-          let some row ← pending.get | cursor
-          pending.set none
-          return some row)
-        break
-      if (← cursor).isSome then break
-      let input ← q.putRows [(catalog,scope),(here,node),(imports,bindings)]
-      let some target ← optionalAnswer q (← q.putRows [(input,program)]) (some handle) | break
+      let input ← frame.putRows [(catalog,scope),(here,node),(imports,bindings)]
+      let some target ← optionalAnswer frame (← frame.putRows [(input,program)]) (some (handle frame)) none put | break
       here := target
     -- A failed read or a cycle must never become a negative cache entry.
     fixed.modify fun cache => seen.fold (fun m k => m.insert k here) cache
-    return (here,stream)
+    return here
   return { q with
-    resolveNode := fun h => do
-      if let some known := (← fixed.get)[h]? then return known
-      return (← follow h).1
-    putRows := fun rows => do
-      let h ← q.putRows rows
-      unless rows.any (fun row => constructors.contains row.1) do fixed.modify (·.insert h h)
-      return h
-    range := fun h lo hi => do
-      if let some target := (← fixed.get)[h]? then return ← q.range target lo hi
-      let (target,stream) ← follow h
-      if lo == 0 && hi == 2^256 then
-        if let some cursor := stream then return cursor
-      q.range target lo hi }
+    resolveNode := follow
+    range := fun h lo hi => do q.range (← follow h) lo hi }
 
 structure Constructors where
   string : Nat
