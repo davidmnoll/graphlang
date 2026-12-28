@@ -661,6 +661,30 @@ try {
     assert near_out[0][0]==e_rec1 and int(near_out[0][1])==10000 and int(near_out[0][2])==0 and int(near_out[0][3])==64
     assert near_out[1][0]==e_rec2 and int(near_out[1][1])>int(near_out[2][1])
     print('Passed native zero-float Haar structural embeddings and k-NN proximity',flush=True)
+    # Native Lean on-graph auth (stdlib.directory + Argon2id + gl1. bearer tokens).
+    pw1='correct-horse-battery-staple'
+    pw2='rotated-horse-battery-staple'
+    u1=single('auth','register','alice',pw1)
+    assert u1.startswith('gl_') and len(u1)==67
+    [lu,tok1]=single('auth','login','alice',pw1,'pudding-cli').split()
+    assert lu==u1 and tok1.startswith('gl1.')
+    assert single('auth','verify',tok1)==f'{u1} pudding-cli -'
+    u2=single('auth','register','bob',pw1)
+    assert single('auth','createApp',u1,'pudding-site','Pudding')=='ok'
+    assert single('auth','membership',u2,'pudding-site')=='-'
+    assert single('auth','grantApp',u1,'pudding-site',u2)=='ok'
+    assert single('auth','membership',u2,'pudding-site')=='+'
+    app_tok=single('auth','authorizeApp',u2,'pudding-site','web-editor')
+    assert single('auth','verify',app_tok)==f'{u2} web-editor pudding-site'
+    assert single('auth','revoke',u1,tok1)=='ok'
+    assert raw('auth','verify',tok1)[0].startswith('error ')
+    assert single('auth','rotate','alice',pw1,pw2)==u1
+    assert raw('auth','login','alice',pw1,'cli')[0].startswith('error ')
+    [lu2,tok2]=single('auth','login','alice',pw2,'cli').split()
+    assert lu2==u1 and single('auth','verify',tok2)==f'{u1} cli -'
+    assert single('auth','delete','alice',pw2)=='ok'
+    assert raw('auth','login','alice',pw2,'cli')[0].startswith('error ')
+    print('Passed native Lean stdlib.directory auth, app membership, revocation and rotation',flush=True)
     print('Passed conditional proof reuse and single-spend listener delivery',flush=True)
     print('Passed in-process graph scheduling, concurrent claims, restart and proof logs',flush=True)
     # Two valid withdrawals from one snapshot. Only publication serializes them.

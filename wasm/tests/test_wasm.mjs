@@ -2925,6 +2925,21 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
     const [natSig,natHex] = native('embed '+state).split(' ')
     assert.equal(natSig,wasmEmb.sig,'native and WASM Haar signatures match bit-for-bit')
     assert.equal(natHex,wasmEmb.hex,'native and WASM packed 64-dim embeddings match byte-for-byte')
+    // Cross-runtime auth interop: register/login/issue in native Lean (single batched CLI call), authenticate in JS/WASM
+    const pw = 'correct-horse-battery-staple'
+    const [authUser, loginLine] = execFileSync(exe,['--store',name],{
+      input:`auth register pudding-user ${pw}\nauth login pudding-user ${pw} pudding-cli\n`,encoding:'utf8'
+    }).split('\n.\n')
+    const [loginUid, authTok] = loginLine.split(' ')
+    assert.equal(loginUid,authUser)
+    assert.ok(authTok.startsWith('gl1.'))
+    const {createHash} = await import('node:crypto')
+    const dirScope = await b.lookup(b.stdlib,'directory')
+    const dirRoot = await b.store.head('graphlang.directory')
+    const tokVerifier = createHash('sha256').update(authTok).digest('hex')
+    assert.ok(await b.call('authenticate',{scope:dirRoot,input:await b.named({
+      user:await b.symbol(authUser),client:await b.symbol('pudding-cli'),verifier:await b.text(tokVerifier)
+    })},{scope:dirScope}),'JS/WASM stdlib.directory.authenticate verifies native Lean gl1. token')
     assert.equal(native('head '+branch),version)
     assert.equal(native('query '+g.stdlib+' state '+version),state)
     assert.equal(await b.store.head('outline'),version)

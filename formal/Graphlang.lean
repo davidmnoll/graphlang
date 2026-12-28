@@ -573,6 +573,297 @@ def deviceGroup (s : Store) (lib term : Nat) (key : Option System.FilePath := no
     openssl (args ++ #["-verify","-pubin","-keyform","DER","-inkey",pub.toString,"-sigfile",sig.toString])
     return some message
 
+/-- Authenticated principal resolved by Graphlang's on-graph `stdlib.directory` programs. -/
+structure Identity where
+  user : String
+  client : String
+  app : Option String := none
+  deriving Repr, BEq
+
+/-- Native bearer credential (`gl1.<hexUser>.<hexClient>.<hexApp>.<64hexSecret>`),
+    byte-for-byte compatible with `graphlang-wasm.mjs`. -/
+structure Credential where
+  identity : Identity
+  token : String
+  deriving Repr, BEq
+
+/-- Native Lean handle onto Graphlang's on-graph `stdlib.directory` programs.
+    Only fast crypto (`sha256`, `argon2id`, `/dev/urandom`) runs as host capabilities;
+    all account, credential, app membership and revocation rules live on the graph. -/
+structure Directory where
+  store : Store
+  lib : Nat
+  branch : String := "graphlang.directory"
+
+def directoryAuth (s : Store) (lib : Nat) (branch : String := "graphlang.directory") : Directory :=
+  ⟨s,lib,branch⟩
+
+namespace Directory
+
+private def sha256Hex (text : String) : IO String := do
+  return hex (← digest text.toUTF8)
+
+private def randomHex (nBytes : Nat) : IO String := do
+  let h ← IO.FS.Handle.mk (System.FilePath.mk "/dev/urandom") .read
+  let bytes ← h.read nBytes.toUSize
+  unless bytes.size == nBytes do throw (IO.userError "short random read")
+  return hex bytes
+
+/-- Argon2id (`m=19456, t=2, p=1, len=32`) via OpenSSL KDF, byte-for-byte identical to
+    Node's `crypto.argon2('argon2id', ...)` in `graphlang-wasm.mjs`. -/
+private def argon2idHex (password salt : String) : IO String := do
+  if password.isEmpty || password.length > 1024 then
+    throw (IO.userError "Account request denied")
+  let passHex := hex password.toUTF8
+  let saltHex := hex salt.toUTF8
+  let result ← IO.Process.output {
+    cmd := "openssl"
+    args := #["kdf","-keylen","32",
+      s!"-kdfopt",s!"hexpass:{passHex}",
+      s!"-kdfopt",s!"hexsalt:{saltHex}",
+      "-kdfopt","memcost:19456","-kdfopt","iter:2","-kdfopt","lanes:1",
+      "ARGON2ID"]
+    stdin := .null }
+  unless result.exitCode == 0 do
+    throw (IO.userError s!"Argon2id KDF failed: {result.stderr.trimAscii.toString}")
+  let clean := (result.stdout.trimAscii.toString.replace ":" "").toLower
+  unless clean.length == 64 do throw (IO.userError "invalid Argon2id digest")
+  return clean
+
+private def normalizeUsername (raw : String) : IO String := do
+  let name := raw.trimAscii.toString.toLower
+  let chars := name.toList
+  let validFirst := fun (c : Char) => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+  let validRest := fun (c : Char) => validFirst c || c == '_' || c == '.' || c == '+' || c == '@' || c == '-'
+  match chars with
+  | [] => throw (IO.userError "Account request denied")
+  | c :: rest =>
+    unless validFirst c && rest.all validRest && chars.length ≤ 254 do
+      throw (IO.userError "Account request denied")
+    return name
+
+private def isHex64 (s : String) : Bool :=
+  s.length == 64 && s.toList.all fun c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+
+def encodeCredential (id : Identity) (secretHex : String) : IO String := do
+  if id.client.isEmpty || id.client.length > 256 || id.client.any (fun c => c == '\x00' || c == '\r' || c == '\n') then
+    throw (IO.userError "Expected a client identifier")
+  unless isHex64 secretHex do throw (IO.userError "invalid credential secret")
+  let enc := fun (s : String) => hex s.toUTF8
+  return String.intercalate "." ["gl1", enc id.user, enc id.client, enc (id.app.getD ""), secretHex]
+
+def decodeCredential? (token : String) : Option Identity := do
+  let [pfx, uHex, cHex, aHex, secret] := token.splitOn "." | none
+  guard ((pfx == "gl1" || pfx == "glv1") && isHex64 secret)
+  let uBytes ← bytesOf? uHex
+  let cBytes ← bytesOf? cHex
+  let aBytes ← bytesOf? aHex
+  let user ← String.fromUTF8? uBytes
+  let client ← String.fromUTF8? cBytes
+  let appStr ← String.fromUTF8? aBytes
+  guard (!user.isEmpty && !client.isEmpty)
+  return ⟨user, client, if appStr.isEmpty then none else some appStr⟩
+
+private def programs (d : Directory) (s : Store) : IO Nat :=
+  Wasm.resolve s.access s.put d.lib "directory"
+
+def root (d : Directory) : IO Nat := do
+  let branchKey ← d.store.symbol d.branch
+  match ← d.store.head branchKey with
+  | some h => return h
+  | none => d.store.putRows []
+
+private def read (d : Directory) (op : String) (buildFields : Store → IO (List (String × Nat))) : IO (Option Nat) := do
+  let (s, _) ← d.store.staging
+  let scope ← d.programs s
+  let branchKey ← s.symbol d.branch
+  let rootNode ← match ← d.store.head branchKey with
+    | some h => pure h
+    | none => s.putRows []
+  let arg ← s.named [("scope", rootNode), ("input", ← s.named (← buildFields s))]
+  s.query? scope op arg
+
+private def edit (d : Directory) (fn : Store → IO Nat) (buildInput : Store → IO Nat)
+    (actorUser : Option String := none) : IO Nat := do
+  let branchKey ← d.store.symbol d.branch
+  repeat
+    let (s, retain) ← d.store.staging
+    let prior ← d.store.head branchKey
+    let node ← match prior with | some h => pure h | none => s.putRows []
+    let prog ← fn s
+    let input ← buildInput s
+    let mut args := [("scope", node), ("input", input)]
+    if let some u := actorUser then
+      args := ("actor", ← s.named [("user", ← s.symbol u)]) :: args
+    let some effect ← optionalAnswer s (← s.putRows [(← s.named args, prog)])
+      | throw (IO.userError "Account request denied")
+    let optField := fun name => do
+      match ← s.access.fibre effect (← s.symbol name) with
+      | [] => pure none
+      | [v] => pure (some v)
+      | _ => throw (IO.userError "Account request denied")
+    let before ← optField "before"
+    let after ← optField "after"
+    if before.isNone && after.isNone then throw (IO.userError "Account request denied")
+    let mut changeArgs := [("node", node)]
+    if let some b := before then changeArgs := ("before", b) :: changeArgs
+    if let some a := after then changeArgs := ("after", a) :: changeArgs
+    let some next ← s.query? d.lib "change" (← s.named changeArgs)
+      | throw (IO.userError "Account request denied")
+    if next == node then return node
+    retain next
+    if ← d.store.compareExchange branchKey prior next then return next
+  return 0
+
+/-- Register a new account on the graph (`stdlib.directory.register`). Returns the user id `gl_<sha256>`. -/
+def register (d : Directory) (username password : String) : IO String := do
+  let name ← normalizeUsername username
+  if password.length < 15 then throw (IO.userError "Password must be at least 15 characters")
+  let saltStr ← randomHex 16
+  let saltCid ← cid <$> d.store.symbol saltStr
+  let user := "gl_" ++ (← sha256Hex saltCid)
+  let verifierHex ← argon2idHex password saltCid
+  discard <| d.edit
+    (fun s => do Wasm.resolve s.access s.put (← d.programs s) "register")
+    (fun s => do s.named [
+      ("username", ← s.symbol name),
+      ("salt", ← s.symbol saltStr),
+      ("user", ← s.symbol user),
+      ("verifier", ← s.symbol verifierHex)])
+  return user
+
+/-- Verify username + password against `stdlib.directory.login`. Returns `(userId, accountNode)`. -/
+def login (d : Directory) (username password : String) : IO (String × Nat) := do
+  let name ← normalizeUsername username
+  let some saltNode ← d.read "salt" (fun s => do pure [("username", ← s.symbol name)])
+    | throw (IO.userError "Account request denied")
+  let saltCid := cid saltNode
+  let user := "gl_" ++ (← sha256Hex saltCid)
+  let verifierHex ← argon2idHex password saltCid
+  let some current ← d.read "login" (fun s => do pure [
+    ("username", ← s.symbol name),
+    ("salt", saltNode),
+    ("user", ← s.symbol user),
+    ("verifier", ← s.symbol verifierHex)])
+    | throw (IO.userError "Account request denied")
+  return (user, current)
+
+/-- Issue a native Graphlang bearer credential (`gl1.`) via `stdlib.directory.issue`. -/
+def issue (d : Directory) (user client : String) (current : Nat) : IO Credential := do
+  let id : Identity := ⟨user, client, none⟩
+  let token ← encodeCredential id (← randomHex 32)
+  let verifierHex ← sha256Hex token
+  discard <| d.edit
+    (fun s => do Wasm.resolve s.access s.put (← d.programs s) "issue")
+    (fun s => do s.named [
+      ("current", current),
+      ("client", ← s.symbol client),
+      ("verifier", ← s.symbol verifierHex)])
+    (some user)
+  return ⟨id, token⟩
+
+/-- Add a client credential or app-scoped credential via `stdlib.directory.ports`. -/
+def addClient (d : Directory) (user client : String) (app : Option String := none) : IO Credential := do
+  let id : Identity := ⟨user, client, app⟩
+  let token ← encodeCredential id (← randomHex 32)
+  let verifierHex ← sha256Hex token
+  let epoch ← randomHex 16
+  let op := if app.isSome then "authorizeApp" else "addClient"
+  discard <| d.edit
+    (fun s => do Wasm.resolve s.access s.put (← Wasm.resolve s.access s.put (← d.programs s) "ports") op)
+    (fun s => do
+      let mut fields := [("epoch", ← s.symbol epoch), ("client", ← s.symbol client), ("verifier", ← s.symbol verifierHex)]
+      if let some a := app then fields := ("app", ← s.symbol a) :: fields
+      s.named fields)
+    (some user)
+  return ⟨id, token⟩
+
+/-- Authenticate a `gl1.` bearer token purely on-graph via `stdlib.directory.authenticate` / `authenticateApp`. -/
+def authenticate (d : Directory) (token : String) : IO (Option Identity) := do
+  let some id := decodeCredential? token | return none
+  let verifierHex ← sha256Hex token
+  let op := if id.app.isSome then "authenticateApp" else "authenticate"
+  match ← d.read op (fun s => do
+    let mut fields := [
+      ("user", ← s.symbol id.user),
+      ("client", ← s.symbol id.client),
+      ("verifier", ← s.symbol verifierHex)]
+    if let some a := id.app then
+      fields := ("app", ← s.symbol a) :: fields
+    return fields) with
+  | some _ => return some id
+  | none => return none
+
+/-- Revoke a credential on-graph via `stdlib.directory.ports.revokeCredential`. -/
+def revoke (d : Directory) (user token : String) : IO Unit := do
+  let verifierHex ← sha256Hex token
+  let epoch ← randomHex 16
+  discard <| d.edit
+    (fun s => do Wasm.resolve s.access s.put (← Wasm.resolve s.access s.put (← d.programs s) "ports") "revokeCredential")
+    (fun s => do s.named [("epoch", ← s.symbol epoch), ("verifier", ← s.symbol verifierHex)])
+    (some user)
+
+/-- Rotate an account's password via `stdlib.directory.rotate`. -/
+def rotatePassword (d : Directory) (username currentPassword newPassword : String) : IO String := do
+  if newPassword.length < 15 then throw (IO.userError "Password must be at least 15 characters")
+  let (user, current) ← d.login username currentPassword
+  let name ← normalizeUsername username
+  let some saltNode ← d.read "salt" (fun s => do pure [("username", ← s.symbol name)])
+    | throw (IO.userError "Account request denied")
+  let verifierHex ← argon2idHex newPassword (cid saltNode)
+  let generation ← randomHex 16
+  discard <| d.edit
+    (fun s => do Wasm.resolve s.access s.put (← d.programs s) "rotate")
+    (fun s => do s.named [
+      ("user", ← s.symbol user),
+      ("current", current),
+      ("username", ← s.symbol name),
+      ("salt", saltNode),
+      ("verifier", ← s.symbol verifierHex),
+      ("generation", ← s.symbol generation)])
+  return user
+
+/-- Delete an account via `stdlib.directory.delete`. -/
+def deleteAccount (d : Directory) (username password : String) : IO Unit := do
+  let (user, current) ← d.login username password
+  let name ← normalizeUsername username
+  let some saltNode ← d.read "salt" (fun s => do pure [("username", ← s.symbol name)])
+    | throw (IO.userError "Account request denied")
+  discard <| d.edit
+    (fun s => do Wasm.resolve s.access s.put (← d.programs s) "delete")
+    (fun s => do s.named [
+      ("user", ← s.symbol user),
+      ("current", current),
+      ("username", ← s.symbol name),
+      ("salt", saltNode)])
+
+/-- Create an app, grant/revoke app membership, and check membership on-graph. -/
+def createApp (d : Directory) (ownerUser appId appName : String) : IO Unit := do
+  let epoch ← randomHex 16
+  discard <| d.edit
+    (fun s => do Wasm.resolve s.access s.put (← Wasm.resolve s.access s.put (← d.programs s) "ports") "createApp")
+    (fun s => do s.named [("epoch", ← s.symbol epoch), ("app", ← s.symbol appId), ("name", ← s.symbol appName)])
+    (some ownerUser)
+
+def grantApp (d : Directory) (ownerUser appId targetUser : String) : IO Unit := do
+  let epoch ← randomHex 16
+  discard <| d.edit
+    (fun s => do Wasm.resolve s.access s.put (← Wasm.resolve s.access s.put (← d.programs s) "ports") "grantApp")
+    (fun s => do s.named [("epoch", ← s.symbol epoch), ("app", ← s.symbol appId), ("user", ← s.symbol targetUser)])
+    (some ownerUser)
+
+def revokeApp (d : Directory) (ownerUser appId targetUser : String) : IO Unit := do
+  let epoch ← randomHex 16
+  discard <| d.edit
+    (fun s => do Wasm.resolve s.access s.put (← Wasm.resolve s.access s.put (← d.programs s) "ports") "revokeApp")
+    (fun s => do s.named [("epoch", ← s.symbol epoch), ("app", ← s.symbol appId), ("user", ← s.symbol targetUser)])
+    (some ownerUser)
+
+def hasMembership (d : Directory) (user appId : String) : IO Bool := do
+  return (← d.read "membership" (fun s => do pure [("user", ← s.symbol user), ("app", ← s.symbol appId)])).isSome
+
+end Directory
+
 def importKey (s : Store) (lib : Nat) (alias : String) (origin : Option String := none) : IO Nat := do
   let role ← s.symbol alias
   let some parent := origin | return role

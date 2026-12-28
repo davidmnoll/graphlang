@@ -95,6 +95,22 @@ semantics on the graph and host primitives minimal).
 
 ## Further Down the List
 
+### 0. Native Lean on-graph auth & future `@vault` secret-confinement modality
+- [x] **Native Lean `Store.Directory` library & CLI** (`formal/Graphlang.lean`, `formal/Native.lean`):
+  - Added `Store.directoryAuth` (`register`, `login`, `issue`, `addClient`, `authenticate`,
+    `revoke`, `rotatePassword`, `deleteAccount`, `createApp`, `grantApp`, `revokeApp`,
+    `hasMembership`) calling Graphlang's existing on-graph `stdlib.directory` programs directly
+    from native Lean, using native `graphlang_sha256` + OpenSSL `ARGON2ID` (`m=19456, t=2, p=1`)
+    and `gl1.` bearer credentials—byte-for-byte compatible with `wasm/graphlang-wasm.mjs` and
+    requiring zero Node/WASM/npm dependencies in native Lean servers like Pudding.
+  - Verified native lifecycle and cross-runtime native-Lean ↔ JS/WASM `authenticate` interop
+    in `wasm/test.sh` and `wasm/tests/test_wasm.mjs`.
+- [ ] **Confinement (`@vault`) modality for on-graph secrets:**
+  - Model secrets as a separate imported Graphlang DB carrying a spatial/confinement modality
+    that keeps secret nodes pinned to the local vault store (never copied/replicated into the
+    main DB) while still invoking native fast-crypto capabilities (`sha256`, `argon2id`,
+    `sign`/`verify`) on demand.
+
 ### 1. Structural embeddings & proximity queries (`sortlearn/`)
 - [x] **Zero-float Haar / Walsh-Hadamard structural DAG embeddings & k-NN proximity**
   (`formal/GraphlangWasm.lean`, `formal/Native.lean`, `wasm/graphlang-wasm.mjs`):

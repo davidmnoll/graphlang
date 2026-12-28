@@ -73,6 +73,45 @@ private def request (s : Store) (library : IO Nat) (line : String) (emit : Strin
     let device ← s.deviceGroup lib (← address term) ((← IO.getEnv "GRAPHLANG_DEVICE_KEY").map System.FilePath.mk)
     if operation == "author" then send device.author
     else send (← device.call operation (← address input))
+  | "auth" :: args =>
+    let dir := s.directoryAuth (← library)
+    match args with
+    | ["register",username,password] =>
+      emit (← dir.register username password)
+    | ["login",username,password,client] =>
+      let (user, current) ← dir.login username password
+      let cred ← dir.issue user client current
+      emit s!"{cred.identity.user} {cred.token}"
+    | ["addClient",user,client] =>
+      let cred ← dir.addClient user client
+      emit cred.token
+    | ["authorizeApp",user,appId,client] =>
+      let cred ← dir.addClient user client (some appId)
+      emit cred.token
+    | ["verify",token] =>
+      match ← dir.authenticate token with
+      | some id => emit s!"{id.user} {id.client} {id.app.getD "-"}"
+      | none => throw (IO.userError "Account request denied")
+    | ["revoke",user,token] =>
+      dir.revoke user token
+      emit "ok"
+    | ["rotate",username,oldPassword,newPassword] =>
+      emit (← dir.rotatePassword username oldPassword newPassword)
+    | ["delete",username,password] =>
+      dir.deleteAccount username password
+      emit "ok"
+    | ["createApp",owner,appId,appName] =>
+      dir.createApp owner appId appName
+      emit "ok"
+    | ["grantApp",owner,appId,target] =>
+      dir.grantApp owner appId target
+      emit "ok"
+    | ["revokeApp",owner,appId,target] =>
+      dir.revokeApp owner appId target
+      emit "ok"
+    | ["membership",user,appId] =>
+      emit (if ← dir.hasMembership user appId then "+" else "-")
+    | _ => throw (IO.userError "invalid auth command")
   | ["head",h] =>
     if let some root ← s.head (← address h) then send root
   | ["publishVersion",k,h] =>
