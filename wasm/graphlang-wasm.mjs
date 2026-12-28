@@ -174,6 +174,9 @@ async function executable() {
   return await fs.access(local).then(()=>local,()=>'graphlang')
 }
 
+// Keep the descriptor alive until explicit close, or reclaim it if the
+// entire reader (including any active cursors) becomes unreachable.
+const abandonedPacks = new FinalizationRegistry(file=>file.close().catch(console.error))
 async function directory(path,exchange) {
   const fs = await import('node:fs/promises')
   const {resolve,join} = await import('node:path')
@@ -184,7 +187,7 @@ async function directory(path,exchange) {
   // Share the in-flight open too. The pack is append-only, so positions
   // remain valid while each new lookup observes the latest file size.
   let pack, closing
-  return {
+  const reader = {
     async watch(key,notify) {
       await fs.mkdir(path,{recursive:true})
       const watcher = watch(path,(_,file)=>{
@@ -199,7 +202,10 @@ async function directory(path,exchange) {
     },
     async open(h) {
       if (closing) throw Error('Store closed')
-      pack ??= fs.open(join(path,'graph.pack'),'r').catch(error=>{
+      pack ??= fs.open(join(path,'graph.pack'),'r').then(file=>{
+        abandonedPacks.register(reader,file,reader)
+        return file
+      },error=>{
         pack = undefined
         throw error
       })
@@ -218,7 +224,10 @@ async function directory(path,exchange) {
       throw Error('Unknown node')
     },
     close() {
-      return closing ??= pack ? pack.then(file=>file.close(),()=>{}) : Promise.resolve()
+      return closing ??= pack ? pack.then(file=>{
+        abandonedPacks.unregister(reader)
+        return file.close()
+      },()=>{}) : Promise.resolve()
     },
     async write(batch,ref) {
       if (!batch.size && !ref) return
@@ -243,6 +252,7 @@ async function directory(path,exchange) {
       return answers[i] === '+'
     }
   }
+  return reader
 }
 // The caller owns the PostgreSQL pool. Only the storage reactor receives
 // this capability. Evaluated programs and peer messages cannot submit SQL.
@@ -1652,6 +1662,8 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   }
   function release(ch) {
     ch.lifetime?.abort()
+    if (ch.copies) for (const [token,copy] of ch.copies)
+      if (copy.observation) closeCopy(ch,token,copy).catch(()=>{})
     ch.copies?.clear()
     for (const id of ch.demands.keys()) stop(ch,id)
     ch.sinks.clear()
@@ -1713,10 +1725,10 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
           if (!root) return onResult(undefined,old,{witness})
           // During delivery read the pinned answer. A retained view must
           // subsequently derive the exact root again from the live term.
-          let key = token
-          const incoming = await view(ch.send,()=>key,root,token,undefined,term)
+          let delivering = true
+          const incoming = await view(ch.send,token,root,undefined,term,()=>delivering)
           try { return await onResult(incoming,old,{witness}) }
-          finally { key = term }
+          finally { delivering = false }
         })
         handler(term)
         await ch.send([live?'listen':'query',id,term].join(' '))
@@ -1737,21 +1749,38 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   }
   // Only this delivery authorizes pulling the submitted graph. Neither the
   // destination program nor an arbitrary store operation comes from the wire.
-  async function offer(ch,root,send,sub,from=store) {
+  function openCopy(ch,root,sub,from,observation) {
     if (!senders.has(ch.send)) senders.set(ch.send,new WeakMap())
     const stores = senders.get(ch.send)
     if (!stores.has(from)) stores.set(from,crypto.randomUUID())
     const token = crypto.randomUUID()+(upstream.has(from) ? '' : '.'+stores.get(from))
-    const copy = {from,root,sub,streams:new Map(),reached:new Set([root])}
+    const copy = {from,root,sub,observation,streams:new Map(),reached:new Set([root])}
     if (sub) sub.delivery = token
     ch.copies ??= new Map()
     ch.copies.set(token,copy)
+    return token
+  }
+  async function closeCopy(ch,token,copy) {
+    ch.copies.delete(token)
+    for (const stream of copy.streams.values()) await stream.return()
+  }
+  async function offer(ch,root,send,sub,from=store) {
+    const token = openCopy(ch,root,sub,from)
+    const copy = ch.copies.get(token)
     try { return await send(token) }
     finally {
       if (sub) delete sub.delivery
-      ch.copies.delete(token)
-      for (const stream of copy.streams.values()) await stream.return()
+      await closeCopy(ch,token,copy)
     }
+  }
+  async function permitsCopy(ch,copy) {
+    if (!copy || ch.lifetime.signal.aborted) return false
+    const observation = copy.observation
+    if (!observation) return !copy.sub || authorized(copy.sub)
+    const pinned = ch.copies?.get(observation.delivery)
+    if (pinned?.sub?.term===observation.term && pinned.root===copy.root && await authorized(pinned.sub))
+      return true
+    return visible(ch,observation.term,copy.root,observation)
   }
   async function submit(peer,term,root,from=store) {
     root = handle(root)
@@ -1792,7 +1821,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     ch.sinks.set(id,async (root,_,token)=>{
       if (!root || received) return denied()
       received = true
-      const value = await view(ch.send,token,root,token)
+      const value = await view(ch.send,token,root)
       try { answer = await receive(value) }
       finally { value.close() }
       return false
@@ -1852,7 +1881,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       const target = await deviceChannel(device,scope)
       // Construct the envelope in the incoming view. The relay can serve
       // the actor locally and forward only demanded edges of the argument.
-      const data = await view(ch.send,token,input,token)
+      const data = await view(ch.send,token,input)
       try {
         const actor = await data.adopt(graph,ch.actor)
         const body = await callId(data,'delivery',{actor,input},{scope})
@@ -1898,7 +1927,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     await references.get(entry.grant)?.()
     if (!relayed) await permit(await contextScope(entry.grant))
     const reuse = basis.length ? await justify(ch,basis) : undefined
-    const incoming = await view(ch.send,token,root,token,reuse)
+    const incoming = await view(ch.send,token,root,reuse)
     try {
       if (relayed) {
         const actor = await incoming.lookup(root,'actor')
@@ -2600,12 +2629,15 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     }
     return h
   }
-  async function visible(ch,term,root) {
+  async function visible(ch,term,root,observation) {
     const scope = await contextScope(term)
+    if (observation && observation.scope===scope && observation.proof)
+      return !ch.lifetime.signal.aborted && observation.proof
     let found
     await runIn(scope,term,await contextFor(scope,ch),(value,proof)=>{
       if (value===root) { found=proof; return false }
     })
+    if (found && observation) Object.assign(observation,{scope,proof:found})
     return !ch.lifetime.signal.aborted && found
   }
   // Reconstruct evidence from a live derivation and authenticated paths.
@@ -2643,10 +2675,23 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     if (op==='relay' || op==='invoke' || op==='direct') return transfer(ch,op,alias,root,offset,...path)
     if (op === 'submit') return deliver(ch,alias,root,offset,false,path)
     if (op === 'cancel') { stop(ch,alias); return 'ok' }
+    // Transfer state tracks authenticated edges, never a lasting read grant.
+    if (op === 'acquire') {
+      address(root); address(offset)
+      const observation = {term:offset,delivery:alias}
+      if (!await permitsCopy(ch,{root,observation})) return denied()
+      return openCopy(ch,root,undefined,store,observation)
+    }
+    if (op === 'drop') {
+      const copy = ch.copies?.get(alias)
+      if (!copy?.observation) return denied()
+      try { return await permitsCopy(ch,copy) ? 'ok' : denied() }
+      finally { await closeCopy(ch,alias,copy) }
+    }
     if (op === 'pull') {
       const copy = ch.copies?.get(alias)
       const nonce = root, mode = offset
-      if (!copy || !/^[0-9a-f-]{36}$/.test(nonce) || (copy.sub && !await authorized(copy.sub))) return denied()
+      if (!copy || !/^[0-9a-f-]{36}$/.test(nonce) || !await permitsCopy(ch,copy)) return denied()
       const forward = upstream.get(copy.from)
       let value
       if (forward && copy.root===forward.root) {
@@ -2672,7 +2717,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
           if (value?.startsWith('=')) copy.streams.delete(nonce)
         }
       }
-      if (!value || !ch.copies.has(alias) || (copy.sub && !await authorized(copy.sub))) return denied()
+      if (!value || !ch.copies.has(alias) || !await permitsCopy(ch,copy)) return denied()
       return value
     }
     if (op === 'answer' || op === 'retract') {
@@ -2701,18 +2746,16 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     }
     if (op !== 'read') return denied()
     address(root)
-    const copy = ch.copies?.get(alias)
+    const [delivery,term] = alias.split(':')
+    const copy = ch.copies?.get(delivery)
     const from = copy?.from ?? store
-    let h
     if (copy) {
-      if (copy.root!==root || (copy.sub && !await authorized(copy.sub))) return denied()
-      h = root
+      if (copy.root!==root || !await permitsCopy(ch,copy)) return denied()
     } else {
-      if (alias.length===36) return denied()
-      address(alias)
-      if (await visible(ch,alias,root)) h = root
+      if (!term) return denied()
+      address(term)
+      if (!await visible(ch,term,root)) return denied()
     }
-    if (!h) return denied()
     // One authenticated root per batch. Each positional read still
     // proves its own path. A failed sibling has a separate status.
     const jobs = [offset,...path].join(' ').split(',')
@@ -2740,13 +2783,13 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   }
   // Keep the result cursor isolated. Each read must still follow a live
   // derivation and exact edges from its answer.
-  async function view(send,alias,root,token,reuse,term) {
+  async function view(send,token,root,reuse,term,delivering) {
     const routes = new Map([[root,'']])
     // Coalesce concurrent reads only within this delivery. Never reuse
     // an in-flight authorization after the pinned ticket changes.
     const batches = new Map()
     function rpc(position) {
-      const key = typeof alias==='function' ? alias() : alias
+      const key = term ? (delivering() ? token : '')+':'+term : token
       if (!batches.has(key)) {
         const jobs = new Map()
         batches.set(key,jobs)
@@ -2777,7 +2820,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       // Exact seeks keep using the positional cursor. Once delivery ends,
       // unobserved links must go through the live authorization path.
       async level(h) {
-        if (typeof alias!=='function' || alias()!==token || !routes.has(h)) return
+        if (!delivering?.() || !routes.has(h)) return
         if (!reading.has(h)) reading.set(h,schedule(()=>collect(h,undefined,true)).finally(()=>reading.delete(h)))
         await reading.get(h)
         return storage.get(result.store).staged.get(h)
@@ -2827,7 +2870,13 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       return verified.get(target)
     }})
     const schedule = transferPool(send,transferConcurrency)
-    async function collect(requested,target,level=false,{onLevel,policy}={}) {
+    async function collect(requested,target,level=false,options) {
+      if (!term) return walk(pull,requested,target,level,options)
+      const lease = await send(['acquire',token,root,term].join(' '))
+      try { return await walk(suffix=>send('pull '+lease+suffix),requested,target,level,options) }
+      finally { if (await send('drop '+lease)!=='ok') denied() }
+    }
+    async function walk(pull,requested,target,level,{onLevel,policy}={}) {
       const known = receipts(send,target,token.split('.')[1])
       const keys = new Set([requested]), blocks = []
       const candidates = new Set()
@@ -2839,19 +2888,17 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
         }
         const nonce = crypto.randomUUID()
         const cached = received.has(h)
-        const mode = known?.has(h) || cached ? '!' : target && await present(target,h) ? '#' : '?'
+        const mode = known?.has(h) ? '!' : cached || (target && await present(target,h)) ? '#' : '?'
         const path = h===requested ? routes.get(h) : ''
         let page = await pull(' '+nonce+' '+mode+' '+h+path)
         if (mode==='!') {
           if (page!=='=') return denied()
-          if (!cached || known?.has(h)) return
+          return
         }
         const children = new Set()
-        if (cached) {
-          for (const child of storage.get(result.store).staged.get(h).children) children.add(child)
-          blocks.push(h)
-        } else if (mode==='#') {
-          if (page!=='='+await evidence(target,h,nonce,children)) return denied()
+        if (mode==='#') {
+          if (page!=='='+await evidence(cached ? result.store : target,h,nonce,children)) return denied()
+          if (cached) blocks.push(h)
         } else {
           const rows = [], ids = []
           for (;;) {
@@ -3450,7 +3497,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
           }
           if (!tickets.has(ticket)) return denied()
           // A disconnect during authentication has no presence row to remove.
-          ch.joined = true
+          ch.announcing = true
           await presence(ch.id,ch.library,ch.principal)
           if (!tickets.has(ticket)) return denied()
           joined(ch)
@@ -3526,7 +3573,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       tickets.delete(ticket)
       channels.delete(key)
       for (const item of pending.values()) item.reject(Error('Disconnected'))
-      if (ch.joined) presence(id).catch(e=>console.error(e))
+      if (ch.announcing) presence(id).catch(e=>console.error(e))
     })
     res.writeHead(200,{'Content-Type':'text/event-stream','X-Accel-Buffering':'no'})
     res.write(`data: hello ${id} ${ticket} ${stdlib}\n\n`)
@@ -3534,18 +3581,19 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   let events, session, detach, connect
   const waiting = new Set()
   function connected() {
-    if (session?.joined) return Promise.resolve(session.key)
+    // Presence publication can suspend. Only joined() installs the channel.
+    if (session?.lifetime) return Promise.resolve(session.key)
     if (!events) return Promise.reject(Error('Peer is not connected'))
     return new Promise((resolve,reject)=>waiting.add({resolve,reject}))
   }
   function disconnect() {
     if (!session) return
-    const {id,key,joined} = session
+    const {id,key,announcing} = session
     release(session)
     session = undefined
     channels.delete(key)
     channels.delete(undefined)
-    if (joined) presence(id).catch(e=>console.error(e))
+    if (announcing) presence(id).catch(e=>console.error(e))
   }
   function suspend() {
     events?.close()
@@ -3574,7 +3622,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
         const [op,id,...args] = data.split(' ')
         if (op === 'ask' && session) {
           const current = session
-          if (!current.joined) {
+          if (!current.lifetime) {
             try { await connected() } catch { return }
             if (session !== current) return
           }
@@ -3618,7 +3666,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
           if (!!identity !== !!ch.sid) return denied()
           if (identity) Object.assign(ch,await principalFor(ch,'server',identity))
           if (session !== ch) return
-          Object.assign(ch,{send,joined:true})
+          Object.assign(ch,{send,announcing:true})
           await presence(id,library,ch.principal)
           if (session === ch) {
             joined(ch)
@@ -3869,7 +3917,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
         },{peer,signal:live,live:true})
       }
     }
-    if (endpoint && !sources.size && !session?.joined) await connected()
+    if (endpoint && !sources.size && !session?.lifetime) await connected()
     signal.throwIfAborted()
     observersOfSources.add(start)
     signal.addEventListener('abort',()=>observersOfSources.delete(start),{once:true})

@@ -105,6 +105,12 @@ async function boundRows(g) {
   assert.equal(await g.call('delta',removed,{scope,pattern:missing}),undefined)
   const change=await g.call('delta',removed,{scope})
   assert.equal(await change.bind(missing),undefined)
+  // Fos projects two lazy calls from the same optional field.
+  const changed={display:['after','describe'],completion:['after','completed']}
+  assert.equal(await change.bind(changed,{scope}),undefined)
+  await g.query('delta',removed,assert.fail,{scope,pattern:changed,concurrency:4})
+  await g.query('changes',{base:await g.named({item:leaf}),local:zero,incoming:zero},
+    assert.fail,{pattern:{missing:'after'}})
   const selector=await g.lookup(missing,'match')
   assert.deepEqual(await Array.fromAsync(g.evaluate(selector,change.cid)),[])
   const supplied=await g.call('literal',{value:await g.named({after:leaf})},
@@ -112,6 +118,12 @@ async function boundRows(g) {
   const replacement=await g.named({match:supplied,fields:await g.lookup(missing,'fields')})
   assert.equal((await (await change.bind(replacement)).task.first()).cid,leaf)
   const add=await g.named({children:await g.named({third:leaf})})
+  const labels=[]
+  await g.query('delta',{before:root,after:add},async ({display,completion})=>{
+    labels.push(await (await display.asObject()).label.asString())
+    assert.equal(await completion.exists(),false)
+  },{scope,pattern:changed,concurrency:4})
+  assert.deepEqual(labels,['Δ task'])
   const matched=[]
   await g.query('delta',{before:root,after:add},async ({task,display})=>{
     matched.push((await task.first()).cid)
@@ -2493,11 +2505,15 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
         assert.equal(await reader.store.head('latest'),second)
         assert.deepEqual([heads[0].value,...await Array.fromAsync(cursors[0])],rows)
         assert.equal(handles.length,1)
+        const suspended=reader.evaluate(await reader.lookup(reader.stdlib,'rows'),first)
+        assert.equal((await suspended.next()).done,false)
+        await reader.close()
+        assert.equal(handles[0].fd,-1)
+        await suspended.return()
         await source.depend('latest',async v=>assert.equal(await v.readText(v.root),'appended'),{head:true})
         assert.equal(handles.length,2)
         await source.close()
         assert.equal(handles[1].fd,-1)
-        assert.ok(handles[0].fd>=0)
       } finally {
         fs.open = open
         syncBuiltinESMExports()
@@ -2703,6 +2719,38 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
     }}
   }
   try {
+    // Pause the client in the presence write, after authentication and
+    // before channel insertion. A caller arriving now must still wait.
+    {
+      const client=await load({endpoint:'http://localhost/graphlang',name:join(dir,'joining')})
+      const make=client.store.make, key=await client.symbol('stdlib')
+      const entered=Promise.withResolvers(), resume=Promise.withResolvers()
+      client.store.make=async rows=>{
+        if (rows.some(([,k])=>k===key)) {
+          entered.resolve()
+          await resume.promise
+        }
+        return make(rows)
+      }
+      const res=response()
+      await server.register({method:'GET',url:source.url.href,socket:{},
+        headers:{host:'localhost',accept:'text/event-stream',origin:'http://localhost'}},res,host)
+      try {
+        await entered.promise
+        let ready=false
+        const connection=client.connected().then(peer=>{ready=true;return peer})
+        await new Promise(setImmediate)
+        assert.equal(ready,false)
+        resume.resolve()
+        await res.delivered
+        const peer=await connection
+        await client.depend(await client.symbol('unpublished'),assert.fail,{peer})
+      } finally {
+        resume.resolve()
+        res.end()
+        await client.close()
+      }
+    }
     {
       const checkout = join(dir,'outbound')
       const login = ()=>({user:'alice',client:'phone',token:'verified-token'})
@@ -2914,10 +2962,51 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
         await assert.rejects(reader.submitProject(bob.client.empty))
         const delivery = Promise.withResolvers()
         const stop = await project.depend(null,v=>{if (v && v.root!==original) delivery.resolve(v.root)},{live:true})
-        const next = await server.bind(original,'todos',await server.text('published'))
+        const task = await server.named({title:await server.text('published'),rank:await server.text('a'),children:server.empty})
+        const outline = await server.named({children:await server.named({first:task})})
+        const next = await server.bind(original,'todos',outline)
         assert.ok(await server.publishProject(original,next))
         assert.equal(await delivery.promise,next)
         await stop()
+        // A read sent during delivery can reach the host after acknowledgement.
+        const sent = Promise.withResolvers(), releaseRead = Promise.withResolvers()
+        const register = hostRegister
+        let reading
+        try {
+          await project.project(async v=>{
+            hostRegister = async (req,...args)=>{
+              if (req[0]?.startsWith('read ')) { sent.resolve(); await releaseRead.promise }
+              return register(req,...args)
+            }
+            reading = v.lookup(next,'todos')
+            await Promise.race([sent.promise,reading])
+          })
+        } finally { hostRegister = register; releaseRead.resolve() }
+        assert.equal(await reading,outline)
+        const resume = Promise.withResolvers(), started = Promise.withResolvers()
+        let copying
+        const retained = await project.project(async v=>{
+          copying = alice.client.adopt(v,next,{onLevel:async depth=>{
+            if (!depth) { started.resolve(); await resume.promise }
+          }})
+          await Promise.race([started.promise,copying])
+          return v
+        })
+        try {
+          const scope = await alice.client.lookup(alice.client.stdlib,'taskOutline')
+          const subtree = await retained.lookup(next,'todos')
+          for (const options of [{scope},{view:'taskOutline'}]) {
+            const rows = []
+            await retained.query('rows',subtree,async ({id,task,display,completion})=>{
+              const shown = await display.asObject()
+              rows.push([await id.asString(),(await task.first()).cid,await shown.label.asString(),await completion.first()])
+            },{...options,concurrency:4,pattern:{id:'key',task:'value',display:['value','describe'],completion:['value','completed']}})
+            assert.deepEqual(rows,[['first',task,'published',undefined]])
+          }
+        } finally { resume.resolve(); await copying }
+        assert.equal(await copying,next)
+        const subtree = await retained.lookup(next,'todos')
+        assert.equal(await alice.client.adopt(retained,subtree),outline)
         const submission = await alice.client.named({title:await alice.client.text('hello'),user:await alice.client.text('bob')})
         const receipt = await project.submitProject(submission)
         assert.equal(await project.receipt(receipt),receipt)
@@ -2937,8 +3026,9 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
         assert.equal(await project.project(),next)
         await assert.rejects(project.submitProject(submission))
         const during = project.project().catch(()=>undefined)
-        await stopReading()
+        await assert.rejects(alice.client.adopt(retained,next,{onLevel:stopReading}),/unavailable/)
         await during
+        await assert.rejects(alice.client.adopt(retained,next),/unavailable/)
         await assert.rejects(project.project())
         await assert.rejects(project.submitProject(submission))
         const withdraw = await server.exposeProject(both(address,await server.text('bob')))
@@ -3814,8 +3904,10 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
     assert.equal(await server.lookup(sessionNode,'waiting'),server.empty)
     assert.equal(client.identity(peer).session,session)
     assert.equal(identities[0].key,peer)
-    // An acknowledged answer can't be used to start a new bulk copy.
-    await assert.rejects(client.adopt(view,data),/unavailable/)
+    // Keep the original cursor cold for the post-revocation read below.
+    let retained
+    await client.depend(tasks,v=>{retained=v},{peer})
+    assert.equal(await client.adopt(retained,data),data)
     const unrelated = await server.text('Outside this answer')
     await client.depend(pub,async result=>{
       await assert.rejects(client.adopt(result,unrelated),/unavailable/)
@@ -3873,7 +3965,7 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
     assert.equal(await client.readText(leaf),'shared leaf')
 
     pullsSent.length=0
-    // A copy owns only the current delivery. Replace the answer before
+    // During delivery the answer remains pinned. Replace it before
     // reading it, then verify that the next callback receives the new one.
     const history = await server.symbol('history')
     const wide = await server.text('Repeated data '.repeat(100))
@@ -3921,6 +4013,7 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
     assert.deepEqual(updates.filter(x=>!x.root),[data])
     await cancel()
     await assert.rejects(view.lookup(view.root,'info'),/unavailable/)
+    await assert.rejects(client.adopt(view,data),/unavailable/)
     allow = false
     await assert.rejects(client.depend(pub,assert.fail,{peer}),/unavailable/)
     await close()
