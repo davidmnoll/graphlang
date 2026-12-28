@@ -589,6 +589,127 @@ if (process.argv[2]==='--parallel') {
       assert.deepEqual(tightCluster.map(r=>r.cid),[recOpen,recDone])
     } finally { await eg.close() }
     console.log('Passed zero-float Haar structural DAG embeddings, CID scope caching and k-NN proximity')
+
+    // 7. Bounded FIFO continuation, async on-graph transducers & zero-copy WebRTC adapter
+    const wOpts = {bytes:binary,indexedDB:new IDBFactory()}
+    let wg = await load(wOpts)
+    try {
+      // 7a. dropNonKeyframe preserves keyframes under congestion and bounds @ephemeral pool
+      const mediaFifo = wg.fifo({capacity:3,overflow:'dropNonKeyframe'})
+      const rtc = wg.webrtc(mediaFifo)
+      const kf1 = new ArrayBuffer(65536), df1 = new ArrayBuffer(16384), df2 = new ArrayBuffer(16384), kf2 = new ArrayBuffer(65536)
+      new Uint8Array(kf1)[0] = 0xAA; new Uint8Array(kf2)[0] = 0xBB
+      const track = rtc.bindEncodedTrack({stream:'cam0'})
+      await track.pushFrame({type:'key',timestamp:1000,data:kf1})
+      await track.pushFrame({type:'delta',timestamp:1033,data:df1})
+      await track.pushFrame({type:'delta',timestamp:1066,data:df2})
+      // Buffer is full (3/3); pushing kf2 must evict oldest delta (df1), NOT kf1!
+      await track.pushFrame({type:'key',timestamp:1100,data:kf2})
+      const snap = await mediaFifo.snapshot()
+      assert.equal(snap.len,3)
+      assert.equal(snap.dropped,1)
+      assert.equal(snap.poolSize,3,'@ephemeral pool bounded strictly by capacity')
+      assert.equal(await wg.readText(await wg.lookup(snap.node,'overflow')),'dropNonKeyframe')
+      const popped = [await mediaFifo.pop(),await mediaFifo.pop(),await mediaFifo.pop()]
+      assert.equal(popped[0].payload.data,kf1,'zero-copy ArrayBuffer identity preserved for keyframe 1')
+      assert.equal(popped[1].payload.data,df2,'delta 1 was evicted, delta 2 survived')
+      assert.equal(popped[2].payload.data,kf2,'zero-copy ArrayBuffer identity preserved for keyframe 2')
+      assert.equal(mediaFifo.poolSize,0,'@ephemeral pool released cleanly after pop')
+      track.close()
+
+      // 7b. Backpressure & dropNewest policies
+      const bpFifo = wg.fifo({capacity:1,overflow:'backpressure'})
+      const n1 = await wg.symbol('evt1'), n2 = await wg.symbol('evt2')
+      assert.equal((await bpFifo.push(n1)).accepted,true)
+      const blocked = await bpFifo.push(n2)
+      assert.equal(blocked.accepted,false)
+      assert.equal(blocked.backpressure,true)
+      assert.equal((await bpFifo.pop()).node,n1)
+      assert.equal((await bpFifo.push(n2)).accepted,true)
+      bpFifo.close()
+
+      // 7c. Async ON-GRAPH transducer (a real Graphlang callable node on the graph!)
+      // Use stdlib's lens.field('pts') program directly as an async on-graph transducer:
+      // it extracts `pts` from each frame descriptor asynchronously without any JS logic!
+      const lensScope = await wg.lookup(wg.stdlib,'lens')
+      const ptsKey = await wg.symbol('pts')
+      const ptsLens = (await wg.call('field',{key:ptsKey},{scope:lensScope})).cid
+      const getPtsProgram = await wg.lookup(ptsLens,'get')
+      const txFifo = wg.fifo({capacity:4,overflow:'dropOldest'})
+      const deliveredPts = []
+      const origBufs = [new ArrayBuffer(8192),new ArrayBuffer(8192)]
+      txFifo.attachSink(async (outNode,payload)=>{
+        deliveredPts.push({pts:await wg.readText(outNode),sameBuf:payload.data === origBufs[deliveredPts.length]})
+      },{transducer:getPtsProgram})
+      const txRtc = wg.webrtc(txFifo)
+      const txTrack = txRtc.bindEncodedTrack({stream:'cam1'})
+      // Wrap descriptor in {source: desc} as expected by lens.get, via small on-graph wrapper
+      const d1 = await wg.named({source:await wg.named({pts:await wg.text('2000')})})
+      const d2 = await wg.named({source:await wg.named({pts:await wg.text('2033')})})
+      await txFifo.push(d1,{payload:{type:'key',timestamp:2000,data:origBufs[0]},keyframe:true})
+      await txFifo.push(d2,{payload:{type:'delta',timestamp:2033,data:origBufs[1]},keyframe:false})
+      assert.equal(deliveredPts.length,0,'async on-graph transducer runs decoupled from push')
+      await txFifo.flush()
+      assert.deepEqual(deliveredPts,[{pts:'2000',sameBuf:true},{pts:'2033',sameBuf:true}])
+      txTrack.close()
+      txFifo.close()
+
+      // 7d. WebRTC DataChannel inbound -> async transducer -> outbound zero-copy + Readable/WritableStream
+      const dcFifo = wg.fifo({capacity:8,overflow:'dropOldest'})
+      const dcRtc = wg.webrtc(dcFifo)
+      const sentPayloads = []
+      const inChannel = {listeners:[],addEventListener(e,fn){if(e==='message')this.listeners.push(fn)},removeEventListener(){},emit(data){return Promise.all(this.listeners.map(fn=>fn({data})))}}
+      const outChannel = {send(p){sentPayloads.push(p)}}
+      const stopIn = dcRtc.bindDataChannel(inChannel,{stream:'joy',direction:'in'})
+      const stopOut = dcRtc.bindDataChannel(outChannel,{stream:'joy',direction:'out',
+        transducer:async (desc,payload)=> (await wg.readText(await wg.lookup(desc,'bytes'))) === '4' ? desc : null})
+      const joy4 = new Uint8Array([1,2,3,4]).buffer
+      const noise2 = new Uint8Array([9,9]).buffer
+      await inChannel.emit(joy4)
+      await inChannel.emit(noise2)
+      await dcFifo.flush()
+      assert.equal(sentPayloads.length,1,'transducer filtered out 2-byte noise packet')
+      assert.equal(sentPayloads[0],joy4,'zero-copy ArrayBuffer forwarded directly to outbound RTCDataChannel')
+      stopIn(); stopOut(); dcFifo.close()
+
+      // 7e. WebRTC Insertable Streams (ReadableStream -> FIFO -> WritableStream)
+      const streamFifo = wg.fifo({capacity:4,overflow:'dropNonKeyframe'})
+      const streamRtc = wg.webrtc(streamFifo)
+      const sFrame1 = {type:'key',timestamp:5000,data:new ArrayBuffer(4096)}
+      const sFrame2 = {type:'delta',timestamp:5033,data:new ArrayBuffer(1024)}
+      const readable = new ReadableStream({start(c){c.enqueue(sFrame1);c.enqueue(sFrame2);c.close()}})
+      const written = []
+      const writable = new WritableStream({write(chunk){written.push(chunk)}})
+      const piped = streamRtc.bindEncodedTrack({stream:'vid',readable,writable})
+      await piped.flush()
+      assert.equal(written.length,2)
+      assert.equal(written[0].data,sFrame1.data)
+      assert.equal(written[1].data,sFrame2.data)
+      piped.close(); streamFifo.close()
+
+      // 7f. Durable FIFO survives store reopen & bridges into g.frontier()
+      let durFifo = wg.fifo({capacity:4,overflow:'dropOldest',durable:true,branch:'test.durable.fifo'})
+      const cmdNode = await wg.named({cmd:await wg.text('inspect-bay-3')})
+      await durFifo.push(cmdNode)
+      await wg.close()
+      wg = await load(wOpts)
+      durFifo = wg.fifo({capacity:4,overflow:'dropOldest',durable:true,branch:'test.durable.fifo'})
+      const recoveredSnap = await durFifo.snapshot()
+      assert.equal(recoveredSnap.len,1)
+      assert.equal(recoveredSnap.items[0].node,cmdNode)
+      const wf = wg.frontier('test.fifo.frontier')
+      const handled = []
+      await wf.registerService('svc.inspect',async payload=>{
+        const cmd = await wg.readText(await wg.lookup(payload,'cmd'))
+        handled.push(cmd)
+        return 'ok:'+cmd
+      })
+      const detachBridge = durFifo.bridgeToFrontier(wf,{op:'svc.inspect'})
+      await durFifo.flush()
+      assert.deepEqual(handled,['inspect-bay-3'])
+      detachBridge(); durFifo.close()
+    } finally { await wg.close() }
+    console.log('Passed bounded FIFO continuations, async on-graph transducers and zero-copy WebRTC DataChannel/frame streams')
   }
   for (const parallelism of [1,2]) {
     const g = await load({bytes:binary,indexedDB:new IDBFactory(),parallelism})

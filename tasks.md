@@ -129,8 +129,23 @@ semantics on the graph and host primitives minimal).
   (`sortlearn/QuotDAG`) and persistent prefix-trie index over `sig64` for sub-linear
   approximate k-NN over large graphs.
 
-### 2. First real application: Robo1 station routing, then bookings and wallets
-- Persist station routing rules in Graphlang; watch live session capabilities and drive
+### 2. First real application: Robo1 station routing, bounded FIFO / WebRTC streams, then bookings and wallets
+- [x] **Bounded FIFO continuation, async on-graph transducers & zero-copy WebRTC adapter**
+  (`wasm/graphlang-wasm.mjs`, `wasm/tests/test_wasm.mjs`):
+  - Added `g.fifo({ capacity, overflow, durable, branch, transducer })` representing a fixed-length
+    FIFO queue as an ordinary graph continuation node (`capacity`, `len`, `dropped`, `overflow`,
+    `items`), supporting `dropOldest`, `dropNewest`, `dropNonKeyframe`, and `backpressure`,
+    asynchronous on-graph transducer evaluation (`evaluate(txProgram, itemNode)` for 0/1/N outputs),
+    durable reopen persistence, `bridgeToFrontier`, and an `@ephemeral` zero-copy payload pool
+    bounded strictly by `capacity`.
+  - Added `g.webrtc(fifo)` with `bindDataChannel` (`RTCDataChannel` inbound/outbound) and
+    `bindEncodedTrack` (WebRTC Insertable Streams `ReadableStream`/`WritableStream` + `pushFrame`
+    for `RTCEncodedVideoFrame`/`AudioFrame`), keeping raw media buffers zero-copy off `graph.pack`
+    while routing tiny descriptor nodes on-graph.
+- [ ] **Fast `@ephemeral` content addressing** (non-crypto hash-consed arena / `LtHash`-style
+  $O(1)$ incremental set hash promoting to SHA-256 `GLDATA02` only at persistence/network boundaries)
+  for high-rate on-graph transducers.
+- [ ] Persist Robo1 station routing rules in Graphlang; watch live session capabilities and drive
   WebRTC track/data-channel routing on join, leave, and restart; then graduate to tasks,
   votes, bookings, and wallets.
 
