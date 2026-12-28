@@ -362,7 +362,7 @@ try {
   const board = await b.mount(id,replica,{root:await b.adopt(a,root),here:await b.adopt(a,here)},{handlers:verify})
   await board.local('record',await b.adopt(a,envelope))
   const heads = []
-  for (const g of [a,b]) await g.depend(id,async v=>{heads.push(await g.lookup(v.root,'head'))})
+  for (const g of [a,b]) await g.depend(id,async v=>{heads.push(await g.lookup(v.root,'head'))},{live:false})
   assert.equal(heads.length,2)
   assert.equal(heads[0],heads[1])
   assert.equal((await b.call('state',heads[1])).cid,state)

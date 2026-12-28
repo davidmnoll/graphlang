@@ -4,6 +4,13 @@ import {load,connectMcp,serveMcp,openProject,gitRepository,subprocess} from '../
 
 // These tests compare graph identities, including distinct proof CIDs.
 async function callId(g,...args) { return (await g.call(...args))?.cid }
+async function policyWith(g,name,program) {
+  const node=await g.lookup(g.stdlib,'observations')
+  const key=await g.symbol(name)
+  const before=await g.store.make([[await g.lookup(node,name),key]])
+  const after=await g.store.make([[program,key]])
+  return callId(g,'change',{node,before,after})
+}
 async function* ids(g,...args) { for await (const answer of g.evaluate(...args)) yield answer.cid }
 const binary = readFileSync(new URL('../dist/graphlang.wasm',import.meta.url))
 assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(binary)),[])
@@ -183,22 +190,22 @@ if (process.argv[2]==='--parallel') {
     await g.rewrite(term,a)
     const events = []
     const receive = (v,old,{witness})=>{events.push([v?.root,old,witness])}
-    await g.depend(term,receive,{since:g.empty,checkpoint:'feed'})
+    await g.depend(term,receive,{live:false,since:g.empty,checkpoint:'feed'})
     assert.equal(events.length,3)
     const left=events[0][2], right=events[1][2]
     assert.notEqual(left,right)
     assert.deepEqual(events,[[value,undefined,left],[value,undefined,right],[undefined,value,left]])
     events.length=0
-    await g.depend(term,receive,{since:first})
+    await g.depend(term,receive,{live:false,since:first})
     assert.deepEqual(events,[[value,undefined,right],[undefined,value,left]])
     await g.close()
     const h = await load(opts)
     events.length=0
     await h.rewrite(term,b)
     await assert.rejects(h.depend(term,()=>{throw Error('interrupted')},{checkpoint:'feed'}),/interrupted/)
-    await h.depend(term,receive,{checkpoint:'feed'})
+    await h.depend(term,receive,{live:false,checkpoint:'feed'})
     assert.deepEqual(events,[[undefined,value,right]])
-    await h.depend(term,assert.fail,{checkpoint:'feed'})
+    await h.depend(term,assert.fail,{live:false,checkpoint:'feed'})
     const pick=await h.call('input',{key:await h.symbol('title')},{scope:await h.lookup(h.stdlib,'template')})
     const continuation=await h.continuation(pick)
     await assert.rejects(h.depend(term,assert.fail,{checkpoint:'feed',continuation}),/plan changed/)
@@ -208,10 +215,10 @@ if (process.argv[2]==='--parallel') {
     await h.rewrite(term,undefined,a)
     await h.rewrite(await h.symbol('other'),a)
     const effect=await h.continuation(await h.capability(cap))
-    await h.depend(term,()=>{},{since:h.empty,continuation:effect,handlers})
+    await h.depend(term,()=>{},{live:false,since:h.empty,continuation:effect,handlers})
     assert.equal(calls,3,'one invocation per new premise, including re-entry after withdrawal')
     calls=0
-    await h.depend(term,()=>{},{since:first,continuation:effect,handlers})
+    await h.depend(term,()=>{},{live:false,since:first,continuation:effect,handlers})
     assert.equal(calls,2,'no effect at the exclusive start version')
     await h.rewrite(term,a)
     // Replace only the routing program. The very same suspended
@@ -226,13 +233,13 @@ if (process.argv[2]==='--parallel') {
     const replacement=await h.record(redirect,await h.at(plan,1),await h.at(plan,2))
     const alternate=await pair(await h.record(replacement),capability)
     const actual=[]
-    await h.depend(term,v=>{if(v) actual.push(v.root)},{since:h.empty,continuation,stream:alternate})
+    await h.depend(term,v=>{if(v) actual.push(v.root)},{live:false,since:h.empty,continuation,observations:await policyWith(h,'stream',alternate)})
     assert.deepEqual(actual,[term,term,term])
     // An empty saved relation is positive evidence. Supplying it for
     // every premise suppresses all invocations, even on a fresh replay.
     const cached=await h.record(await h.at(plan,0),await literal(h.empty),await h.at(plan,2))
     const reuseAll=await pair(await h.record(cached),capability)
-    await h.depend(term,assert.fail,{since:h.empty,continuation:effect,handlers,stream:reuseAll})
+    await h.depend(term,assert.fail,{live:false,since:h.empty,continuation:effect,handlers,observations:await policyWith(h,'stream',reuseAll)})
     assert.equal(calls,2)
     const identity=await literal(value)
     assert.deepEqual((await Array.fromAsync(h.evaluate(identity,h.empty,{continuation}))).map(v=>v.cid),[await h.lookup(value,'title')])
@@ -241,7 +248,7 @@ if (process.argv[2]==='--parallel') {
     const stop=await h.depend(term,v=>{
       seen.push(v.root)
       arrived.resolve()
-    },{live:true,continuation})
+    },{continuation})
     await h.rewrite(term,undefined,a)
     await arrived.promise
     await stop()
@@ -253,7 +260,7 @@ if (process.argv[2]==='--parallel') {
     const options={view:'taskOutline',pattern:{name:'key'}}
     const read=async (v,old)=>{answers.push([!!v,await (v??old).name.asString()])}
     await h.query('rows',children,read,options)
-    await h.query('rows',tree,()=>{},{...options,checkpoint:'rows'})
+    await h.query('rows',tree,()=>{},{live:false,...options,checkpoint:'rows'})
     await assert.rejects(h.query('rows',tree,assert.fail,
       {...options,pattern:{value:'value'},checkpoint:'rows'}),/plan changed/)
     const removed=Promise.withResolvers()
@@ -265,8 +272,262 @@ if (process.argv[2]==='--parallel') {
     await removed.promise
     await cancel()
     assert.deepEqual(answers,[[true,'item'],[true,'item'],[false,'item']])
+    const eventsOnly = await h.symbol('events')
+    const heads = ()=>h.store.head('graphlang.rewrites')
+    const tip = await heads()
+    await h.emit(eventsOnly,clause)
+    const pulses=[], pulse=Promise.withResolvers()
+    const off=await h.query('rows',h.rewrites(eventsOnly),async ({name})=>{
+      pulses.push(await name.asString())
+      pulse.resolve()
+      return false
+    },options)
+    assert.deepEqual(pulses,[])
+    await h.emit(eventsOnly,clause)
+    await h.emit(eventsOnly,clause)
+    await pulse.promise
+    await off()
+    assert.deepEqual(pulses,['item'])
+    assert.equal(await heads(),tip)
+    await h.depend(eventsOnly,assert.fail,{live:false,since:h.empty})
+    // Only the continuation that chooses to rewrite retains its input.
+    const saved=await h.symbol('saved')
+    const write = await h.capability(saved)
+    const written=Promise.withResolvers()
+    const record=await h.depend(eventsOnly,()=>written.resolve(),{
+      continuation:await h.continuation(write),
+      handlers:new Map([[saved,async input=>{
+        await h.rewrite(saved,undefined,await h.clause({},input))
+        return input
+      }]])
+    })
+    await h.emit(eventsOnly,clause)
+    await written.promise
+    await record()
+    const mixed=[], received=Promise.withResolvers()
+    const end=await h.depend(saved,(v,old)=>{mixed.push([v?.root,old]); if (v?.root===value) received.resolve()})
+    await h.emit(saved,a)
+    await received.promise
+    await end()
+    assert.deepEqual(mixed,[[children,undefined],[value,undefined]])
+    const replay=[]
+    await h.depend(saved,v=>{replay.push(v.root); return false})
+    assert.deepEqual(replay,[children])
+    const entered=Promise.withResolvers(), release=Promise.withResolvers()
+    const ordered=[], drained=Promise.withResolvers()
+    const joining=h.depend(saved,async v=>{
+      ordered.push(v.root)
+      if (v.root===children) { entered.resolve(); await release.promise }
+      else drained.resolve()
+    })
+    await entered.promise
+    await h.emit(saved,a)
+    release.resolve()
+    const leave=await joining
+    await drained.promise
+    await leave()
+    assert.deepEqual(ordered,[children,value])
+    const recursive=[], complete=Promise.withResolvers()
+    const stopLoop=await h.depend(eventsOnly,async v=>{
+      recursive.push(v.root)
+      if (v.root===children) await h.emit(eventsOnly,a)
+      else complete.resolve()
+    })
+    await h.emit(eventsOnly,clause)
+    await complete.promise
+    await stopLoop()
+    assert.deepEqual(recursive,[children,value])
+    // A different subscription program changes the answer itself.
+    const policy=await literal(await h.named({after:value,witness:term}))
+    const selected=[]
+    await h.depend(saved,v=>{selected.push(v.root); return false},{observations:await policyWith(h,'subscription',policy)})
+    assert.deepEqual(selected,[value])
     await h.close()
     console.log('Passed graph continuation replay, proof withdrawals, checkpoint recovery and live patterns')
+  }
+  {
+    // Unified durable execution frontier, (StateDiff, EventLog) = (Δ, L),
+    // disconnected session mailboxes with linear claim->ack, clock callbacks,
+    // and required-arg grant revocation -> grant_revoked node -> tx unwind.
+    const opts = {bytes:binary,indexedDB:new IDBFactory()}
+    const g = await load(opts)
+
+    // 1. (StateDiff, EventLog) = (Δ, L): churn (+a, +b, -a) cancels in Δ while L keeps all 3 versions
+    const topic = await g.symbol('mailbox_topic')
+    const valA = await g.named({item:await g.text('alpha')})
+    const valB = await g.named({item:await g.text('beta')})
+    const clauseA = await g.clause({local:g.empty},valA)
+    const clauseB = await g.clause({local:g.empty},valB)
+    const baseTip = (await g.store.head('graphlang.rewrites')) ?? g.empty
+    await g.rewrite(topic,undefined,clauseA)
+    await g.rewrite(topic,undefined,clauseB)
+    await g.rewrite(topic,clauseA,undefined)
+    const obs = await g.observeDelta(topic,{since:baseTip})
+    assert.equal(obs.added.length,1)
+    assert.equal(obs.added[0].value,valB)
+    assert.equal(obs.removed.length,0)
+    assert.equal(obs.versions.length,3,'causal proof log L retains all 3 intermediate versions')
+    const [[obsLeft,obsRight]] = await Array.fromAsync(g.store.rows(obs.row))
+    assert.equal(obsLeft,obs.diff,'left side of (Δ, L) is the net StateDiff type')
+    assert.equal(obsRight,obs.proof,'right side of (Δ, L) is the EventLog proof')
+    // Coalesced depend delivers only the net diff Δ while attaching proof L in meta
+    const coalesced = []
+    await g.depend(topic,(v,old,meta)=>{
+      coalesced.push({root:v?.root,old,diff:meta.diff,proof:meta.proof,observation:meta.observation})
+    },{live:false,since:baseTip,coalesce:true})
+    assert.equal(coalesced.length,1)
+    assert.equal(coalesced[0].root,valB)
+    assert.equal(coalesced[0].diff,obs.diff)
+    assert.equal(coalesced[0].proof,obs.proof)
+
+    // 2. Disconnected session + online delegated service + clock callback + linear claim/ack
+    const f = g.frontier('graphlang.frontier.test')
+    const serviceHits = [], uiHits = [], ephemeralHits = []
+    await f.registerService('svc.summarize',async payload=>{
+      const s = await g.readText(payload)
+      serviceHits.push(s)
+      return 'summary:'+s
+    })
+    // Attach session, enqueue durable workflow (delegated svc -> session UI) + ephemeral UI + clock callback
+    let sess = await f.attachSession('sess-alice',{
+      'ui.notify':async payload=>{ uiHits.push(await g.readText(payload)); return 'shown' },
+      'ui.ephemeral':async payload=>{ ephemeralHits.push(await g.readText(payload)); return 'ephem' }
+    })
+    // Disconnect session BEFORE pumping!
+    await sess.detach()
+    await f.enqueue({
+      id:'step-delegated',
+      capability:'svc.summarize',
+      payload:'doc-42',
+      next:[{id:'step-ui',session:'sess-alice',capability:'ui.notify'}]
+    })
+    await f.enqueue({
+      id:'step-ephem',
+      session:'sess-alice',
+      capability:'ui.ephemeral',
+      payload:'drop-me',
+      durability:'ephemeral'
+    })
+    await f.enqueue({
+      id:'step-cron',
+      after:5000,
+      slot:'cron-5000',
+      session:'sess-alice',
+      capability:'ui.notify',
+      payload:'scheduled-wakeup'
+    })
+    // Pump at t=4000 while session is offline: delegated service runs immediately,
+    // downstream step-ui parks in mailbox, clock waits for t=5000.
+    await f.pump({now:4000})
+    assert.deepEqual(serviceHits,['doc-42'],'delegated online service churned while session was offline')
+    assert.deepEqual(uiHits,[])
+    let mb = await f.mailbox('sess-alice')
+    assert.ok(mb.parked.some(x=>x.name==='step-ui'),'session callback parked in durable mailbox')
+    // Pump at t=5000 while still offline: clock slot claimed, still parked for session reconnect
+    await f.pump({now:5000})
+    assert.deepEqual(uiHits,[])
+    // Reopen store from disk (simulating full restart!), reattach session, drain mailbox
+    await g.close()
+    const g2 = await load(opts)
+    const f2 = g2.frontier('graphlang.frontier.test')
+    const uiHits2 = []
+    const sess2 = await f2.attachSession('sess-alice',{
+      'ui.notify':async payload=>{ uiHits2.push(await g2.readText(payload)); return 'shown-after-reconnect' },
+      'ui.ephemeral':async payload=>{ ephemeralHits.push(await g2.readText(payload)); return 'ephem' }
+    })
+    await sess2.drain({now:5001})
+    assert.deepEqual(uiHits2.sort(),['scheduled-wakeup','summary:doc-42'],'parked + scheduled callbacks drained on reconnect')
+    // Pumping again at t=6000 must NOT re-fire the cron slot
+    await sess2.drain({now:6000})
+    assert.equal(uiHits2.length,2,'clock slot fired exactly once')
+    await sess2.detach()
+
+    // 3. Linear claim -> ack: disconnect/failure mid-callback surfaces `uncertain` (no silent double-exec),
+    // while opt-in ack-first discharges immediately before local effect.
+    let riskyRuns = 0, ackFirstRuns = 0
+    const sess3 = await f2.attachSession('sess-bob',{
+      'ui.risky':async ()=>{ riskyRuns++; throw Error('socket dropped before ack') },
+      'ui.ackFirst':async (_p,{ack})=>{
+        await ack('acked-before-local-io')
+        ackFirstRuns++
+        throw Error('local crash after ack')
+      }
+    })
+    await f2.enqueue({id:'bob-risky',session:'sess-bob',capability:'ui.risky',payload:'pay-1'})
+    await f2.enqueue({id:'bob-ackfirst',session:'sess-bob',capability:'ui.ackFirst',payload:'fire-1'})
+    await f2.pump()
+    assert.equal(riskyRuns,1)
+    assert.equal(ackFirstRuns,1)
+    await sess3.detach()
+    // Reconnect Bob: risky callback is in `uncertain` and is NOT silently re-run!
+    const surfaced = []
+    const sess3b = await f2.attachSession('sess-bob',{
+      'ui.risky':async ()=>{ riskyRuns++; return 'should-not-auto-run' }
+    },{onUncertain:item=>surfaced.push(item)})
+    await sess3b.drain()
+    assert.equal(riskyRuns,1,'uncertain callback was NOT silently double-executed')
+    assert.equal(surfaced.length,1)
+    assert.equal(await g2.readText(surfaced[0].frameId),'bob-risky')
+    await f2.reconcile('bob-risky',{action:'ack',result:'confirmed-by-user'})
+    assert.equal((await f2.mailbox('sess-bob')).uncertain.length,0)
+    await sess3b.detach()
+
+    // 4. Required-arg grant revocation -> proof-carrying `grant_revoked` graph node
+    // -> early stack failure -> automatic tx cancellation + durable reversion tasks!
+    const reversed = []
+    let chargeRan = false
+    await f2.registerService('svc.reserve',async payload=>'held:'+await g2.readText(payload))
+    await f2.registerService('svc.charge',async ()=>{ chargeRan = true; return 'charged' })
+    const revProof = await g2.named({signature:await g2.text('sig-revoke-001')})
+    // Step 1 (reversible) runs now; Step 2 requires grant 'grant-pay' and waits on session/later step
+    await f2.enqueue({
+      id:'tx1-reserve',
+      tx:'tx-1',
+      grants:['grant-pay'],
+      capability:'svc.reserve',
+      payload:'seat-7',
+      reverse:{capability:'svc.release',payload:'seat-7'},
+      next:[{
+        id:'tx1-charge',
+        capability:'svc.charge',
+        payload:'$50',
+        after:9999999999999,
+        next:[{id:'tx1-notify',session:'sess-alice',capability:'ui.notify'}]
+      }]
+    })
+    await f2.pump({now:1000})
+    assert.equal(chargeRan,false)
+    // Revoke grant-pay BEFORE tx1-charge fires -> early stack failure + tx unwind!
+    const revOut = await f2.revokeGrant('grant-pay',{by:'alice',at:1700000123,proof:revProof})
+    assert.equal(revOut.errors.length,1)
+    const txErr = await f2.txError('tx-1')
+    assert.ok(txErr,'first-class grant_revoked error node stored for tx-1')
+    assert.equal(await g2.readText(await g2.lookup(txErr,'kind')),'grant_revoked')
+    assert.equal(await g2.readText(await g2.lookup(txErr,'revokedAt')),'1700000123')
+    assert.equal(await g2.readText(await g2.lookup(txErr,'revokedBy')),'alice')
+    assert.equal(await g2.lookup(txErr,'revocationProof'),revProof)
+    // Reversion task for svc.reserve is queued durably (svc.release is offline right now)
+    let st = await f2.status()
+    assert.equal(st.reversions.length,1)
+    assert.equal(st.reversions[0].status,'pending')
+    // Pump even past the original charge clock -> charge MUST NOT run!
+    await f2.pump({now:99999999999999})
+    assert.equal(chargeRan,false,'revoked grant prevented downstream charge from running')
+    // Reopen store, bring svc.release online, pump -> durable reversion executes!
+    await g2.close()
+    const g3 = await load(opts)
+    const f3 = g3.frontier('graphlang.frontier.test')
+    await f3.registerService('svc.release',async payload=>{
+      const v = await g3.readText(payload)
+      reversed.push(v)
+      return 'released:'+v
+    })
+    await f3.pump()
+    assert.deepEqual(reversed,['seat-7'],'durable reversion task executed once undo capability came online')
+    st = await f3.status()
+    assert.equal(st.reversions[0].status,'done')
+    await g3.close()
+    console.log('Passed durable frontier, (Δ, L) diff/proof, disconnected session mailboxes, clock, linear ack, and grant_revoked tx unwind')
   }
   for (const parallelism of [1,2]) {
     const g = await load({bytes:binary,indexedDB:new IDBFactory(),parallelism})
@@ -278,7 +539,7 @@ if (process.argv[2]==='--parallel') {
       assert.equal(started,parallelism-1)
       await boundRows(g)
       // Two simultaneous reads of the same application share a first
-      // observation. Changing the input invalidates it. Streams and handlers remain independent.
+      // observation. Changing the input invalidates it. Handlers always run independently.
       const program = await g.lookup(g.stdlib,'eval')
       const input = await g.named({scope:await g.index(1),term:g.empty})
       let reads = 0
@@ -296,6 +557,22 @@ if (process.argv[2]==='--parallel') {
       assert.equal(proofs.length,2)
       assert.equal(proofs[0],expected)
       assert.ok(reads>single)
+      const completed=reads
+      await g.named({unrelated:await g.text('another branch')})
+      const replay=[]
+      await g.query('eval',input,row=>{replay.push(row.cid)})
+      assert.deepEqual(replay,proofs)
+      assert.equal(reads,completed)
+      // A new input shares the scope but gets no proof of exhaustion
+      // from the previous request or a cancelled callback.
+      const variant=await g.named({scope:await g.index(1),term:g.empty,other:g.empty})
+      await g.query('eval',variant,()=>false)
+      const interrupted=reads
+      assert.ok(interrupted>completed)
+      const resumed=[]
+      await g.query('eval',variant,row=>{resumed.push(row.cid)})
+      assert.deepEqual(resumed,proofs)
+      assert.ok(reads>interrupted)
       // Evict an observed dependency while retaining the application.
       // Its prior first witness can no longer bypass the disk reader.
       const dep=await g.store.make([[await g.text('persisted premise'),g.empty]])
@@ -415,7 +692,7 @@ if (process.argv[2]==='--replica') {
       }
       await move(joined,team,await b.text('from b'))
       await move(team,joined,await a.text('from a'))
-      await host.depend(team.id,assert.fail)
+      await host.depend(team.id,assert.fail,{live:false})
       team.close()
       joined.close()
       boards.length = 0
@@ -437,7 +714,7 @@ if (process.argv[2]==='--replica') {
       const board = await host.mount(term,scope,{root,here},{handlers:creds[0].verify})
       const current = async ()=>{
         let snapshot
-        await host.depend(term,v=>{snapshot=v.root})
+        await host.depend(term,v=>{snapshot=v.root},{live:false})
         return snapshot
       }
       const head = await host.lookup(await current(),'head')
@@ -479,7 +756,7 @@ if (process.argv[2]==='--replica') {
     const change = async (g,name)=>g.named({key:await g.text(name),value:await g.text('yes')})
     const snapshotOf = async (g,term)=>{
       let value
-      await g.depend(term,v=>{value=v.root})
+      await g.depend(term,v=>{value=v.root},{live:false})
       return value
     }
     const vote = async (i,name,authority=root,signer=creds[i])=>{
@@ -489,7 +766,7 @@ if (process.argv[2]==='--replica') {
     const state = async i=>{
       const g = stores[i]
       let snapshot
-      await g.depend(group,v=>{snapshot=v.root})
+      await g.depend(group,v=>{snapshot=v.root},{live:false})
       return callId(g,'state',await g.lookup(snapshot,'head'))
     }
     const until = async (i,expected)=>{
@@ -527,7 +804,7 @@ if (process.argv[2]==='--replica') {
     const proofs = async (i,name)=>{
       const g = stores[i]
       let snapshot
-      await g.depend(group,v=>{snapshot=v.root})
+      await g.depend(group,v=>{snapshot=v.root},{live:false})
       return Array.fromAsync(ids(g,await g.lookup(scope,'evidence'),{snapshot,change:await change(g,name)}))
     }
     const evidence = await proofs(1,'A')
@@ -564,7 +841,7 @@ if (process.argv[2]==='--replica') {
     await assert.rejects(offline.local('record',await endorse(group,grant)))
     const head = await offline.local('record',await endorse(solo,grant))
     let snapshot
-    await host.depend(solo,v=>{snapshot=v.root})
+    await host.depend(solo,v=>{snapshot=v.root},{live:false})
     const permit = await callId(host,'authorize',{home:solo,snapshot,action,actor:await device(0),input:cmd},{scope:home})
     assert.equal(await host.lookup(permit,'head'),head)
     const next = await offline.local('record',await endorse(solo,await change(host,'unrelated')))
@@ -579,9 +856,9 @@ if (process.argv[2]==='--replica') {
     const [_,writer,reader] = stores
     await writer.submit(await writer.connected(),log,await writer.adopt(host,extra))
     await assert.rejects(reader.submit(await reader.connected(),log,await reader.adopt(host,extra)),/unavailable/)
-    for (const alias of [solo,log]) await writer.depend(alias,()=>assert.fail('write-only device read evidence'),{peer:await writer.connected()})
+    for (const alias of [solo,log]) await writer.depend(alias,()=>assert.fail('write-only device read evidence'),{live:false,peer:await writer.connected()})
     let received = false
-    await reader.depend(log,v=>{ if (v?.root===extra) received=true },{peer:await reader.connected()})
+    await reader.depend(log,v=>{ if (v?.root===extra) received=true },{live:false,peer:await reader.connected()})
     assert.equal(received,true)
     console.log('Passed graph-selected peer paths and directional write grants')
     console.log('Passed single-vote home authorization, unrelated changes and conflicting policy checks')
@@ -842,7 +1119,7 @@ if (process.argv[2]==='--browser') {
     const post = async (g,role,value)=>g.submit(await g.connected(),
       await g.subpeer(home,await g.symbol(role)),value)
     const directVote = async (g,candidate)=>{
-      await g.depend(home,v=>g.adopt(v,v.root),{peer:await g.connected()})
+      await g.depend(home,v=>g.adopt(v,v.root),{live:false,peer:await g.connected()})
       return post(g,'approve',candidate)
     }
     const invitation = await callId(remote,'enroll',{
@@ -1011,7 +1288,7 @@ if (process.argv[2]==='--browser') {
     remote = await openProject(checkout)
     const resumed = await remote.mount(homeKey,policy)
     let saved
-    await remote.depend(homeKey,v=>{saved=v.root})
+    await remote.depend(homeKey,v=>{saved=v.root},{live:false})
     assert.equal(await remote.lookup(saved,'head'),candidate)
     resumed.close()
     // Keep even the test device keys out of the real home directory.
@@ -2401,7 +2678,7 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
       await awake.depend(awake.inbox,async v=>{
         incoming.push(v.root)
         assert.equal(await awake.readText(await v.lookup(await v.lookup(v.root,'input'),'title')),'Improve blob writes')
-      })
+      },{live:false})
       assert.deepEqual(incoming,[receipt])
       assert.equal(await awake.project(),updated)
       assert.equal(run('status','--porcelain'),'')
@@ -2744,7 +3021,7 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
         resume.resolve()
         await res.delivered
         const peer=await connection
-        await client.depend(await client.symbol('unpublished'),assert.fail,{peer})
+        await client.depend(await client.symbol('unpublished'),assert.fail,{live:false,peer})
       } finally {
         resume.resolve()
         res.end()
@@ -2928,7 +3205,7 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
       const state = await g.projectOffer(rights)
       const post = async (role,value)=>g.submit(owner.peer,await g.subpeer(team,await g.symbol(role)),value)
       const candidate = await post('propose',await g.named({previous:await callId(g,'commit',{state:g.empty}),state}))
-      await g.depend(team,async v=>assert.equal(await g.lookup(await g.adopt(v,v.root),'head'),candidate),{peer:owner.peer})
+      await g.depend(team,async v=>assert.equal(await g.lookup(await g.adopt(v,v.root),'head'),candidate),{live:false,peer:owner.peer})
       await g.exposeProject(rights)
       await assert.rejects(g.exposeProject({writes:[[await g.text('bob'),g.projectId]]}))
       await owner.close()
@@ -3040,6 +3317,38 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
         assert.equal(await alice.client.lookup(await alice.client.lookup(edited,'children'),'second'),sibling)
         const subtree = await retained.lookup(next,'todos')
         assert.equal(await alice.client.adopt(retained,subtree),base)
+        // A restarted client recovers a partial branch using a fresh
+        // authenticated view, without importing the offscreen subtree.
+        const device={indexedDB:new (await import('fake-indexeddb')).IDBFactory(),name:'draft-app'}
+        const login=()=>({user:'alice',client:'phone',token:'verified-token'})
+        const open=async connection=>connection.client.remoteProject(address,{peer:connection.peer}).project(v=>v)
+        const firstWindow=await connect(login,false,device)
+        const firstView=await open(firstWindow)
+        const previous=await firstView.lookup(firstView.root,'todos')
+        const state=await callId(firstView,'state',previous)
+        const changed=await callId(firstView,'changeAt',{root:state,path:await firstView.record(await firstView.symbol('first')),
+          before:task,after:await firstView.named({title:await firstView.text('edited')})},{view:'taskOutline'})
+        assert.equal(changed,edited)
+        assert.ok(await firstView.store.publish('draft',undefined,changed))
+        await firstView.close()
+        await firstWindow.close()
+        const stranger=await connect(()=>({user:'bob',client:'laptop',token:'second'}),false,device)
+        assert.equal(await (await open(stranger)).store.head('draft'),undefined)
+        await stranger.close()
+        const reopened=await connect(login,false,device)
+        assert.equal(reopened.sid,firstWindow.sid)
+        const secondView=await open(reopened)
+        pullsSent.length=0
+        assert.equal(await secondView.store.head('draft'),edited)
+        const list=await secondView.lookup(edited,'children')
+        assert.equal(await secondView.lookup(list,'second'),sibling)
+        assert.equal(await secondView.readText(await secondView.lookup(await secondView.lookup(list,'first'),'title')),'edited')
+        assert.equal(pullsSent.length,0)
+        await assert.rejects(reopened.client.store.rows(hidden).next())
+        assert.equal(await secondView.lookup(sibling,'children'),hidden)
+        assert.equal(await secondView.store.publish('draft',undefined,edited),false)
+        await secondView.close()
+        await reopened.close()
         const submission = await alice.client.named({title:await alice.client.text('hello'),user:await alice.client.text('bob')})
         const receipt = await project.submitProject(submission)
         assert.equal(await project.receipt(receipt),receipt)
@@ -3108,8 +3417,17 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
       const old = await server.clause({},info), next = await server.clause({},data)
       await server.rewrite(pub,old,next)
       assert.equal(await callId(importer,'linked',importer.empty,bound),data)
-      await from.depend('public',async v=>assert.equal(await v.lookup(v.root,'info'),info))
+      const updated = Promise.withResolvers(), imported = []
+      const stop = await from.depend('public',async v=>{
+        if (!v) return
+        imported.push(v.root)
+        if (v.root===info) { updated.resolve(); return false }
+        assert.equal(await v.lookup(v.root,'info'),info)
+      })
       await server.rewrite(pub,next,old)
+      await updated.promise
+      await stop()
+      assert.deepEqual(imported,[data,info])
       await from.close()
       await assert.rejects(callId(importer,'linked',importer.empty,bound),/Import closed/)
       await importer.close()
@@ -3117,9 +3435,9 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
       const observed = []
       await remote.client.depend('public',async view=>{
         observed.push(await view.lookup(view.root,'title'))
-      })
+      },{live:false})
       assert.deepEqual(observed,[await server.text('Private')])
-      await remote.client.depend('tasks',assert.fail)
+      await remote.client.depend('tasks',assert.fail,{live:false})
       await assert.rejects(remote.client.depend('public',assert.fail,{head:true}),/local snapshots/)
       remote.close()
       const wrapper = fileURLToPath(new URL('../dist/graphlang-wasm.mjs',import.meta.url))
@@ -3157,10 +3475,10 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
     const secret = await server.symbol('local')
     await server.rewrite(secret,undefined,await server.clause({local:server.empty},data))
     const seen = []
-    await server.depend(secret,view=>seen.push(view.root))
+    await server.depend(secret,view=>seen.push(view.root),{live:false})
     assert.deepEqual(seen,[data])
     const reopen = await load({name:join(dir,'server')})
-    await reopen.depend(tasks,view=>seen.push(view.root),{context:await reopen.frame({user:bob})})
+    await reopen.depend(tasks,view=>seen.push(view.root),{live:false,context:await reopen.frame({user:bob})})
     assert.deepEqual(seen,[data,info])
     reopen.close()
     async function verifyDirectory() {
@@ -3245,7 +3563,7 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
         await client.depend(topic,async v=>{
           pullsSent.length=0
           const policy=await client.call('literal',{value:client.empty},{scope:await client.lookup(client.stdlib,'template')})
-          assert.equal(await client.adopt(v,root,{policy}),undefined)
+          assert.equal(await client.adopt(v,root,{observations:await policyWith(client,'frontier',policy.cid)}),undefined)
           assert.deepEqual(pullsSent.map(x=>x.node),[root])
           await assert.rejects(client.store.rows(root).next())
           pullsSent.length=0
@@ -3269,7 +3587,7 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
           assert.ok(!pullsSent.some(x=>x.node===task || x.node===hidden))
           await assert.rejects(client.store.rows(root).next())
           partial={v,edited}
-        },{peer})
+        },{live:false,peer})
         const {v,edited}=partial
         assert.ok(v.store.evict()>0)
         assert.equal(await v.lookup(await v.lookup(edited.cid,'children'),'two'),untouched)
@@ -3436,7 +3754,7 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
         assert.equal(resumed.review,undefined)
         assert.equal(otherHome.proposals,undefined)
         const unrelated = await B.client.account()
-        await unrelated.proposals(v=>assert.equal(v.root,unrelated.empty))
+        await unrelated.proposals(v=>assert.equal(v.root,unrelated.empty),{live:false})
         await assert.rejects(unrelated.review(accept,proposal))
         await assert.rejects(first.review(await owner.lookup(policy,'propose'),proposal))
         const accepted = await first.review(accept,proposal)
@@ -3761,17 +4079,17 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
       const term = await alice.symbol('shared')
       await alice.rewrite(term,undefined,await alice.clause({},secret))
       let received
-      await hosted.depend(term,async v=>{ received = await hosted.adopt(v,v.root) },{peer:a.peer})
+      await hosted.depend(term,async v=>{ received = await hosted.adopt(v,v.root) },{live:false,peer:a.peer})
       assert.equal(received,secret)
       await hosted.intern('allocation',received)
       await assert.rejects(other.fromAlias('allocation').cid(),/Missing binding/)
       assert.ok(await hosted.store.publish('outline',undefined,received))
       assert.equal(await other.store.head('outline'),undefined)
       await isolated(other)
-      await other.depend(term,assert.fail,{peer:b.peer})
-      await server.depend(term,assert.fail,{peer:a.peer})
+      await other.depend(term,assert.fail,{live:false,peer:b.peer})
+      await server.depend(term,assert.fail,{live:false,peer:a.peer})
       await hosted.rewrite(term,undefined,await hosted.clause({},secret))
-      await bob.depend(term,assert.fail,{peer:b.peer})
+      await bob.depend(term,assert.fail,{live:false,peer:b.peer})
       const sibling = await login('desktop')
       const second = await sibling.client.account()
       assert.equal(await second.fromAlias('allocation').cid(),secret)
@@ -3806,9 +4124,9 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
     console.log('Passed authenticated account isolation across IndexedDB, files and PostgreSQL')
     const guest = await connect()
     await assert.rejects(guest.client.account(),/unavailable/)
-    await guest.client.depend(tasks,assert.fail,{peer:guest.peer})
+    await guest.client.depend(tasks,assert.fail,{live:false,peer:guest.peer})
     const publicResults = []
-    await guest.client.depend(pub,v=>{publicResults.push(v.root)},{peer:guest.peer})
+    await guest.client.depend(pub,v=>{publicResults.push(v.root)},{live:false,peer:guest.peer})
     assert.deepEqual(publicResults,[info])
     await guest.close()
     const {client,peer,close} = await connect(()=>({user:'alice',client:'phone',token:'verified-token'}),false,{transferConcurrency:3})
@@ -3903,12 +4221,29 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
       }
       console.log('Passed scoped direct and relayed cursors, backpressure and revocation')
     }
-    await client.depend(secret,assert.fail,{peer})
+    {
+      const channel=await server.symbol('events')
+      const seen=[], got=Promise.withResolvers()
+      const end=await client.depend(channel,async view=>{
+        seen.push(await view.lookup(view.root,'title'))
+        got.resolve()
+        return false
+      },{peer})
+      await server.emit(channel,await server.clause({user:bob},await server.named({title:await server.text('private')})))
+      assert.deepEqual(seen,[])
+      await server.emit(channel,await server.clause(aliceFields,info))
+      await server.emit(channel,await server.clause(aliceFields,info))
+      await got.promise
+      await end()
+      assert.deepEqual(seen,[await client.text('Private')])
+      await client.depend(channel,assert.fail,{peer,live:false})
+    }
+    await client.depend(secret,assert.fail,{live:false,peer})
     await assert.rejects(client.depend(tasks,assert.fail,{peer,context:bob}),/supplies/)
     const wrong = await server.symbol('wrong')
     await server.rewrite(wrong,undefined,await server.clause({...aliceFields,client:bob},info))
     await server.rewrite(wrong,undefined,await server.clause({...aliceFields,side:await server.text('server')},info))
-    await client.depend(wrong,assert.fail,{peer})
+    await client.depend(wrong,assert.fail,{live:false,peer})
     traffic = []
     const updates = [], removed = Promise.withResolvers()
     const cancel = await client.depend(tasks,(view,old)=>{
@@ -3939,12 +4274,12 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
     assert.equal(identities[0].key,peer)
     // Keep the original cursor cold for the post-revocation read below.
     let retained
-    await client.depend(tasks,v=>{retained=v},{peer})
+    await client.depend(tasks,v=>{retained=v},{live:false,peer})
     assert.equal(await client.adopt(retained,data),data)
     const unrelated = await server.text('Outside this answer')
     await client.depend(pub,async result=>{
       await assert.rejects(client.adopt(result,unrelated),/unavailable/)
-    },{peer})
+    },{live:false,peer})
     // Each frontier is selected by the receiver. Repeated edges share
     // one position, and a verified closure has no new frontier.
     const nested = await server.symbol('nested')
@@ -3955,10 +4290,10 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
     pullsSent.length=0
     await client.depend(nested,async result=>{
       assert.equal(await client.adopt(result,result.root),deep)
-    },{peer})
+    },{live:false,peer})
     assert.deepEqual(pullsSent.slice(0,32).map(x=>x.mode),Array(32).fill('?'))
     pullsSent.length=0
-    await client.depend(nested,v=>client.adopt(v,v.root),{peer})
+    await client.depend(nested,v=>client.adopt(v,v.root),{live:false,peer})
     assert.deepEqual(pullsSent.map(x=>x.mode),['!'])
     {
       const rows = []
@@ -3970,7 +4305,7 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
         await server.rewrite(outline,prior,clause)
         prior = clause
         pullsSent.length=0
-        await client.depend(outline,v=>client.adopt(v,v.root),{peer})
+        await client.depend(outline,v=>client.adopt(v,v.root),{live:false,peer})
         await client.store.save(root)
         return pullsSent.map(x=>x.mode)
       }
@@ -4092,14 +4427,14 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
       const unsubscribe = await C.client.depend(work,(v,old)=>v ? ready.resolve(v.root) : revoked.resolve(old),
         {peer:C.peer,live:true})
       const desktop = await connect(()=>({user:'alice',client:'desktop',token:'desktop',role:'editor'}))
-      await desktop.client.depend(work,assert.fail,{peer:desktop.peer})
+      await desktop.client.depend(work,assert.fail,{live:false,peer:desktop.peer})
       await assert.rejects(shared.claim(desktop),/unavailable/)
       await desktop.close()
       await assert.rejects(shared.claim(B),/unavailable/)
       await assert.rejects(shared.claim(visitor),/unavailable/)
       assert.equal(await shared.claim(C),editor)
       assert.equal(await ready.promise,info)
-      await A.client.depend(work,assert.fail,{peer:A.peer})
+      await A.client.depend(work,assert.fail,{live:false,peer:A.peer})
       const results = await Promise.allSettled([linear.claim(E),linear.claim(D)])
       assert.equal(results.filter(x=>x.status==='fulfilled' && x.value===pilot).length,1)
       assert.equal(results.filter(x=>x.status==='rejected').length,1)
@@ -4111,14 +4446,14 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
       const observed = []
       for (const who of [E,C,D]) {
         for (const term of [controls,work])
-          await who.client.depend(term,v=>{observed.push([who.peer,v.root])},{peer:who.peer})
+          await who.client.depend(term,v=>{observed.push([who.peer,v.root])},{live:false,peer:who.peer})
       }
       assert.equal(observed.length,3)
       for (const [key,value] of observed) assert.equal(value,key===winner.peer ? data : info)
       const binding = await server.clause({...aliceFields,session:C.slot},editor)
       await server.rewrite(await server.named({user:alice,client:phone,session:C.slot}),binding,undefined)
       assert.equal(await revoked.promise,info)
-      await C.client.depend(work,assert.fail,{peer:C.peer})
+      await C.client.depend(work,assert.fail,{live:false,peer:C.peer})
       await unsubscribe()
       await other.client.detachSession()
       await other.close()
@@ -4129,7 +4464,7 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
       assert.notEqual(resumed.peer,winner.peer)
       assert.equal(editorAgain.sid,other.sid)
       const access = []
-      await resumed.client.depend(controls,v=>{access.push(v.root)},{peer:resumed.peer})
+      await resumed.client.depend(controls,v=>{access.push(v.root)},{live:false,peer:resumed.peer})
       assert.deepEqual(access,[data])
       await assert.rejects(linear.claim(A),/unavailable/)
       await resumed.client.adopt(server,base)
@@ -4171,7 +4506,7 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
     }
     const tip = async ()=>A.client.lookup(await snapshot(),'head')
     assert.equal(await tip(),base)
-    await visitor.client.depend(board,assert.fail,{peer:visitor.peer})
+    await visitor.client.depend(board,assert.fail,{live:false,peer:visitor.peer})
     await assert.rejects(postTo(visitor,ports.propose,visitor.client.empty),/unavailable/)
     const send = async (previous,title)=>postTo(A,ports.propose,await A.client.named({
       previous,state:await A.client.text(title),author:await A.client.text('bob')
@@ -4204,10 +4539,10 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
     const branch = await postTo(A,ports.fork,contested)
     assert.equal(await notices.next(),branch)
     await notices.stop()
-    await B.client.depend(ports.fork,assert.fail,{peer:B.peer})
+    await B.client.depend(ports.fork,assert.fail,{live:false,peer:B.peer})
     const fork = await follow(A,branch)
     assert.equal(await A.client.lookup(await fork.next(),'head'),contested)
-    await B.client.depend(branch,assert.fail,{peer:B.peer})
+    await B.client.depend(branch,assert.fail,{live:false,peer:B.peer})
     const forkPorts = await endpoints(branch)
     const next = await postTo(A,forkPorts.propose,await A.client.named({previous:contested,state:A.client.empty}))
     await assert.rejects(postTo(B,forkPorts.approve,next),/unavailable/)
@@ -4222,7 +4557,7 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
     const restored = await load({name:join(dir,'server')})
     const reopened = await restored.mount(board,machine)
     const localTips = []
-    await restored.depend(board,async v=>{localTips.push(await restored.lookup(v.root,'head'))})
+    await restored.depend(board,async v=>{localTips.push(await restored.lookup(v.root,'head'))},{live:false})
     assert.deepEqual(localTips,[concurrent])
     reopened.close()
     restored.close()

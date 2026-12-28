@@ -208,6 +208,21 @@ private def cron (s : Store) : IO Unit := do
         (some (before,frame)) add take
       cursor.set after
       return accepted && take.isNone
+    -- Early call-stack grant check: if any required grant carried by this
+    -- continuation has been revoked, emit a first-class `grant_revoked`
+    -- error node on port "error" (triggering enclosing transaction unwind).
+    if let some grants ← field continuation "grants" then
+      for (grantId,_) in ← s.getRows grants do
+        if let some rev ← s.head (← named [("revoked",grantId)]) then
+          let revokedAt := (← field rev "revokedAt").getD emptyNode
+          let revokedBy := (← field rev "revokedBy").getD emptyNode
+          let revProof := (← field rev "revocationProof").getD emptyNode
+          let errNode ← named [
+            ("kind",← sym "grant_revoked"),("grant",grantId),
+            ("revokedAt",revokedAt),("revokedBy",revokedBy),
+            ("revocationProof",revProof),("frame",frame)]
+          discard <| push "error" errNode false none
+          return
     -- Each immutable application and answer prefix identifies one pure
     -- step. Replaying a step still goes through the same admission CAS.
     let memoKey := fun prefixNode => named [("application",request),("prefix",prefixNode)]

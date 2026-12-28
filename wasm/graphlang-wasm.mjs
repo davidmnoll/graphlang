@@ -411,11 +411,17 @@ async function adopt(target,from,root,migrate=false,options) {
       // A completed background copy has already installed this exact
       // closure in this destination. Promotion only needs the edited path.
       if (remote.verified(target).has(h)) return h
-      return adopt(target,from,h)
+      const installed = await adopt(target,from,h,false,options)
+      translated.set(h,installed)
+      return installed
     }
     const rows = []
     for await (const [v,k] of await from.store.rows(h)) {
-      rows.push([await install(v),await install(k)])
+      const left = await install(v)
+      if (left===undefined) return
+      const right = await install(k)
+      if (right===undefined) return
+      rows.push([left,right])
     }
     const next = await target.make(rows)
     if (!migrate && next !== h) throw Error('Copied node address mismatch')
@@ -584,6 +590,7 @@ function persistent(io,exchange,symbol,address,reader,library) {
         if (!blocks.has(h)) return store.seek(h,key)
         return range(h,key,blocks.get(h))
       },
+      block:h=>blocks.get(h) ?? staged.get(h) ?? library.blocks.get(h),
       dependencies:tracking ? new Map() : undefined,
       observed(h) {
         if (!this.dependencies || blocks.has(h) || library.blocks.has(h)) return
@@ -639,8 +646,8 @@ function persistent(io,exchange,symbol,address,reader,library) {
     save(h) { return write([h]) },
     async head(name) {
       const key = typeof name==='string' ? await symbol(name) : name.key
-      const heads = upstream.get(store)?.heads
-      if (heads) return heads.get(key)
+      const draft = upstream.get(store)?.draft
+      if (draft) return draft(key)
       const bytes = await io.head(key)
       if (bytes === undefined) return
       const [h] = await first('decodeHead '+key+' '+hex(bytes))
@@ -650,16 +657,8 @@ function persistent(io,exchange,symbol,address,reader,library) {
     },
     async publish(name,expected,next,incoming) {
       const key = typeof name==='string' ? await symbol(name) : name.key
-      // A query view can hold private branch tips while its remote
-      // leaves are still in flight. No write reaches the source or disk.
-      const remote = upstream.get(store)
-      if (remote?.heads) {
-        address(next)
-        if (!remote.routes.has(next) && !staged.has(next)) throw Error('Unknown node')
-        if (remote.heads.get(key)!==expected) return false
-        remote.heads.set(key,next)
-        return true
-      }
+      const draft = upstream.get(store)?.draft
+      if (draft) return draft(key,{expected,next})
       const encode = async h => {
         address(h)
         return unhex((await first('encodeHead '+key+' '+h))[0])
@@ -669,7 +668,7 @@ function persistent(io,exchange,symbol,address,reader,library) {
     },
     close() {
       if (upstream.has(store)) {
-        upstream.get(store).heads = undefined
+        upstream.get(store).draft = undefined
         staged.clear()
         made.clear()
         recent = undefined
@@ -884,7 +883,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
           // observation. Re-enter the same kernel only for retained links.
           const [input,program] = args
           const blocks = storage.get(store).staged
-          const argument = blocks.get(input), fn = blocks.get(program)
+          const argument = blocks.get(input), fn = blocks.get(program) ?? library.blocks.get(program)
           if (!argument || !fn || !scratch.dependencies) data = '?'
           else {
             data = await firstOf(evaluate(program,input,undefined,false,true)) ?? '-'
@@ -1045,40 +1044,63 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     const argument = typeof input === 'string' || input instanceof Result ? handle(input) : await named(input,dest)
     return dest.make([[argument,handle(program)]])
   }
-  // Reuse the first observation only for an identical immutable program
-  // and input (including its context). Each graph owns its own cache.
+  // Cache kernel observations over retained immutable dependencies using
+  // incremental prefixes, matching Native.lean's (application, prefix) memo:
+  // even a partially consumed or infinite stream shares its computed prefix,
+  // while `exhausted` (equivalent to empty node 0) marks proven completion.
   const firstAnswers = new Map(), derived = new WeakMap()
   async function* evaluate(program,input,options,valueOnly=false,one=false) {
     check()
     const local = storage.get(store)
-    const pure = one && !custom && !source && !versions.size && !options?.handlers &&
+    const pure = !valueOnly && !custom && !source && !versions.size && !options?.handlers &&
       !options?.incoming && !options?.onMissing && !options?.signal
-    const argument = pure && local.staged.get(input instanceof Result ? input.cid : input)
-    const fn = argument && local.staged.get(program)
+    const scratch = local?.frame(pure)
+    if (pure && typeof input!=='string' && !(input instanceof Result)) input = await named(input,scratch)
+    const argument = pure && scratch.block(handle(input))
+    const fn = argument && scratch.block(program)
     const prior = fn && derived.get(argument)?.get(fn)
+    let cachedPrefix
     if (prior) {
       let valid = true
       for (const [h,ref] of prior.dependencies) {
         if (!local.staged.has(h) || ref.deref()!==local.staged.get(h)) { valid=false; break }
       }
-      if (valid) {
-        if (prior.answer!==undefined) yield prior.answer
-        return
+      if (!valid) derived.get(argument).delete(fn)
+      else {
+        const proofs = prior.prefix?.deref()
+        if (one) {
+          if (proofs?.length) { yield proofs[0]; return }
+          if (prior.exhausted) return
+          if (prior.answer!==undefined || prior.hasFirst) {
+            if (prior.answer!==undefined) yield prior.answer
+            return
+          }
+        } else if (proofs) {
+          if (prior.exhausted) { yield* proofs; return }
+          if (proofs.length) cachedPrefix = proofs
+        }
       }
-      derived.get(argument).delete(fn)
     }
-    const scratch = local?.frame(pure)
     const request = handle(await apply(program,input,scratch))
-    if (pure) {
+    function remember(answer,prefix,exhausted=false,hasFirst=false) {
+      if (!fn || !scratch.dependencies) return
+      if (!derived.has(argument)) derived.set(argument,new WeakMap())
+      const existing = derived.get(argument).get(fn)
+      const keepPrefix = prefix ?? existing?.prefix
+      const keepExhausted = exhausted || Boolean(existing?.exhausted)
+      derived.get(argument).set(fn,{
+        answer:answer ?? existing?.answer,
+        hasFirst:hasFirst || Boolean(existing?.hasFirst),
+        prefix:keepPrefix,
+        exhausted:keepExhausted,
+        dependencies:scratch.dependencies
+      })
+    }
+    if (pure && one) {
       let pending = firstAnswers.get(request)
       if (!pending) {
         pending = firstOf(answers('first '+request,scratch,options,valueOnly)).then(answer=>{
-          // A disk or peer observation must be authenticated on a subsequent
-          // read. A stopped stream is never evidence about later witnesses.
-          if (fn && scratch.dependencies) {
-            if (!derived.has(argument)) derived.set(argument,new WeakMap())
-            derived.get(argument).set(fn,{answer,dependencies:scratch.dependencies})
-          }
+          remember(answer,answer!==undefined ? new WeakRef([answer]) : undefined,answer===undefined,true)
           return answer
         }).finally(()=>firstAnswers.delete(request))
         firstAnswers.set(request,pending)
@@ -1087,7 +1109,25 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       if (answer!==undefined) yield answer
       return
     }
-    yield* answers(request,scratch,options,valueOnly)
+    // Reuse any valid partial prefix immediately; only continue into WASM
+    // if the consumer demands witnesses beyond the cached prefix.
+    let skip = 0
+    if (cachedPrefix) {
+      for (const proof of cachedPrefix) { yield proof; skip++ }
+    }
+    // No read-ahead. GC can abandon the memo during an unbounded stream.
+    const prefixArr = cachedPrefix ? [...cachedPrefix] : []
+    const prefixRef = fn ? new WeakRef(prefixArr) : undefined
+    let index = 0
+    for await (const proof of answers(request,scratch,options,valueOnly)) {
+      if (index++ < skip) continue
+      if (prefixRef && scratch.dependencies) {
+        prefixRef.deref()?.push(proof)
+        remember(prefixArr[0],prefixRef,false,true)
+      }
+      yield proof
+    }
+    if (prefixRef?.deref()) remember(prefixArr[0],prefixRef,true,true)
   }
   async function* answers(request,scratch,options,valueOnly,retain=true) {
     for await (const event of exchange(valueOnly ? 'value '+request : request,{...options,scratch},!valueOnly)) {
@@ -1286,7 +1326,10 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     if (fields) yield* bindings(cid,fields,options.signal)
     else yield row(cid,options.signal)
   }
-  const results = {row,pattern,continuation,
+  // A handle can name either immutable data or a rewrite relation, even
+  // in a custom store with opaque handles. Never infer this from its bytes.
+  const relation = Symbol('rewrite source')
+  const results = {row,pattern,continuation,rewrites:term=>({[relation]:handle(term)}),
     async *evaluate(program,input,options={},one=false) {
       const fields = options.pattern && await columns(options.pattern,options)
       if (options.continuation) {
@@ -1299,7 +1342,8 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     async query(name,input,emit,options={}) {
       options.signal?.throwIfAborted()
       const program = await lookup(await context(options),name)
-      if (options.live || options.since!==undefined || options.checkpoint!==undefined) {
+      if (input?.[relation] || options.live || options.since!==undefined || options.checkpoint!==undefined) {
+        input = input?.[relation] ?? input
         const fields = options.pattern && await columns(options.pattern,options)
         return depend(input,async (view,old,meta)=>{
           for await (const answer of presentAnswer(view?.root ?? old,fields,options))
@@ -1471,6 +1515,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     return pair(await store.make(left),await pair(value,await store.make(bound)))
   }
   const contextHead = 'graphlang.rewrites'
+  const observations = async options=>options?.observations ?? lookup(stdlib,'observations')
   // Import a pre-journal context once as the genesis state.
   let initialized
   async function contextTip() {
@@ -1538,6 +1583,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   async function authorized(sub) {
     if (!sub.active) return false
     const scope = await contextScope(sub.term)
+    if (sub.eventContext) return sub.active && sub.eventContext===await contextFor(scope,sub.ch,sub.context)
     if (scope===sub.scope) return sub.active
     // A delivery can span many nodes while another version is queued.
     // Check the current head every time, share its proof only for this
@@ -1552,18 +1598,25 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   }
   // A cursor is an immutable graph node. Its answer relation is keyed by
   // derivation, so the same value may have independently retractable proofs.
-  async function observe(sub,scope,version,baseline=false,transient=false) {
+  // When coalescing across multiple versions, carry (StateDiff, EventLog) as
+  // a single (Type, Proof) pair: left = net diff Δ, right = causal log L.
+  async function observe(sub,scope,version,baseline=false,transient=false,proofVersions=undefined) {
     if (!sub.active) return
-    const context = await contextFor(scope,sub.ch,sub.context)
-    sub.scope = scope
-    sub.bound = context
+    const {eventContext} = sub
+    const context = eventContext ?? await contextFor(scope,sub.ch,sub.context)
+    if (!eventContext) {
+      sub.scope = scope
+      sub.bound = context
+    }
     const {plan,options} = sub
-    const retained = sub.live || sub.history
-    const before = sub.cursor ? await lookup(sub.cursor,'answers') : empty
+    const retained = !eventContext && (sub.live || sub.history)
+    const before = retained && sub.cursor ? await lookup(sub.cursor,'answers') : empty
+    const priorVersion = retained && sub.cursor ? await lookup(sub.cursor,'version') : (options.since ?? empty)
     const input = {plan,scope,context,before:retained ? before : undefined,
       baseline:baseline ? empty : undefined,effects:options.handlers ? empty : undefined}
     const stream = await lookup(plan,'subscription')
     let answers
+    const deltas = []
     for await (const event of evaluate(stream,input,baseline ? {signal:options.signal} : options)) {
       if (!sub.active) return
       answers = await bindingIn(event,'answers')
@@ -1572,23 +1625,118 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       if (value && sub.ch!==local && !await authorized(sub)) return
       const old = value ? undefined : await lookup(event,'before')
       const witness = await lookup(event,'witness')
-      if (await sub.emit(value,old,{witness,version})===false) {
+      if (proofVersions) deltas.push({value,old,witness})
+      else if (await sub.emit(value,old,{witness,version})===false) {
         sub.active = false
         return
       }
     }
+    if (proofVersions && !baseline) {
+      const addedRows = [], removedRows = []
+      for (const {value,old,witness} of deltas) {
+        if (value) addedRows.push(await pair(value,witness))
+        else if (old) removedRows.push(await pair(old,witness))
+      }
+      const diff = await named({
+        before:priorVersion,
+        after:version ?? empty,
+        added:await record(...addedRows),
+        removed:await record(...removedRows),
+        answers:answers ?? empty
+      })
+      const proof = await record(...proofVersions)
+      const observation = await pair(diff,proof)
+      for (const {value,old,witness} of deltas) {
+        if (await sub.emit(value,old,{witness,version,diff,proof,observation})===false) {
+          sub.active = false
+          return
+        }
+      }
+    }
     if (!sub.active || !retained || !answers) return
-    const cursor = await named({plan,version:version ?? empty,answers})
+    const cursor = await invoke('cursor',{plan,version:version ?? empty,answers},{scope:sub.policy})
+    if (!cursor) return
     if (sub.branch && !transient && cursor!==sub.saved) {
       if (!await store.publish(sub.branch,sub.saved,cursor)) throw Error('Subscription checkpoint moved')
       sub.saved = cursor
     }
     sub.cursor = cursor
   }
-  function refresh(sub) {
+  // Compute a single (StateDiff, EventLog) = (Δ, L) graph row between `since`
+  // (or a saved checkpoint) and the current tip. Left side is the net state
+  // diff Δ (type/summary); right side is the causal version log L (proof).
+  async function observeDelta(term,options={}) {
+    term = handle(term)
+    const policy = await observations(options)
+    const program = await lookup(policy,'instantiate')
+    const next = await continuation(await lookup(policy,'value'),options.continuation)
+    const context = options.context ?? await frame({local:empty})
+    const plan = await named({term,context,policy,program,continuation:next,pattern:options.pattern,
+      type:options.type,stream:await lookup(policy,'stream'),subscription:await lookup(policy,'subscription')})
+    const tip = (await contextTip()) ?? empty
+    let branch, savedCursor, start = options.since ?? empty, beforeAnswers = empty
+    if (options.checkpoint !== undefined) {
+      await symbol(options.checkpoint)
+      branch = 'graphlang.subscription.'+options.checkpoint
+      savedCursor = await store.head(branch)
+      if (savedCursor) {
+        if (await lookup(savedCursor,'plan')!==plan) throw Error('Subscription plan changed')
+        start = await lookup(savedCursor,'version')
+        beforeAnswers = await lookup(savedCursor,'answers')
+      }
+    }
+    if (!savedCursor && start !== empty) {
+      const subStream = await lookup(plan,'subscription')
+      const baseInput = {plan,scope:await stateOf(start),context,before:empty,baseline:empty}
+      for await (const ev of evaluate(subStream,baseInput,{signal:options.signal})) {
+        const a = await bindingIn(ev,'answers')
+        if (a) beforeAnswers = a
+      }
+    }
+    const versions = []
+    if (start !== tip) {
+      await query('history',{tip,base:start},v=>{ versions.push(v); return true },{scope:policy,signal:options.signal})
+    }
+    const subStream = await lookup(plan,'subscription')
+    const diffInput = {plan,scope:tip===empty ? empty : await stateOf(tip),context,before:beforeAnswers,
+      effects:options.handlers ? empty : undefined}
+    const added = [], removed = [], addedRows = [], removedRows = []
+    let afterAnswers = beforeAnswers
+    for await (const ev of evaluate(subStream,diffInput,options)) {
+      const a = await bindingIn(ev,'answers')
+      if (a) { afterAnswers = a; continue }
+      const value = await bindingIn(ev,'after')
+      const old = value ? undefined : await lookup(ev,'before')
+      const witness = await lookup(ev,'witness')
+      if (value) { added.push({value,witness}); addedRows.push(await pair(value,witness)) }
+      else if (old) { removed.push({value:old,witness}); removedRows.push(await pair(old,witness)) }
+    }
+    const diff = await named({
+      before:start,
+      after:tip,
+      added:await record(...addedRows),
+      removed:await record(...removedRows),
+      answers:afterAnswers
+    })
+    const proof = await record(...versions)
+    const row = await pair(diff,proof)
+    if (branch) {
+      const cursor = await invoke('cursor',{plan,version:tip,answers:afterAnswers},{scope:policy})
+      if (cursor && cursor!==savedCursor) {
+        if (!await store.publish(branch,savedCursor,cursor)) throw Error('Subscription checkpoint moved')
+      }
+    }
+    return {row,diff,proof,added,removed,versions,before:start,after:tip}
+  }
+  function refresh(sub,event) {
     const transientScope = offers
     sub.pending = sub.pending.then(async()=>{
       if (!sub.active) return
+      if (event) {
+        sub.eventContext = await contextFor(await contextScope(sub.term),sub.ch,sub.context)
+        try { return await observe(sub,event) }
+        finally { delete sub.eventContext }
+      }
       const tip = await contextTip()
       if (transientScope) for await (const _ of scan(transientScope,sub.term)) {
         if (sub.history) throw Error('Session offers have no durable history')
@@ -1602,11 +1750,18 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
         if (sub.scope && sub.scope!==await stateOf(tip)) await observe(sub,await stateOf(tip),tip)
         return
       }
+      if (sub.options.coalesce) {
+        const versions = []
+        await query('history',{tip:tip ?? empty,base:start},v=>{ versions.push(v); return true },
+          {scope:sub.policy,signal:sub.options.signal})
+        await observe(sub,await stateOf(tip),tip,false,false,versions)
+        return
+      }
       await query('history',{tip:tip ?? empty,base:start},async version=>{
         if (!sub.active) return false
         await observe(sub,await stateOf(version),version)
         return sub.active
-      },{signal:sub.options.signal})
+      },{scope:sub.policy,signal:sub.options.signal})
     })
     return sub.pending
   }
@@ -1635,10 +1790,11 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     const sub = {ch,term,context,emit,live,history,options,active:true,pending:Promise.resolve()}
     ch.demands.set(id,sub)
     try {
-      const program = await lookup(stdlib,'instantiate')
-      const next = await continuation(await lookup(stdlib,'value'),options.continuation)
-      sub.plan = await named({term,context,program,continuation:next,pattern:options.pattern,type:options.type,
-        stream:options.stream ?? await lookup(stdlib,'stream'),subscription:await lookup(stdlib,'subscription')})
+      const policy = sub.policy = await observations(options)
+      const program = await lookup(policy,'instantiate')
+      const next = await continuation(await lookup(policy,'value'),options.continuation)
+      sub.plan = await named({term,context,policy,program,continuation:next,pattern:options.pattern,type:options.type,
+        stream:await lookup(policy,'stream'),subscription:await lookup(policy,'subscription')})
       if (options.checkpoint!==undefined) {
         await symbol(options.checkpoint)
         sub.branch = 'graphlang.subscription.'+options.checkpoint
@@ -1656,7 +1812,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
         endpoints.set(token,{ch,id,sub})
         if (store.watch) {
           watching ??= symbol(contextHead).then(key=>store.watch(key,wake))
-          await watching
+          sub.pending = watching
         }
       }
       await refresh(sub)
@@ -1703,28 +1859,41 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       const next = journal ? await invoke('commit',{state:scope,previous:head}) : scope
       if (!await refs.publish(branch,head,next,effect.incoming)) continue
       if (branch !== contextHead && refs !== transient) return {...effect,scope}
-      const keys = new Set()
-      for (const delta of [before,after]) if (delta)
-        for await (const [,k] of await store.rows(delta)) keys.add(k)
-      for (const key of keys) await query('route',{scope:await listeners,term:key},token=>{
-        const target = endpoints.get(token)
-        if (!target) return
-        const {ch,id,sub} = target
-        const retire = () => { if (ch.demands.get(id) === sub) stop(ch,id) }
-        refresh(sub).then(()=>{if (!sub.active) retire()},retire)
-      })
+      await dispatch([before,after])
       return {...effect,scope}
     }
   }
+  // Route a changed relation or a single unjournalled premise through
+  // the same listener rows. Only retained relations have a prior cursor.
+  async function dispatch(deltas,event) {
+    const keys = new Set()
+    for (const delta of deltas) if (delta)
+      for await (const [,k] of store.rows(delta)) keys.add(k)
+    if (!endpoints.size) return
+    const scope = await listeners, policy = await observations()
+    for (const key of keys) await query('route',{scope,term:key},token=>{
+      const target = endpoints.get(token)
+      if (!target) return
+      const {ch,id,sub} = target
+      const retire = () => { if (ch.demands.get(id)===sub) stop(ch,id) }
+      // A handler can emit to its own input. Acknowledge enqueueing,
+      // leaving the existing serial cursor to await each continuation.
+      refresh(sub,event).then(()=>{if (!sub.active) retire()},retire)
+    },{scope:policy})
+  }
+  async function emit(term,clause) {
+    const event = await pair(handle(clause),handle(term))
+    await dispatch([event],event)
+  }
   async function depend(term,onResult,options={}) {
-    const {peer,live=false,context,signal} = options
+    const {peer,live=true,context,signal} = options
     term = handle(term)
     signal?.throwIfAborted()
     const id = crypto.randomUUID()
     const ch = peer === undefined ? local : channels.get(peer)
     if (!ch) throw Error('Peer is not connected')
     if (ch !== local && context !== undefined) throw Error('Peer supplies the context')
-    if (ch!==local && (options.since!==undefined || options.checkpoint!==undefined || options.continuation))
+    if (ch!==local && (options.since!==undefined || options.checkpoint!==undefined || options.continuation || options.observations || options.stream))
       throw Error('History and custom continuations require a local rewrite journal')
     const cancel = async () => {
       signal?.removeEventListener('abort',cancel)
@@ -1743,7 +1912,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
           // During delivery read the pinned answer. A retained view must
           // subsequently derive the exact root again from the live term.
           let delivering = true
-          const incoming = await view(ch.send,token,root,undefined,term,()=>delivering)
+          const incoming = await view(ch.send,token,root,undefined,term,()=>delivering,ch)
           try { return await onResult(incoming,old,{witness}) }
           finally { delivering = false }
         })
@@ -2065,7 +2234,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       snapshot = await named({root:await adopt(store,view,offered)})
     }
     if (via) await remoteHandler(via,id,{receive:pin})(empty)
-    else await depend(id,pin,{peer})
+    else await depend(id,pin,{peer,live:false})
     if (!snapshot) return denied()
     return group(id,{},['join',await named({snapshot,member,author,root})])
   }
@@ -2286,7 +2455,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
             // Avoid prompting for an already satisfied or superseded task.
             // The conditional write checks the same row again after the IO.
             let live = false
-            await depend(await queueKey(destination),v=>{ if (v.root===node) live=true })
+            await depend(await queueKey(destination),v=>{ if (v.root===node) live=true },{live:false})
             if (!live || !sign || (device && device!==session?.device)) return denied()
             await required('prepare',{snapshot:await current(),root:await lookup(tx,'root'),head:await lookup(tx,'head')})
             const prompt = await txCall('prompt',{tx,name})
@@ -2301,7 +2470,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     }
     async function tasks(destination) {
       const list = []
-      await depend(await queueKey(destination),async v=>{list.push(await describeTask(v.root,destination))})
+      await depend(await queueKey(destination),async v=>{list.push(await describeTask(v.root,destination))},{live:false})
       return list
     }
     async function watchTasks(destination,receive,{signal}={}) {
@@ -2800,7 +2969,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   }
   // Keep the result cursor isolated. Each read must still follow a live
   // derivation and exact edges from its answer.
-  async function view(send,token,root,reuse,term,delivering) {
+  async function view(send,token,root,reuse,term,delivering,channel) {
     const routes = new Map([[root,'']])
     // Coalesce concurrent reads only within this delivery. Never reuse
     // an in-flight authorization after the pinned ticket changes.
@@ -2882,7 +3051,81 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       }
       return paths.size ? [term,root,[...paths].join(',')] : []
     }
-    upstream.set(result.store,{root,pull,routes,collect,basis,received,heads:term ? new Map() : undefined,verified(target) {
+    // A partial graph is a relation of quoted addresses, never a dangling
+    // durable edge. Only local blocks and paths to the remote boundary are
+    // needed. Reopening restores no grant, ticket or possession evidence.
+    async function draft(branch,edit) {
+      channel.lifetime.signal.throwIfAborted()
+      const ids = new Map()
+      const quote = h=>{
+        if (!ids.has(h)) ids.set(h,text(h))
+        return ids.get(h)
+      }
+      const source = await quote(root), demand = await quote(term)
+      const key = await named({draft:await quote(branch),root:source,term:demand,
+        actor:channel.actor,origin:endpoint && await quote(await digestText(new URL(endpoint,globalThis.location?.href).href))})
+      const ref = {key}, previous = await store.head(ref)
+      const head = previous && await readText(await lookup(previous,'head'))
+      const staged = storage.get(result.store).staged
+      if (!edit) {
+        if (!previous || staged.has(head) || routes.has(head)) return head
+        const paths = await lookup(previous,'paths'), blocks = await lookup(previous,'blocks')
+        const todo = [root], visited = new Set()
+        while (todo.length) {
+          const parent = todo.pop()
+          if (visited.has(parent)) continue
+          visited.add(parent)
+          for await (const [,edge] of scan(paths,await quote(parent))) {
+            for await (const [left,right] of store.rows(edge)) {
+              const v = await readText(left), k = await readText(right)
+              address(v); address(k)
+              io.observed(parent,v,k)
+              todo.push(v,k)
+            }
+          }
+        }
+        for await (const [block,id] of store.rows(blocks)) {
+          const rows = []
+          for await (const [v,k] of store.rows(block)) rows.push([await readText(v),await readText(k)])
+          if (await result.store.make(rows)!==await readText(id)) throw Error('Invalid draft block')
+        }
+        if (!staged.has(head) && !routes.has(head)) throw Error('Missing draft head')
+        return head
+      }
+      if (head!==edit.expected) return false
+      const todo = [edit.next], visited = new Set(), blocks = [], paths = []
+      while (todo.length) {
+        const h = todo.pop()
+        if (visited.has(h)) continue
+        visited.add(h)
+        const path = routes.get(h)
+        if (path!==undefined) {
+          let parent = root
+          const edges = path.split(' ')
+          for (let i=1;i<edges.length;i+=3) {
+            const v = edges[i], k = edges[i+1]
+            paths.push([await pair(await quote(v),await quote(k)),await quote(parent)])
+            parent = edges[i+2]==='v' ? v : k
+          }
+          continue
+        }
+        if (h!==edit.next && library.blocks.has(h)) continue
+        const block = staged.get(h)
+        if (!block) throw Error('Unknown draft node')
+        const rows = []
+        for (let i=0;i<block.children.length;i+=2) {
+          const v = block.children[i], k = block.children[i+1]
+          rows.push([await quote(v),await quote(k)])
+          todo.push(v,k)
+        }
+        blocks.push([await store.make(rows),await quote(h)])
+      }
+      const checkpoint = await invoke('draft',{head:await quote(edit.next),root:source,term:demand,
+        paths:await store.make(paths),blocks:await store.make(blocks)},{scope:await observations()})
+      channel.lifetime.signal.throwIfAborted()
+      return store.publish(ref,previous,checkpoint)
+    }
+    upstream.set(result.store,{root,pull,routes,collect,basis,received,draft:channel && draft,verified(target) {
       if (!verified.has(target)) verified.set(target,new Set())
       return verified.get(target)
     }})
@@ -2893,7 +3136,8 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       try { return await walk(suffix=>send('pull '+lease+suffix),requested,target,level,options) }
       finally { if (await send('drop '+lease)!=='ok') denied() }
     }
-    async function walk(pull,requested,target,level,{onLevel,policy}={}) {
+    async function walk(pull,requested,target,level,options={}) {
+      const {onLevel} = options
       const known = receipts(send,target,token.split('.')[1])
       // Hold references until installation, even if the view evicts a
       // completed level while the next one is waiting on the network.
@@ -2954,6 +3198,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       // For sets, merging (base = covered, local = empty, incoming = links)
       // gives the unobserved links. The graph may choose a subset instead.
       // A partial result stays in the view, never in the durable store.
+      const plan = await lookup(await observations(options),'frontier')
       const pending = keys.values()
       let started = 0, depth = 0, failure, partial = false
       while (started<keys.size) {
@@ -2975,7 +3220,6 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
         const links = Array.from(candidates,h=>[empty,h])
         const covered = links.filter(([,h])=>keys.has(h) || known?.has(h))
         const base = await scratch.make(covered), incoming = await scratch.make(links)
-        const plan = policy ?? await lookup(stdlib,'merge')
         const request = await apply(plan,{base,local:empty,incoming,root:requested},scratch)
         for await (const selection of answers(request,scratch,undefined,false,false)) {
           for await (const [,h] of scratch.rows(selection)) {
@@ -3834,7 +4078,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
         },{...options,peer})
         async function read(key) {
           let node
-          await observe(key,value=>{ node=value })
+          await observe(key,value=>{ node=value },{live:false})
           return node
         }
         account.poll = async ()=>await read(term) ?? denied()
@@ -3855,7 +4099,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
         await source.depend(alias,async view=>{
           if (answer !== undefined) throw Error('Ambiguous import')
           answer = view
-        },{head})
+        },{head,live:false})
         if (answer === undefined) throw Error('Missing import')
         return answer
       }
@@ -3870,7 +4114,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     let origin
     await depend(await serviceKey(graph,await named({created:id})),async v=>{
       if (v) origin = await adopt(store,v,v.root)
-    },{peer})
+    },{peer,live:false})
     if (!origin || await lookup(origin,'id')!==id) return denied()
     return {id,owner:await lookup(origin,'owner')}
   }
@@ -4001,7 +4245,9 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       const cancel = ()=>controller.abort()
       const lifetime = signal ? AbortSignal.any([signal,controller.signal]) : controller.signal
       try {
-        await observePaths(projectId,terms,deliver,lifetime)
+        await observePaths(projectId,terms,async selected=>{
+          if (await deliver(selected)===false) cancel()
+        },lifetime)
         if (!live) cancel()
         return cancel
       } catch (error) { cancel(); throw error }
@@ -4032,18 +4278,18 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       return link.upstream.submit(link.peer,term,input,from)
     }
     return {
-      projectId,depend:(_,receive,options)=>read(projectId,receive,options),
+      projectId,depend:(_,receive,options)=>read(projectId,receive,{live:true,...options}),
       async project(receive=v=>v.root) {
         let answer, found = false
         await read(projectId,async view=>{
           if (view) { found=true; answer=await receive(view) }
-        })
+        },{live:false})
         if (!found) return denied()
         return answer
       },
       async receipt(key,receive=v=>v.root) {
         let answer
-        await read(key,async view=>{ if (view) answer=await receive(view) })
+        await read(key,async view=>{ if (view) answer=await receive(view) },{live:false})
         return answer
       },
       watchReceipt:(key,receive,options)=>read(key,view=>{
@@ -4052,11 +4298,564 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       ...(write ? {submitProject} : {})
     }
   }
+  // Unified durable execution frontier: one graph-backed state machine for
+  // long-running queries, clock/cron callbacks, delegated services, offline
+  // session mailboxes (linear claim -> ack), required-arg grant revocation
+  // error nodes, and automatic transaction unwind / reversion tasks.
+  function frontier(branch='graphlang.frontier') {
+    const services = new Map()
+    const attached = new Map()
+    const encodeStr = v => typeof v==='string' && !/^[A-Z0-9]+-\d{78}$/.test(v) ? text(v) : Promise.resolve(handle(v))
+    const emptyState = async ()=>named({
+      frames:empty,inFlight:empty,uncertain:empty,revoked:empty,
+      txEffects:empty,txErrors:empty,clockClaims:empty,stock:empty
+    })
+    async function loadState() {
+      const head = await store.head(branch)
+      return {head,state:head ?? await emptyState()}
+    }
+    async function mutate(fn) {
+      for (;;) {
+        const {head,state} = await loadState()
+        const out = await fn(state)
+        if (!out) return
+        const {next,value} = out
+        if (next === state) return value
+        if (await store.publish(branch,head,next)) return value
+      }
+    }
+    async function mapGet(mapNode,key) {
+      if (!mapNode || mapNode===empty) return undefined
+      for await (const [,val] of scan(mapNode,key)) return val
+      return undefined
+    }
+    async function mapPut(mapNode,key,val) {
+      const prior = await mapGet(mapNode,key)
+      const before = prior ? await pair(prior,key) : undefined
+      const after = val ? await pair(val,key) : undefined
+      if (!before && !after) return mapNode
+      return invoke('change',{node:mapNode,before,after})
+    }
+    async function listItems(rec) {
+      if (!rec || rec===empty) return []
+      const out = []
+      let idx = 0
+      for (;;) {
+        const v = await at(rec,idx++)
+        if (v === undefined) break
+        out.push(v)
+      }
+      return out
+    }
+    async function mapEntries(mapNode) {
+      const out = []
+      if (!mapNode || mapNode===empty) return out
+      for await (const [val,key] of store.rows(mapNode)) out.push([key,val])
+      return out
+    }
+    async function updateFields(state,patch) {
+      const fields = {}
+      for (const name of ['frames','inFlight','uncertain','revoked','txEffects','txErrors','clockClaims','stock']) {
+        fields[name] = patch[name] ?? await lookup(state,name)
+      }
+      return named(fields)
+    }
+    async function makeRevokedError(grantId,revNode,frameId) {
+      return named({
+        kind:await text('grant_revoked'),
+        grant:grantId,
+        revokedAt:await lookup(revNode,'revokedAt'),
+        revokedBy:await lookup(revNode,'revokedBy'),
+        revocationProof:await lookup(revNode,'revocationProof'),
+        frame:frameId
+      })
+    }
+    // Cancel all remaining pending/parked frames in `tx` and enqueue durable
+    // reversion tasks (in reverse causal order) for every completed effect.
+    async function unwindTxInState(state,txId,errorNode) {
+      let frames = await lookup(state,'frames')
+      let txErrors = await lookup(state,'txErrors')
+      const txEffects = await lookup(state,'txEffects')
+      txErrors = await mapPut(txErrors,txId,errorNode)
+      for (const [fid,fnode] of await mapEntries(frames)) {
+        const ftx = await bindingIn(fnode,'tx')
+        const st = await readText(await lookup(fnode,'status'))
+        const fk = await readText(await lookup(fnode,'kind'))
+        if (ftx===txId && st==='pending' && fk!=='revert') {
+          const cancelled = await named({
+            ...Object.fromEntries(await Promise.all((await mapEntries(fnode)).map(async ([k,v])=>[await readText(k),v]))),
+            status:await text('cancelled'),
+            error:errorNode
+          })
+          frames = await mapPut(frames,fid,cancelled)
+        }
+      }
+      const logNode = await mapGet(txEffects,txId)
+      const effects = (await listItems(logNode)).reverse()
+      for (let i=0;i<effects.length;i++) {
+        const eff = effects[i]
+        const revCap = await bindingIn(eff,'reverseCapability')
+        if (!revCap) continue
+        const revId = await text('revert:'+await readText(await lookup(eff,'frame'))+':'+i)
+        if (await mapGet(frames,revId)) continue
+        const revPayload = await bindingIn(eff,'reversePayload') ?? await bindingIn(eff,'result') ?? empty
+        const revSession = await bindingIn(eff,'reverseSession')
+        const revFrame = await named({
+          id:revId,
+          kind:await text('revert'),
+          capability:revCap,
+          payload:revPayload,
+          ...(revSession ? {session:revSession} : {}),
+          tx:txId,
+          originFrame:await lookup(eff,'frame'),
+          cause:errorNode,
+          durability:await text('durable'),
+          status:await text('pending')
+        })
+        frames = await mapPut(frames,revId,revFrame)
+      }
+      return updateFields(state,{frames,txErrors})
+    }
+    async function findRevocation(revokedMap,grantsRec) {
+      for (const gid of await listItems(grantsRec)) {
+        const rev = await mapGet(revokedMap,gid)
+        if (rev) return {grantId:gid,revNode:rev}
+      }
+      return undefined
+    }
+    async function buildFrame(spec,inherited={}) {
+      const id = await encodeStr(spec.id ?? crypto.randomUUID())
+      const grantList = []
+      const seen = new Set()
+      for (const g of [...(inherited.grants ?? []), ...(spec.grants ?? [])]) {
+        const cid = await encodeStr(g)
+        if (!seen.has(cid)) { seen.add(cid); grantList.push(cid) }
+      }
+      const tx = spec.tx !== undefined ? await encodeStr(spec.tx) : inherited.tx
+      const kind = spec.kind ?? (spec.after !== undefined ? 'clock' : spec.program ? 'pure' : spec.session ? 'session' : 'capability')
+      const fields = {
+        id,
+        kind:await text(kind),
+        grants:await record(...grantList),
+        durability:await text(spec.durability ?? 'durable'),
+        status:await text('pending')
+      }
+      if (tx) fields.tx = tx
+      if (spec.program) {
+        fields.program = handle(spec.program)
+        fields.input = spec.input !== undefined ? handle(spec.input) : empty
+      }
+      if (spec.capability !== undefined) fields.capability = await encodeStr(spec.capability)
+      if (spec.payload !== undefined) fields.payload = await encodeStr(spec.payload)
+      if (spec.session !== undefined) fields.session = await encodeStr(spec.session)
+      if (spec.after !== undefined) {
+        fields.after = await text(String(spec.after))
+        fields.slot = await encodeStr(spec.slot ?? ('clock:'+await readText(id)))
+      }
+      if (spec.take !== undefined) fields.take = handle(spec.take)
+      if (spec.reverse) {
+        fields.reverseCapability = await encodeStr(spec.reverse.capability)
+        if (spec.reverse.payload !== undefined) fields.reversePayload = await encodeStr(spec.reverse.payload)
+        if (spec.reverse.session !== undefined) fields.reverseSession = await encodeStr(spec.reverse.session)
+      }
+      if (spec.next?.length) {
+        const children = []
+        for (const child of spec.next) children.push(await buildFrame(child,{grants:grantList,tx}))
+        fields.next = await record(...children)
+      }
+      return named(fields)
+    }
+    async function depositStock(slot,token) {
+      const debit = await pair(handle(token),handle(slot))
+      const inv = await lookup(stdlib,'inventory')
+      return mutate(async state=>{
+        const stock = await lookup(state,'stock')
+        const nextStock = await invoke('deposit',{stock,put:debit},{scope:inv})
+        return {next:await updateFields(state,{stock:nextStock}),value:nextStock}
+      })
+    }
+    async function enqueue(spec) {
+      const frameNode = await buildFrame(spec)
+      const fid = await lookup(frameNode,'id')
+      return mutate(async state=>{
+        let frames = await lookup(state,'frames')
+        if (await mapGet(frames,fid)) return {next:state,value:{id:fid,frame:frameNode}}
+        frames = await mapPut(frames,fid,frameNode)
+        return {next:await updateFields(state,{frames}),value:{id:fid,frame:frameNode}}
+      })
+    }
+    async function revokeGrant(grantId,{by='system',at:revokedAt=Date.now(),proof=empty}={}) {
+      const gid = await encodeStr(grantId)
+      const revNode = await named({
+        grant:gid,
+        revokedAt:await text(String(revokedAt)),
+        revokedBy:await encodeStr(by),
+        revocationProof:handle(proof)
+      })
+      return mutate(async state=>{
+        let revoked = await lookup(state,'revoked')
+        revoked = await mapPut(revoked,gid,revNode)
+        let cur = await updateFields(state,{revoked})
+        // Early stack check: fail any pending frame carrying this grant now,
+        // cancelling its transaction and enqueueing reversion tasks.
+        const triggered = []
+        for (const [fid,fnode] of await mapEntries(await lookup(cur,'frames'))) {
+          const st = await readText(await lookup(fnode,'status'))
+          const fk = await readText(await lookup(fnode,'kind'))
+          if (st!=='pending' || fk==='revert') continue
+          const hit = await findRevocation(revoked,await bindingIn(fnode,'grants'))
+          if (!hit) continue
+          const errNode = await makeRevokedError(hit.grantId,hit.revNode,fid)
+          triggered.push({frameId:fid,error:errNode})
+          let frames = await lookup(cur,'frames')
+          const failed = await named({
+            ...Object.fromEntries(await Promise.all((await mapEntries(fnode)).map(async ([k,v])=>[await readText(k),v]))),
+            status:await text('failed'),
+            error:errNode
+          })
+          frames = await mapPut(frames,fid,failed)
+          cur = await updateFields(cur,{frames})
+          const tx = await bindingIn(fnode,'tx')
+          if (tx) cur = await unwindTxInState(cur,tx,errNode)
+        }
+        return {next:cur,value:{revocation:revNode,errors:triggered}}
+      })
+    }
+    async function completeFrame(fid,fnode,result) {
+      const resultNode = result === undefined ? empty : await encodeStr(result)
+      return mutate(async state=>{
+        let frames = await lookup(state,'frames')
+        let inFlight = await lookup(state,'inFlight')
+        let uncertain = await lookup(state,'uncertain')
+        let txEffects = await lookup(state,'txEffects')
+        let stock = await lookup(state,'stock')
+        const latest = await mapGet(frames,fid)
+        if (!latest) return {next:state,value:false}
+        const st = await readText(await lookup(latest,'status'))
+        if (st==='done' || st==='cancelled' || st==='failed') return {next:state,value:false}
+        const debit = await bindingIn(latest,'take')
+        if (debit) {
+          const inv = await lookup(stdlib,'inventory')
+          const nextStock = await invoke('withdraw',{stock,take:debit},{scope:inv})
+          if (!nextStock) {
+            const unfunded = await named({
+              ...Object.fromEntries(await Promise.all((await mapEntries(latest)).map(async ([k,v])=>[await readText(k),v]))),
+              status:await text('failed'),
+              error:await named({kind:await text('unfunded'),take:debit,frame:fid})
+            })
+            frames = await mapPut(frames,fid,unfunded)
+            inFlight = await mapPut(inFlight,fid,undefined)
+            return {next:await updateFields(state,{frames,inFlight}),value:false}
+          }
+          stock = nextStock
+        }
+        const doneNode = await named({
+          ...Object.fromEntries(await Promise.all((await mapEntries(latest)).map(async ([k,v])=>[await readText(k),v]))),
+          status:await text('done'),
+          result:resultNode
+        })
+        frames = await mapPut(frames,fid,doneNode)
+        inFlight = await mapPut(inFlight,fid,undefined)
+        uncertain = await mapPut(uncertain,fid,undefined)
+        const tx = await bindingIn(latest,'tx')
+        const revCap = await bindingIn(latest,'reverseCapability')
+        if (tx && revCap) {
+          const priorLog = await listItems(await mapGet(txEffects,tx))
+          const effEntry = await named({
+            frame:fid,
+            reverseCapability:revCap,
+            ...(await bindingIn(latest,'reversePayload') ? {reversePayload:await bindingIn(latest,'reversePayload')} : {}),
+            ...(await bindingIn(latest,'reverseSession') ? {reverseSession:await bindingIn(latest,'reverseSession')} : {}),
+            result:resultNode
+          })
+          txEffects = await mapPut(txEffects,tx,await record(...priorLog,effEntry))
+        }
+        // Enqueue child continuations into the same frontier, injecting the
+        // parent's result as `payload` / `input` if not already set.
+        for (const child of await listItems(await bindingIn(latest,'next'))) {
+          const cid = await lookup(child,'id')
+          if (await mapGet(frames,cid)) continue
+          const existingEntries = Object.fromEntries(await Promise.all((await mapEntries(child)).map(async ([k,v])=>[await readText(k),v])))
+          if (existingEntries.payload === undefined && existingEntries.program === undefined) existingEntries.payload = resultNode
+          if (existingEntries.program !== undefined && existingEntries.input === empty) existingEntries.input = resultNode
+          frames = await mapPut(frames,cid,await named(existingEntries))
+        }
+        return {next:await updateFields(state,{frames,inFlight,uncertain,txEffects,stock}),value:true}
+      })
+    }
+    async function claimInFlight(fid,sessionCid) {
+      const claimId = await text(crypto.randomUUID())
+      return mutate(async state=>{
+        const frames = await lookup(state,'frames')
+        let inFlight = await lookup(state,'inFlight')
+        const uncertain = await lookup(state,'uncertain')
+        const fnode = await mapGet(frames,fid)
+        if (!fnode || await readText(await lookup(fnode,'status'))!=='pending') return {next:state,value:undefined}
+        if (await mapGet(inFlight,fid) || await mapGet(uncertain,fid)) return {next:state,value:undefined}
+        const claim = await named({frame:fid,session:sessionCid,claimId})
+        inFlight = await mapPut(inFlight,fid,claim)
+        return {next:await updateFields(state,{inFlight}),value:claim}
+      })
+    }
+    async function markUncertain(fid) {
+      return mutate(async state=>{
+        let inFlight = await lookup(state,'inFlight')
+        let uncertain = await lookup(state,'uncertain')
+        const claim = await mapGet(inFlight,fid)
+        if (!claim) return {next:state,value:false}
+        inFlight = await mapPut(inFlight,fid,undefined)
+        uncertain = await mapPut(uncertain,fid,claim)
+        return {next:await updateFields(state,{inFlight,uncertain}),value:true}
+      })
+    }
+    async function registerService(capability,fn) {
+      const cid = await encodeStr(capability)
+      services.set(cid,fn)
+      return ()=>{ if (services.get(cid)===fn) services.delete(cid) }
+    }
+    async function attachSession(sessionId,handlers,{onUncertain}={}) {
+      const sid = await encodeStr(sessionId)
+      const bound = new Map()
+      for (const [k,fn] of Object.entries(handlers)) bound.set(await encodeStr(k),fn)
+      // Promote any stale inFlight claims from a crashed prior session into `uncertain`.
+      const stale = await mutate(async state=>{
+        let inFlight = await lookup(state,'inFlight')
+        let uncertain = await lookup(state,'uncertain')
+        const found = []
+        for (const [fid,claim] of await mapEntries(inFlight)) {
+          if (await lookup(claim,'session') === sid) {
+            inFlight = await mapPut(inFlight,fid,undefined)
+            uncertain = await mapPut(uncertain,fid,claim)
+            found.push({frameId:fid,claim})
+          }
+        }
+        return {next:await updateFields(state,{inFlight,uncertain}),value:found}
+      })
+      const {state:nowState} = await loadState()
+      const uncertainList = []
+      const framesMap = await lookup(nowState,'frames')
+      for (const [fid,claim] of await mapEntries(await lookup(nowState,'uncertain'))) {
+        if (await lookup(claim,'session') === sid) {
+          uncertainList.push({frameId:fid,claim,frame:await mapGet(framesMap,fid)})
+        }
+      }
+      if (onUncertain && uncertainList.length) {
+        for (const item of uncertainList) await onUncertain(item)
+      }
+      const entry = {sid,handlers:bound,active:true}
+      attached.set(sid,entry)
+      async function detach() {
+        entry.active = false
+        if (attached.get(sid)===entry) attached.delete(sid)
+        // Ephemeral frames drop on disconnect; durable frames stay parked;
+        // any in-flight claimed-but-unacked frames become `uncertain`.
+        await mutate(async state=>{
+          let frames = await lookup(state,'frames')
+          let inFlight = await lookup(state,'inFlight')
+          let uncertain = await lookup(state,'uncertain')
+          for (const [fid,claim] of await mapEntries(inFlight)) {
+            if (await lookup(claim,'session')===sid) {
+              inFlight = await mapPut(inFlight,fid,undefined)
+              uncertain = await mapPut(uncertain,fid,claim)
+            }
+          }
+          for (const [fid,fnode] of await mapEntries(frames)) {
+            const fsid = await bindingIn(fnode,'session')
+            const dur = await readText(await lookup(fnode,'durability'))
+            const st = await readText(await lookup(fnode,'status'))
+            if (fsid===sid && dur==='ephemeral' && st==='pending') {
+              frames = await mapPut(frames,fid,undefined)
+            }
+          }
+          return {next:await updateFields(state,{frames,inFlight,uncertain}),value:true}
+        })
+      }
+      return {sid,uncertain:uncertainList,stale,detach,drain:(opts)=>pump(opts)}
+    }
+    async function reconcile(frameId,{action='ack',result}={}) {
+      const fid = await encodeStr(frameId)
+      if (action === 'ack') {
+        const {state} = await loadState()
+        const fnode = await mapGet(await lookup(state,'frames'),fid)
+        if (!fnode) return false
+        return completeFrame(fid,fnode,result)
+      }
+      if (action === 'retry') {
+        return mutate(async state=>{
+          let uncertain = await lookup(state,'uncertain')
+          if (!await mapGet(uncertain,fid)) return {next:state,value:false}
+          uncertain = await mapPut(uncertain,fid,undefined)
+          return {next:await updateFields(state,{uncertain}),value:true}
+        })
+      }
+      if (action === 'revert') {
+        return mutate(async state=>{
+          let uncertain = await lookup(state,'uncertain')
+          let frames = await lookup(state,'frames')
+          const fnode = await mapGet(frames,fid)
+          if (!fnode) return {next:state,value:false}
+          uncertain = await mapPut(uncertain,fid,undefined)
+          const errNode = await named({kind:await text('uncertain_reverted'),frame:fid})
+          const failed = await named({
+            ...Object.fromEntries(await Promise.all((await mapEntries(fnode)).map(async ([k,v])=>[await readText(k),v]))),
+            status:await text('failed'),
+            error:errNode
+          })
+          frames = await mapPut(frames,fid,failed)
+          let cur = await updateFields(state,{frames,uncertain})
+          const tx = await bindingIn(fnode,'tx')
+          if (tx) cur = await unwindTxInState(cur,tx,errNode)
+          return {next:cur,value:true}
+        })
+      }
+      throw Error('Unknown reconcile action: '+action)
+    }
+    async function pump({now=Date.now()}={}) {
+      let steps = 0
+      for (;;) {
+        let progressed = false
+        const {state} = await loadState()
+        const framesMap = await lookup(state,'frames')
+        const inFlightMap = await lookup(state,'inFlight')
+        const uncertainMap = await lookup(state,'uncertain')
+        const revokedMap = await lookup(state,'revoked')
+        const clockClaimsMap = await lookup(state,'clockClaims')
+        for (const [fid,fnode] of await mapEntries(framesMap)) {
+          const st = await readText(await lookup(fnode,'status'))
+          if (st !== 'pending') continue
+          if (await mapGet(inFlightMap,fid) || await mapGet(uncertainMap,fid)) continue
+          const fk = await readText(await lookup(fnode,'kind'))
+          // 1. Check passed-down grant requirements first (early call-stack check).
+          if (fk !== 'revert') {
+            const hit = await findRevocation(revokedMap,await bindingIn(fnode,'grants'))
+            if (hit) {
+              const errNode = await makeRevokedError(hit.grantId,hit.revNode,fid)
+              await mutate(async cur=>{
+                let fs = await lookup(cur,'frames')
+                const failed = await named({
+                  ...Object.fromEntries(await Promise.all((await mapEntries(fnode)).map(async ([k,v])=>[await readText(k),v]))),
+                  status:await text('failed'),
+                  error:errNode
+                })
+                fs = await mapPut(fs,fid,failed)
+                let next = await updateFields(cur,{frames:fs})
+                const tx = await bindingIn(fnode,'tx')
+                if (tx) next = await unwindTxInState(next,tx,errNode)
+                return {next,value:true}
+              })
+              progressed = true; steps++; continue
+            }
+          }
+          // 2. Clock capability gate: park until now >= after, then claim slot once.
+          const afterNode = await bindingIn(fnode,'after')
+          if (afterNode) {
+            const dueAt = Number(await readText(afterNode))
+            if (now < dueAt) continue
+            const slotKey = await lookup(fnode,'slot')
+            if (!await mapGet(clockClaimsMap,slotKey)) {
+              const claimed = await mutate(async cur=>{
+                let cc = await lookup(cur,'clockClaims')
+                if (await mapGet(cc,slotKey)) return {next:cur,value:false}
+                cc = await mapPut(cc,slotKey,await named({firedAt:await text(String(now)),frame:fid}))
+                return {next:await updateFields(cur,{clockClaims:cc}),value:true}
+              })
+              if (!claimed) continue
+            }
+          }
+          // 3. Pure graph evaluation: runs immediately regardless of session presence.
+          const prog = await bindingIn(fnode,'program')
+          if (prog) {
+            const input = await bindingIn(fnode,'input') ?? empty
+            const out = await firstOf(evaluate(prog,input,{},false,true))
+            await completeFrame(fid,fnode,out ?? empty)
+            progressed = true; steps++; continue
+          }
+          // 4. Session-bound capability (UI callback / device key): linear claim -> ack.
+          const sid = await bindingIn(fnode,'session')
+          const cap = await bindingIn(fnode,'capability')
+          if (sid) {
+            const live = attached.get(sid)
+            const fn = live?.active && cap && live.handlers.get(cap)
+            if (!fn) continue // parked cleanly in session mailbox until reconnect!
+            const claim = await claimInFlight(fid,sid)
+            if (!claim) continue
+            let acked = false
+            const ack = async res=>{
+              if (acked) return
+              acked = true
+              await completeFrame(fid,fnode,res)
+            }
+            try {
+              const payload = await bindingIn(fnode,'payload') ?? empty
+              const res = await fn(payload,{ack,frame:fnode,frameId:fid,claim,
+                tx:await bindingIn(fnode,'tx'),grants:await listItems(await bindingIn(fnode,'grants'))})
+              if (!live.active && !acked) {
+                await markUncertain(fid)
+              } else if (!acked) {
+                await ack(res)
+              }
+            } catch {
+              if (!acked) await markUncertain(fid)
+            }
+            progressed = true; steps++; continue
+          }
+          // 5. Delegated / online service capability (including online reversion handlers):
+          // keeps churning even while the originating session is disconnected!
+          if (cap && services.has(cap)) {
+            const payload = await bindingIn(fnode,'payload') ?? empty
+            const res = await services.get(cap)(payload,{frame:fnode,frameId:fid,
+              tx:await bindingIn(fnode,'tx'),grants:await listItems(await bindingIn(fnode,'grants'))})
+            await completeFrame(fid,fnode,res)
+            progressed = true; steps++; continue
+          }
+        }
+        if (!progressed) break
+      }
+      return steps
+    }
+    async function status() {
+      const {state} = await loadState()
+      const frames = await mapEntries(await lookup(state,'frames'))
+      const pending = [], done = [], cancelled = [], failed = [], reversions = []
+      for (const [fid,fnode] of frames) {
+        const st = await readText(await lookup(fnode,'status'))
+        const fk = await readText(await lookup(fnode,'kind'))
+        const item = {id:fid,name:await readText(fid),kind:fk,status:st,frame:fnode}
+        if (fk==='revert') reversions.push(item)
+        if (st==='pending') pending.push(item)
+        else if (st==='done') done.push(item)
+        else if (st==='cancelled') cancelled.push(item)
+        else if (st==='failed') failed.push(item)
+      }
+      const inFlight = (await mapEntries(await lookup(state,'inFlight'))).map(([id,claim])=>({id,claim}))
+      const uncertain = (await mapEntries(await lookup(state,'uncertain'))).map(([id,claim])=>({id,claim}))
+      const txErrors = new Map(await mapEntries(await lookup(state,'txErrors')))
+      return {pending,done,cancelled,failed,reversions,inFlight,uncertain,txErrors,state}
+    }
+    async function mailbox(sessionId) {
+      const sid = await encodeStr(sessionId)
+      const s = await status()
+      const parked = []
+      for (const item of s.pending) {
+        if (await bindingIn(item.frame,'session') === sid) parked.push(item)
+      }
+      const uncertain = []
+      for (const u of s.uncertain) {
+        if (await lookup(u.claim,'session') === sid) uncertain.push(u)
+      }
+      return {parked,uncertain}
+    }
+    async function txError(txId) {
+      const {state} = await loadState()
+      return mapGet(await lookup(state,'txErrors'),await encodeStr(txId))
+    }
+    return {enqueue,registerService,attachSession,revokeGrant,pump,reconcile,depositStock,status,mailbox,txError}
+  }
   const graph = {store,stdlib,remoteProject,callPeer,bytes:byteRecord,octets,readText,dataVersion,versionOf,handler,authClient,...(!access && !source && !endpoint ? {sso} : {}),
     migrate:(root,from=handler(root))=>adopt(store,from,root,true),
     identity:peer=>channels.get(peer)?.identity,detachSession:()=>leave('detach'),closeSession:()=>leave('close'),
     adopt:(from,root,options)=>adopt(store,from,handle(root),false,options),
-    empty,subpeer,accept,submit,remoteHandler,mount,group,effect,signatures,reference,fromAlias,intern,register,onPeer,connected,reconnect,frame,clause,rewrite,depend,close,peers:async()=>{await updates;return peers},text,symbol,lookup,bind,named,...results,capability,
+    empty,subpeer,accept,submit,remoteHandler,mount,group,effect,signatures,reference,fromAlias,intern,register,onPeer,connected,reconnect,frame,clause,rewrite,emit,depend,observeDelta,frontier,close,peers:async()=>{await updates;return peers},text,symbol,lookup,bind,named,...results,capability,
     index,record,at,apply,stream,first,resolve}
   if (access && !access.shared && (!access.send || (access.ownerSession && access.side==='client'))) {
     graph.review = async (fn,input)=>{
@@ -4256,8 +5055,8 @@ export async function importStore(location,{credentials,signal,bytes,versions,tr
   const source = async exchange=>{
     if (remote) return {head:async()=>undefined,open:deny,write:deny}
     const name = path.startsWith('file:') ? (await import('node:url')).fileURLToPath(path) : path
-    const {head,open,close} = await directory(name,exchange)
-    return {head,open,close,write:deny}
+    const {head,open,close,watch} = await directory(name,exchange)
+    return {head,open,close,watch,write:deny}
   }
   const g = await load({bytes,versions,transferConcurrency,parallelism,endpoint:remote ? path : undefined,credentials,[provider]:source})
   const lifetime = new AbortController()
@@ -4268,7 +5067,7 @@ export async function importStore(location,{credentials,signal,bytes,versions,tr
   }
   signal?.addEventListener('abort',close,{once:true})
   if (signal?.aborted) { close(); signal.throwIfAborted() }
-  async function depend(alias,receive,{head=false,live=false,signal}={}) {
+  async function depend(alias,receive,{head=false,live=!head,signal}={}) {
     if (lifetime.signal.aborted) throw Error('Import closed')
     signal?.throwIfAborted()
     if (head) {
@@ -4277,7 +5076,6 @@ export async function importStore(location,{credentials,signal,bytes,versions,tr
       if (root) await receive({...g,root})
       return ()=>{}
     }
-    if (live && !remote) throw Error('File imports are snapshots')
     const peer = remote ? await g.connected() : undefined
     return g.depend(await g.symbol(alias),receive,{peer,live,signal})
   }
@@ -4744,7 +5542,7 @@ export async function gitRepository(g,path,{repository,ref,publishGroup}={}) {
       await g.depend(publishGroup,async view=>{
         if (head) throw Error('Ambiguous group')
         head = await view.lookup(view.root,'head')
-      })
+      },{live:false})
       if (!head) throw Error('Missing group')
       return callId(g,'publish',{branch,head},{scope,handlers:writes})
     }
@@ -4783,7 +5581,7 @@ export async function serveMcp(source,alias,{head=false,transport,edit,submit,gr
           content.push({type:'text',text:JSON.stringify(result)})
         }
         if (root) await read({root:await root.cid(),lookup:source.lookup,query:source.query})
-        else await source.depend(alias,read,{signal,head})
+        else await source.depend(alias,read,{signal,head,live:false})
         return {content}
       })
   }

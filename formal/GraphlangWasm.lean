@@ -340,8 +340,14 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
   let some (input,program) ← s.singleton? request | return ← fail "expected one application"
   let some (config,cap) ← s.singleton? program | return ← fail "expected a callable node"
   let key := fun i => put (fIndex i)
+  let fieldOf := fun node (i : Nat) => do s.fibre node (← key i)
+  let oneOf? := fun node (i : Nat) (amb : String) => do
+    match ← fieldOf node i with
+    | [] => return some none
+    | [v] => return some (some v)
+    | _ => discard (fail amb); return none
   -- Compose ordinary callables, forwarding unanswered requests unchanged.
-  for required in ← s.fibre config (← key 7) do
+  for required in ← fieldOf config 7 do
     for (field,guard) in ← s.rows required do
       match ← s.fibre input field with
       | [] =>
@@ -350,8 +356,8 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
         return ← emit 3 field
       | [_] => pure ()
       | _ => return ← emit 1 input
-  let next ← s.fibre config (← key 3)
-  if next.length > 1 then return ← fail "ambiguous continuation"
+  let some nextOpt ← oneOf? config 3 "ambiguous continuation" | return false
+  let next := nextOpt.toList
   -- Only a tail application inherits first-answer demand. A continuation
   -- may reject an answer, and a collection may need every witness.
   let tail := fun arg fn => do
@@ -674,18 +680,15 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
     (scopeNode scopeKey,walk), (scopeNode fOne,each true false), (scopeNode fZero,converse),
     (scopeNode (scopeNode fZero),observe), (scopeNode (scopeNode fOne),each true true),
     (scopeNode (scopeNode (scopeNode fZero)),fun p a o => focus s put input config p a o emit fail)]
-  let [plan] ← s.fibre config (← key 0) | return ← fail "missing or ambiguous plan"
+  let [plan] ← fieldOf config 0 | return ← fail "missing or ambiguous plan"
   let mut args := input
-  match ← s.fibre config (← key 1) with
-  | [] => pure ()
-  | [layout] =>
+  let some layoutOpt ← oneOf? config 1 "ambiguous input layout" | return false
+  if let some layout := layoutOpt then
     let (some rows,_) ← (← s.projection layout) (s.fibre input) [] | return ← emit 1 input
     args ← s.make rows
-  | _ => return ← fail "ambiguous input layout"
-  let output ← s.fibre config (← key 2)
-  if output.length > 1 then return ← fail "ambiguous output key"
+  let some output ← oneOf? config 2 "ambiguous output key" | return false
   for (node,handler) in handlers do
-    if cap == (← put node) then return ← handler plan args output.head?
+    if cap == (← put node) then return ← handler plan args output
   if let some invoke := external then
     let some result ← invoke cap config args | return true
     return ← emit 0 result
