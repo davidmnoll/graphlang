@@ -83,11 +83,13 @@ semantics on the graph and host primitives minimal).
   - Aligned WASM's pure query cache (`evaluate`) with `Native.lean`'s incremental prefix
     semantics (`{ prefix: WeakRef, exhausted, dependencies }`) so partial and exhausted streams
     share one cache semantics while preserving disk-damage invalidation.
-- [ ] **Consolidate `dispatchCore` handlers** (`formal/GraphlangWasm.lean`):
-  - Added shared `fieldOf` / `oneOf?` decoding helpers in `dispatchCore`; remaining work is
-    collapsing the overlapping positional handlers (`image`, `observe`, `bindFrame`, 3× `each`,
-    `walk`, `focus`, `scan`) toward a minimal orthogonal core while keeping `stdlib.rows`
-    and all tests green.
+- [x] **Consolidate `dispatchCore` handlers** (`formal/GraphlangWasm.lean`):
+  - Consolidated `dispatchCore` onto 5 orthogonal primitives (`evaluate`/`bindFrame`,
+    `projectRows` unifying `image`/`converse`/`observe`, `scan`/`walk`/`focus`,
+    `each`, and `evalApply`/`collect`/`bindStream`), factored shared `optFibre`/`reqFibre`/
+    `emitEach`/`StackFrame` and `storage` `decodePaged` helpers (shrinking `graphlang.wasm`
+    by 22.5 KB while keeping `stdlib.rows` ABI and all tests green), and added an end-to-end
+    native `cron` `grant_revoked` + `error`-port routing test in `wasm/test.sh`.
 
 ---
 

@@ -157,19 +157,18 @@ private partial def grouped (s : Stdlib.Access m N σ)
   let mut fields := none
   let mut fallback := none
   if let some (env,mode,keys,otherwiseKey,rule) := policy then
+    let opt := fun spec k => do
+      match ← s.fibre spec k with
+      | [] => return some none
+      | [v] => return some (some v)
+      | _ => return none
     let [spec] ← s.fibre env mode | return .missing [mode]
-    match ← s.fibre spec keys with
-    | [f] => fields := some f
-    | [] => pure ()
-    | _ => return .missing [mode]
-    match ← s.fibre spec otherwiseKey with
-    | [f] => fallback := some f
-    | [] => pure ()
-    | _ => return .missing [mode]
-    match ← s.fibre spec rule with
-    | [p] => current := p
-    | [] => pure ()
-    | _ => return .missing [mode]
+    let some f ← opt spec keys | return .missing [mode]
+    let some fb ← opt spec otherwiseKey | return .missing [mode]
+    let some p ← opt spec rule | return .missing [mode]
+    fields := f
+    fallback := fb
+    if let some p := p then current := p
   let resolve := fun k (input : List (N × N)) => do
     let some (env,_,keys,otherwiseKey,rule) := policy | return none
     let targets ← match fields with
@@ -184,6 +183,43 @@ private partial def grouped (s : Stdlib.Access m N σ)
     return some [result]
   s.each (← s.projection current) family output byPair send resolve only
 
+private abbrev Stack (N : Type) := List (Except (Nat × N) (List (N × N)))
+
+private abbrev Run (m : Type → Type) (N : Type) := N → (N → m Bool) → m Bool
+
+private def openFrame (N : Type) [MonadStateOf (Stack N) m] : m Unit :=
+  modifyThe (Stack N) (.ok [] :: ·)
+
+private def pushFrameRow [MonadStateOf (Stack N) m] (row : N × N) : m Unit :=
+  modifyThe (Stack N) fun
+    | .ok rows :: rest => .ok (row :: rows) :: rest
+    | stack => stack
+
+private def failFrame [MonadStateOf (Stack N) m] (tag : Nat) (v : N) : m Unit :=
+  modifyThe (Stack N) fun stack => .error (tag,v) :: stack.drop 1
+
+private def closeFrame (N : Type) [MonadStateOf (Stack N) m] : m (Option (Except (Nat × N) (List (N × N)))) := do
+  let top :: rest ← getThe (Stack N) | return none
+  set rest
+  return some top
+
+private def optFibre (s : Stdlib.Access m N σ) (fail : String → m Bool)
+    (node key : N) (amb : String) : m (Option (Option N)) := do
+  match ← s.fibre node key with
+  | [] => return some none
+  | [v] => return some (some v)
+  | _ => discard (fail amb); return none
+
+private def reqFibre (s : Stdlib.Access m N σ) (fail : String → m Bool)
+    (node key : N) (err : String) : m (Option N) := do
+  let [v] ← s.fibre node key | discard (fail err); return none
+  return some v
+
+private def emitEach (emit : N → m Bool) (vs : List N) : m Bool := do
+  for v in vs do
+    unless ← emit v do return false
+  return true
+
 /-- Follow a structural sequence of keys. The graph supplies the edge and
     payload fields and the projection that constructs a replacement payload.
     Reads seek down one spine. A write rebuilds just that spine. -/
@@ -191,39 +227,33 @@ private def focus (s : Stdlib.Access m N σ) (put : FNode → m N) (input config
     (output : Option N) (emit : Nat → N → m Bool) (fail : String → m Bool) : m Bool := do
   let key := fun i => put (fIndex i)
   let z ← key 0
-  let [root] ← s.fibre args z | return ← fail "missing or ambiguous root"
-  let [path] ← s.fibre args (← key 1) | return ← fail "missing or ambiguous path"
-  let [edge] ← s.fibre config (← key 4) | return ← fail "missing edge field"
-  let payload ← s.fibre config (← key 5)
-  if payload.length > 1 then return ← fail "ambiguous payload field"
+  let some root ← reqFibre s fail args z "missing or ambiguous root" | return false
+  let some path ← reqFibre s fail args (← key 1) "missing or ambiguous path" | return false
+  let some edge ← reqFibre s fail config (← key 4) "missing edge field" | return false
+  let some payloadOpt ← optFibre s fail config (← key 5) "ambiguous payload field" | return false
   let mut here := root
   let mut frames := []
   let mut index := z
   let mut cur ← s.openRows path none
   while let some (_,tail) ← s.next cur do
-    let [step] ← s.fibre path index | return ← fail "expected a dense path"
-    let links ← s.fibre here edge
-    if links.length > 1 then return ← fail "ambiguous edges"
-    let children := links.head?.getD z
-    let child ← s.fibre children step
-    if child.length > 1 then return ← fail "ambiguous child"
-    if child.isEmpty then
+    let some step ← reqFibre s fail path index "expected a dense path" | return false
+    let some linksOpt ← optFibre s fail here edge "ambiguous edges" | return false
+    let children := linksOpt.getD z
+    let some childOpt ← optFibre s fail children step "ambiguous child" | return false
+    if childOpt.isNone then
       if output.isSome then return true
-      if payload.isEmpty then return ← emit 1 input
+      if payloadOpt.isNone then return ← emit 1 input
     if output.isNone then frames := (children,step) :: (here,edge) :: frames
-    here := child.head?.getD z
+    here := childOpt.getD z
     index ← s.make [(z,index)]
     cur := tail
   if let some field := output then
-    let [payload] := payload | return ← emit 0 here
+    let some payload := payloadOpt | return ← emit 0 here
     if field != edge then
-      for v in ← s.fibre here field do
-        unless ← emit 0 v do return false
-      return true
+      return ← emitEach (emit 0) (← s.fibre here field)
     let mut stack := []
     repeat
-      for v in ← s.fibre here payload do
-        unless ← emit 0 v do return false
+      unless ← emitEach (emit 0) (← s.fibre here payload) do return false
       for children in ← s.fibre here edge do
         stack := (← s.openRows children none) :: stack
       repeat
@@ -237,7 +267,7 @@ private def focus (s : Stdlib.Access m N σ) (put : FNode → m N) (input config
     let kept := (← s.rows h).filter (fun p => p.2 != k)
     s.make (kept ++ vs.map (·,k))
   let (some rs,_) ← (← s.projection plan) (s.fibre input) [] | return ← emit 1 input
-  if let [field] := payload then
+  if let some field := payloadOpt then
     let replacement ← if rs.isEmpty then pure [] else do pure [← s.make rs]
     here ← replace here field replacement
   else
@@ -246,12 +276,8 @@ private def focus (s : Stdlib.Access m N σ) (put : FNode → m N) (input config
     let [next] := s.hit rs (← key 1) | return ← emit 1 input
     here := next
   for (parent,k) in frames do
-    here ← replace parent k (if !payload.isEmpty && here == z then [] else [here])
+    here ← replace parent k (if payloadOpt.isSome && here == z then [] else [here])
   emit 0 here
-
-private abbrev Stack (N : Type) := List (Except (Nat × N) (List (N × N)))
-
-private abbrev Run (m : Type → Type) (N : Type) := N → (N → m Bool) → m Bool
 
 -- A suspended row pairs a continuation with an application. The routing
 -- program produces new suspended rows; it may suppress, fan out or redirect.
@@ -272,53 +298,48 @@ private def bindStream [MonadStateOf (Stack N) m] (s : Stdlib.Access m N σ) (pu
     (run : Run m N) (emit : Nat → N → m Bool) (fail : String → m Bool) (plan args : N) : m Bool := do
   let z ← put fZero
   let u ← put fOne
-  let [route] ← s.fibre plan z | return ← fail "missing continuation program"
-  let [wait] ← s.fibre args z | return ← fail "missing suspended application"
+  let some route ← reqFibre s fail plan z "missing continuation program" | return false
+  let some wait ← reqFibre s fail args z "missing suspended application" | return false
   let some (next,request) ← s.singleton? wait | return ← fail "invalid suspended application"
   let sym := symbol s put
   let scope ← sym "scope"
   let term ← sym "term"
   let push := forward s run fail route z (← sym "answer") scope term (← sym "payload") next
-  let previous ← s.fibre args u
-  if previous.isEmpty then
+  let some priorOpt ← optFibre s fail args u "ambiguous prior relation" | return false
+  let some prior := priorOpt | do
     if (← s.fibre args (← put (fIndex 2))).isEmpty then
       return ← run request fun proof => push proof proof fun v _ => emit 0 v
     let after ← sym "after"
     let witness ← sym "witness"
     return ← run request fun proof => push proof proof fun v w => do
       emit 0 (← s.make [(v,after),(w,witness)])
-  let [prior] := previous | return ← fail "ambiguous prior relation"
-  let [reuse] ← s.fibre plan u | return ← fail "missing reuse program"
-  let [withdraw] ← s.fibre plan (← put (fIndex 2)) | return ← fail "missing withdrawal program"
+  let some reuse ← reqFibre s fail plan u "missing reuse program" | return false
+  let some withdraw ← reqFibre s fail plan (← put (fIndex 2)) "missing withdrawal program" | return false
   let after ← sym "after"
   let witness ← sym "witness"
-  let openFrame := modifyThe (Stack N) (.ok [] :: ·)
-  let add := fun row => modifyThe (Stack N) fun
-    | .ok rs :: rest => .ok (row :: rs) :: rest
-    | other => other
   let finish : m (List (N × N)) := do
-    let .ok rs :: rest ← getThe (Stack N) | return []
-    set rest
-    return rs
-  openFrame
+    match ← closeFrame N with
+    | some (.ok rs) => return rs
+    | _ => return []
+  openFrame N
   let more ← run request fun proof => do
     let .ok seen :: _ ← getThe (Stack N) | return ← fail "missing proof frame"
     if seen.any (·.2 == proof) then return true
     let lookup ← s.make [(prior,scope),(proof,term)]
-    openFrame
-    let keep ← run (← s.make [(lookup,reuse)]) fun saved => do add (saved,proof); return true
+    openFrame N
+    let keep ← run (← s.make [(lookup,reuse)]) fun saved => do pushFrameRow (saved,proof); return true
     let saved ← finish
     unless keep do return false
     match saved with
-    | [row] => add row
+    | [row] => pushFrameRow row
     | [] =>
-      openFrame
+      openFrame N
       let ok ← push proof proof fun v w => do
-        add (v,w)
+        pushFrameRow (v,w)
         emit 0 (← s.make [(v,after),(w,witness)])
       let outputs ← finish
       unless ok do return false
-      add (← s.make outputs,proof)
+      pushFrameRow (← s.make outputs,proof)
     | _ => return ← fail "ambiguous proof reuse"
     return true
   let rows ← finish
@@ -328,6 +349,11 @@ private def bindStream [MonadStateOf (Stack N) m] (s : Stdlib.Access m N σ) (pu
     let changes ← s.make [(prior,← sym "before"),(current,after)]
     unless ← run (← s.make [(changes,withdraw)]) (emit 0) do return false
   emit 0 (← s.make [(current,← sym "answers")])
+
+private inductive RowMode where
+  | direct
+  | swap
+  | witnessed
 
 
 /-- An application pairs the argument with a callable graph. The graph
@@ -341,11 +367,8 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
   let some (config,cap) ← s.singleton? program | return ← fail "expected a callable node"
   let key := fun i => put (fIndex i)
   let fieldOf := fun node (i : Nat) => do s.fibre node (← key i)
-  let oneOf? := fun node (i : Nat) (amb : String) => do
-    match ← fieldOf node i with
-    | [] => return some none
-    | [v] => return some (some v)
-    | _ => discard (fail amb); return none
+  let oneOf? := fun node (i : Nat) (amb : String) => do optFibre s fail node (← key i) amb
+  let reqOf? := fun node (i : Nat) (err : String) => do reqFibre s fail node (← key i) err
   -- Compose ordinary callables, forwarding unanswered requests unchanged.
   for required in ← fieldOf config 7 do
     for (field,guard) in ← s.rows required do
@@ -373,25 +396,23 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
       if tag == 0 then
         -- A continuation can capture a projection of its caller's input.
         let mut argument := value
-        for layout in ← s.fibre config (← key 8) do
+        for layout in ← fieldOf config 8 do
           let (some captured,_) ← (← s.projection layout) (s.fibre input) [] | return true
           argument ← s.make (captured ++ (← s.rows argument))
         return ← tail argument callee
     if valueOnly && tag == 0 then
-      let [v] ← s.fibre value (← key 0) | return ← fail "expected a witness"
+      let [v] ← fieldOf value 0 | return ← fail "expected a witness"
       return ← answer v
     emit tag value
+  -- Core primitive 1: 5-rule kernel search (with optional grant-scope fallback)
+  -- and contextual unique binding resolution.
   let evaluate := fun (plan args : N) (_ : Option N) => do
-    let field := fun (i : Nat) => do s.fibre args (← key i)
-    let [env] ← field 0 | return ← fail "missing or ambiguous scope"
-    let [term] ← field 1 | return ← fail "missing or ambiguous term"
-    let mut evaluator := plan
-    match ← field 2 with
-    | [] => pure ()
-    | [custom] => evaluator := custom
-    | _ => return ← fail "ambiguous evaluator"
+    let some env ← reqOf? args 0 "missing or ambiguous scope" | return false
+    let some term ← reqOf? args 1 "missing or ambiguous term" | return false
+    let some customOpt ← oneOf? args 2 "ambiguous evaluator" | return false
+    let evaluator := customOpt.getD plan
     let mut scope := env
-    for extra in ← field 4 do scope ← s.make ((← s.rows scope) ++ (← s.rows extra))
+    for extra in ← fieldOf args 4 do scope ← s.make ((← s.rows scope) ++ (← s.rows extra))
     -- Only an empty local search may ask for grants. A stopped consumer
     -- must also stop the enclosing scan, even after earlier answers.
     let run := fun e (output : Trace N → m Bool) => s.search (β := Option Bool) put evaluator e term
@@ -403,42 +424,91 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
       -- Only omit encoding an unobserved proof at the terminal consumer.
       if valueOnly && next.isEmpty then return ← answer w.1
       emit 0 (← witness s put w)) then return keepGoing
-    let [grants] ← field 3 | return true
+    let [grants] ← fieldOf args 3 | return true
     unless ← emit 1 request do return false
     return ← s.scan (← s.openRows grants none) (fun (_,graph,slot) next => do
       let result ← run graph fun w => do emit 2 (← record s put [slot,← witness s put w])
       if result == some false then return false
       next ()) (fun _ => pure true)
-  let image := fun (plan args : N) (output : Option N) => do
-    -- A requested fibre can override the projection, which then supplies
-    -- the default only when that key has no explicit entries.
-    for lens in ← s.fibre config (← key 4) do
-      let some (source,selector) ← s.singleton? lens | return ← fail "expected a lookup"
-      let [scope] ← s.fibre args source | return ← emit 1 input
-      let fixed ← s.fibre config (← key 5)
-      let [term] ← (if fixed.isEmpty then s.fibre args selector else pure fixed) | return ← emit 1 input
-      let mut found := false
-      let mut cur ← s.openRows scope (some term)
-      while let some ((_,v,_),tail) ← s.next cur do
-        found := true
-        unless ← emit 0 v do return false
+  let bindFrame := fun (_ args : N) (output : Option N) => do
+    let some env ← reqOf? args 0 "missing context" | return false
+    let some refs ← reqOf? args 1 "missing references" | return false
+    let some bound ← s.bindings (← key 0) env refs | return true
+    match output with
+    | none => emit 0 bound
+    | some k => emit 0 (← s.make [(bound,k)])
+  -- Core primitive 2: single-relation row/fibre projection (direct image,
+  -- converse swap/lookup, and lazy witnessed row observation).
+  let projectRows := fun (mode : RowMode) (plan args : N) (output : Option N) => do
+    match mode with
+    | .direct =>
+      -- A requested fibre can override the projection, which then supplies
+      -- the default only when that key has no explicit entries.
+      for lens in ← fieldOf config 4 do
+        let some (source,selector) ← s.singleton? lens | return ← fail "expected a lookup"
+        let [scope] ← s.fibre args source | return ← emit 1 input
+        let fixed ← fieldOf config 5
+        let [term] ← (if fixed.isEmpty then s.fibre args selector else pure fixed) | return ← emit 1 input
+        let mut found := false
+        let mut cur ← s.openRows scope (some term)
+        while let some ((_,v,_),tail) ← s.next cur do
+          found := true
+          unless ← emit 0 v do return false
+          cur := tail
+        if found then return true
+      let (some rs,_) ← (← s.projection plan) (s.fibre args) [] | return ← emit 1 args
+      let some k := output | return ← emit 0 (← s.make rs)
+      emitEach (emit 0) (s.hit rs k).eraseDups
+    | .swap =>
+      -- A converse lookup can stop at the first demanded answer, without
+      -- constructing the inverse relation or opening either child.
+      match output with
+      | none => emit 0 (← s.make ((← s.rows args).map Prod.swap))
+      | some k =>
+        s.scan (← s.openRows args none) (fun (_,v,r) next => do
+          if v == k then
+            unless ← emit 0 r do return false
+          next ()) (fun _ => pure true)
+    | .witnessed =>
+      let mut source := args
+      if let some field := output then
+        let some childOpt ← optFibre s fail args field "ambiguous relation" | return false
+        let some child := childOpt | return true
+        source := child
+      let project ← s.projection plan
+      let z ← key 0
+      let u ← key 1
+      let two ← key 2
+      let boundary ← put scopeKey
+      let single := !(← fieldOf config 11).isEmpty
+      let mut cur ← s.openRows source none
+      let mut pos := z
+      let mut cache := []
+      while let some ((i,v,k),tail) ← s.next cur do
+        if single then
+          if (← s.next tail).isSome then return true
+        -- Construct the proof only when a guard or projection observes it.
+        let column := fun col => do
+          if col == two then
+            let hit := rowHit [] source k i (← s.slot? z boundary k)
+            return [← witness s put (v,[hit]) (fun _ => pure pos)]
+          return s.hit [(k,z),(v,u)] col
+        let (rows,loaded) ← project column cache
+        cache := loaded
+        if let some rs := rows then
+          unless ← emit 0 (← s.make rs) do return false
+        if single then return true
+        pos ← s.make [(z,pos)]
         cur := tail
-      if found then return true
-    let (some rs,_) ← (← s.projection plan) (s.fibre args) [] | return ← emit 1 args
-    let some k := output | return ← emit 0 (← s.make rs)
-    for v in (s.hit rs k).eraseDups do
-      unless ← emit 0 v do return false
-    return true
+      return true
   let layout := fun spec => pageLayout? s key spec
-  -- Scan an indexed record in position order, independent of physical key
-  -- order. A projection carries arbitrary columns to the next step. Column
-  -- zero supplies the item, one marks the last position, two emits a value.
+  -- Core primitive 3: positional/paged sequence fold, chain walk, and spine focus.
   let scan := fun (plan args : N) (source : Option N) => do
     let z ← key 0
     let last ← key 1
     let out ← key 2
-    let [constants] ← s.fibre config (← key 4) | return ← fail "missing scan constants"
-    let [finish] ← s.fibre config (← key 5) | return ← fail "missing final projection"
+    let some constants ← reqOf? config 4 "missing scan constants" | return false
+    let some finish ← reqOf? config 5 "missing final projection" | return false
     let fixed ← s.rows constants
     let step ← s.projection plan
     let mut seq := args
@@ -447,25 +517,23 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
       let [items] ← s.fibre args k | return ← emit 1 input
       seq := items
       state := (← s.rows args).filter (·.2 != k)
-    -- A scan may yield its outputs to its continuation in index order.
-    let specs ← s.fibre config (← key 9)
+    let some specOpt ← oneOf? config 9 "ambiguous scan layout" | return false
     let mut pages := none
-    unless specs.isEmpty do
-      let [spec] := specs | return ← fail "ambiguous scan layout"
+    if let some spec := specOpt then
       let some t ← layout spec | return ← fail "invalid scan layout"
       pages := some t
     -- An input relation can supply a column by looking up the current item.
     let mut joins := []
-    for fields in ← s.fibre config (← key 10) do
+    for fields in ← fieldOf config 10 do
       for (field,column) in ← s.rows fields do
         let [table] := s.hit state field | return ← emit 1 input
         joins := (table,column) :: joins
-    let positions ← s.fibre config (← key 11)
+    let positions ← fieldOf config 11
     let mut position := z
     let streaming := pages.isSome
     let mut values := (s.hit state out).reverse
     if streaming then
-      for v in values.reverse do unless ← emit 0 v do return false
+      unless ← emitEach (emit 0) values.reverse do return false
     let mut cache := []
     let mut pending := [(seq,none)]
     repeat
@@ -513,54 +581,19 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
     | _ => return ← emit 1 input
     if streaming then return true
     let result ← record s put values.reverse
-    match ← s.fibre config (← key 6) with
-    | [] => emit 0 result
-    | [k] => emit 0 (← s.make ((result,k) :: final.filter (·.2 != out)))
-    | _ => fail "ambiguous result field"
-  -- A converse lookup can stop at the first demanded answer, without
-  -- constructing the inverse relation or opening either child.
-  let converse := fun (_ args : N) (output : Option N) => do
-    match output with
-    | none => emit 0 (← s.make ((← s.rows args).map Prod.swap))
-    | some k =>
-      s.scan (← s.openRows args none) (fun (_,v,r) next => do
-        if v == k then
-          unless ← emit 0 r do return false
-        next ()) (fun _ => pure true)
-  -- The graph selects the relation and projects each witnessed row.
-  let observe := fun (plan args : N) (output : Option N) => do
-    let mut source := args
-    if let some field := output then
-      match ← s.fibre args field with
-      | [] => return true
-      | [child] => source := child
-      | _ => return ← fail "ambiguous relation"
-    let project ← s.projection plan
-    let z ← key 0
-    let u ← key 1
-    let two ← key 2
-    let boundary ← put scopeKey
-    let single := !(← s.fibre config (← key 11)).isEmpty
-    let mut cur ← s.openRows source none
-    let mut pos := z
-    let mut cache := []
-    while let some ((i,v,k),tail) ← s.next cur do
-      if single then
-        if (← s.next tail).isSome then return true
-      -- Construct the proof only when a guard or projection observes it.
-      let column := fun col => do
-        if col == two then
-          let hit := rowHit [] source k i (← s.slot? z boundary k)
-          return [← witness s put (v,[hit]) (fun _ => pure pos)]
-        return s.hit [(k,z),(v,u)] col
-      let (rows,loaded) ← project column cache
-      cache := loaded
-      if let some rs := rows then
-        unless ← emit 0 (← s.make rs) do return false
-      if single then return true
-      pos ← s.make [(z,pos)]
-      cur := tail
-    return true
+    let some resKeyOpt ← oneOf? config 6 "ambiguous result field" | return false
+    match resKeyOpt with
+    | none => emit 0 result
+    | some k => emit 0 (← s.make ((result,k) :: final.filter (·.2 != out)))
+  let walk := fun (plan args : N) (output : Option N) => do
+    let some tip ← reqOf? args 0 "missing or ambiguous origin" | return false
+    let some base ← reqOf? args 1 "missing or ambiguous target" | return false
+    let result ← s.walk (← s.projection plan) tip base (output.map (·,emit 0))
+    if output.isSome then
+      let some more := result | return ← fail "Disconnected context history"
+      return more
+    emit 0 (← put (if result.isSome then fOne else fZero))
+  -- Core primitive 4: grouped relational algebra (streaming, materialized, pair-grouped).
   let each := fun (collect byPair : Bool) (plan args : N) (output : Option N) => do
     let some k := output | return ← fail "missing output key"
     let mut family ← s.rows args
@@ -570,29 +603,24 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
     -- found no match. It can also select a relation and restrict its keys.
     let mut unmatched := none
     if !collect then
-      if let [projection] ← s.fibre config (← key 6) then
+      if let [projection] ← fieldOf config 6 then
         unmatched := some (← s.projection projection)
-      if let [field] ← s.fibre config (← key 5) then
+      if let [field] ← fieldOf config 5 then
         let mut sources := []
         for (source,col) in family do
-          match ← s.fibre source field with
-          | [] => pure ()
-          | [child] => sources := (child,col) :: sources
-          | _ => return ← fail "ambiguous relation"
+          let some childOpt ← optFibre s fail source field "ambiguous relation" | return false
+          if let some child := childOpt then sources := (child,col) :: sources
         family := sources
-      if let [selector] ← s.fibre config (← key 4) then
-        match ← s.fibre input selector with
-        | [] => pure ()
-        | [keys] => only := some keys
-        | _ => return ← fail "ambiguous selection"
-    else if let [spec] ← s.fibre config (← key 4) then
-      let param := fun (i : Nat) => do s.fibre spec (← key i)
-      let [selector] ← param 0 | return ← fail "missing scope selector"
-      let [mode] ← param 1 | return ← fail "missing initial mode"
-      let [fields] ← param 2 | return ← fail "missing field selector"
-      let [fallback] ← param 3 | return ← fail "missing default selector"
-      let [rule] ← param 4 | return ← fail "missing rule selector"
-      let env ← param 5
+      if let [selector] ← fieldOf config 4 then
+        let some keysOpt ← optFibre s fail input selector "ambiguous selection" | return false
+        only := keysOpt
+    else if let [spec] ← fieldOf config 4 then
+      let some selector ← reqOf? spec 0 "missing scope selector" | return false
+      let some mode ← reqOf? spec 1 "missing initial mode" | return false
+      let some fields ← reqOf? spec 2 "missing field selector" | return false
+      let some fallback ← reqOf? spec 3 "missing default selector" | return false
+      let some rule ← reqOf? spec 4 "missing rule selector" | return false
+      let env ← fieldOf spec 5
       let [scope] ← (if env.isEmpty then s.fibre input selector else pure env)
         | return ← fail "missing or ambiguous policy"
       policy := some (scope,mode,fields,fallback,rule)
@@ -609,49 +637,34 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
     | .streamed more => return more
     | .built result => emit 0 result
     | .missing keys => do emit 1 (← record s put keys)
-  let walk := fun (plan args : N) (output : Option N) => do
-    let [tip] ← s.fibre args (← key 0) | return ← fail "missing or ambiguous origin"
-    let [base] ← s.fibre args (← key 1) | return ← fail "missing or ambiguous target"
-    let result ← s.walk (← s.projection plan) tip base (output.map (·,emit 0))
-    if output.isSome then
-      let some more := result | return ← fail "Disconnected context history"
-      return more
-    emit 0 (← put (if result.isSome then fOne else fZero))
-  -- Bound requires uniqueness. A successful hit alone cannot establish it.
-  let bindFrame := fun (_ args : N) (output : Option N) => do
-    let [env] ← s.fibre args (← key 0) | return ← fail "missing context"
-    let [refs] ← s.fibre args (← key 1) | return ← fail "missing references"
-    let some bound ← s.bindings (← key 0) env refs | return true
-    let some k := output | return ← emit 0 bound
-    emit 0 (← s.make [(bound,k)])
-  -- A row of callables contributes the Cartesian product of their answers.
-  -- Only explicit collection materializes answers. Other calls still stream.
+  -- Core primitive 5: higher-order application, collection, and dependent bind streaming.
+  let subRun : Run m N := fun req send =>
+    dispatchCore s put req (fun tag v => do
+      if tag == 0 then return ← send v
+      discard <| emit tag v
+      return false) fail external
   let collect := fun (plan args : N) (literal : Option N) => do
     if let some h := literal then return ← emit 0 h
-    let push := fun row => modifyThe (Stack N) fun
-      | .ok rows :: rest => .ok (row :: rows) :: rest
-      | stack => stack
     let eachAnswer := fun fn (yield : N → m Bool) => do
       dispatchCore s put (← s.make [(args,fn)]) (fun tag v => do
         if tag == 0 then return ← yield v
-        modifyThe (Stack N) fun stack => .error (tag,v) :: stack.drop 1
+        failFrame tag v
         return false) fail external
-    modifyThe (Stack N) (.ok [] :: ·)
+    openFrame N
     -- Indexed collection preserves order and repeated answers.
-    let specs ← s.fibre config (← key 9)
+    let specs ← fieldOf config 9
     if !specs.isEmpty then
-      discard <| eachAnswer plan fun v => do push (v,plan); return true
+      discard <| eachAnswer plan fun v => do pushFrameRow (v,plan); return true
     else
       let mut cur ← s.openRows plan none
       while let some ((_,left,right),tail) ← s.next cur do
         let more ← eachAnswer right fun k =>
           eachAnswer left fun v => do
-            push (v,k)
+            pushFrameRow (v,k)
             return true
         unless more do break
         cur := tail
-    let result :: rest ← getThe (Stack N) | return ← fail "missing collection"
-    set rest
+    let some result ← closeFrame N | return ← fail "missing collection"
     match result with
     | .error (tag,v) => emit tag v
     | .ok rows =>
@@ -659,27 +672,33 @@ private partial def dispatchCore [MonadStateOf (Stack N) m] (s : Stdlib.Access m
       let [spec] := specs | return ← fail "ambiguous collection layout"
       let some t ← layout spec | return ← fail "invalid collection layout"
       emit 0 (← t.pack s.make key (fun xs => record s put xs.toList) (rows.reverse.map Prod.fst).toArray)
+  -- Capability ABI table (kept address-compatible with stdlib.rows),
+  -- dispatching onto the five orthogonal primitives above.
   let handlers : Bindings (N → N → Option N → m Bool) := [
-    (scopeNode (scopeNode (scopeNode (scopeNode fOne))),fun p a _ => do
-      let run : Run m N := fun req send =>
-        dispatchCore s put req (fun tag v => do
-          if tag == 0 then return ← send v
-          discard <| emit tag v
-          return false) fail external
-      bindStream s put run emit fail p a),
-    -- Evaluate an application produced by another graph program.
+    -- 1. Kernel 5-rule search & unique contextual binding
+    (scopeKey,evaluate),
+    (scopeNode (scopeNode (scopeNode fOne)),bindFrame),
+    -- 2. Single-relation row/fibre projection (direct image, converse, witnessed observe)
+    (fZero,projectRows .direct),
+    (scopeNode fZero,projectRows .swap),
+    (scopeNode (scopeNode fZero),projectRows .witnessed),
+    -- 3. Positional/paged sequence fold, chain walk, and spine focus
+    (scopeNode (scopeNode scopeKey),scan),
+    (scopeNode scopeKey,walk),
+    (scopeNode (scopeNode (scopeNode fZero)),fun p a o => focus s put input config p a o emit fail),
+    -- 4. Grouped relational algebra
+    (fOne,each false false),
+    (scopeNode fOne,each true false),
+    (scopeNode (scopeNode fOne),each true true),
+    -- 5. Higher-order application, collection, and dependent continuation streaming
     (scopeNode (scopeNode (scopeNode (scopeNode fZero))),fun _ args _ => do
       if next.isEmpty && first.isSome then
         let some (arg,fn) ← s.singleton? args | return ← fail "expected one application"
         return ← tail arg fn
       dispatchCore s put args emit fail external),
     (scopeNode (scopeNode (scopeNode scopeKey)),collect),
-    (scopeNode (scopeNode scopeKey),scan),
-    (scopeNode (scopeNode (scopeNode fOne)),bindFrame),
-    (scopeKey,evaluate), (fZero,image), (fOne,each false false),
-    (scopeNode scopeKey,walk), (scopeNode fOne,each true false), (scopeNode fZero,converse),
-    (scopeNode (scopeNode fZero),observe), (scopeNode (scopeNode fOne),each true true),
-    (scopeNode (scopeNode (scopeNode fZero)),fun p a o => focus s put input config p a o emit fail)]
+    (scopeNode (scopeNode (scopeNode (scopeNode fOne))),fun p a _ =>
+      bindStream s put subRun emit fail p a)]
   let [plan] ← fieldOf config 0 | return ← fail "missing or ambiguous plan"
   let mut args := input
   let some layoutOpt ← oneOf? config 1 "ambiguous input layout" | return false
@@ -862,6 +881,16 @@ private def storage (request : String) (send : String → Host Bool) : Host Unit
       items := items.push v
       pos ← remote.make [(zero,pos)]
     return items
+  let decodePaged := fun {β} (h : String) (spec : List String)
+      (orderedFn : List (String × String) → Host (Array β))
+      (decode : ByteArray → Array β → Host ByteArray) => do
+    let bytes ← match spec with
+      | [] => do decode ByteArray.empty (← orderedFn (← remote.rows h))
+      | [layout] => do
+        let some t ← pageLayout? remote index layout | return ← failed "invalid page layout"
+        t.foldPages remote index orderedFn failed h ByteArray.empty decode
+      | _ => failed "invalid byte request"
+    discard (send (hex bytes))
   match parts with
   | ["number",kind,h,rhs] =>
     unless kind == "nat" || kind == "int" do failed "invalid numeric type"
@@ -875,7 +904,7 @@ private def storage (request : String) (send : String → Host Bool) : Host Unit
   | "structuralBytes" :: h :: spec =>
     let zero ← index 0
     let one ← index 1
-    let decode := fun (out : ByteArray) (items : Array String) => do
+    decodePaged h spec ordered fun out items => do
       let mut bytes := out
       for item in items do
         let bits ← ordered (← remote.rows item)
@@ -886,29 +915,15 @@ private def storage (request : String) (send : String → Host Bool) : Host Unit
           byte := 2*byte + if bit == one then 1 else 0
         bytes := bytes.push byte
       return bytes
-    let bytes ← match spec with
-      | [] => do decode ByteArray.empty (← ordered (← remote.rows h))
-      | [layout] => do
-        let some t ← pageLayout? remote index layout | return ← failed "invalid page layout"
-        t.foldPages remote index ordered failed h ByteArray.empty decode
-      | _ => failed "invalid byte request"
-    discard (send (hex bytes))
   | "octets" :: h :: spec =>
-    let decode := fun (out : ByteArray) (items : Array Nat) => do
-      let dict ← letters 8
-      let some bytes := dict.octets? items | return ← failed "expected a byte record"
-      return out ++ bytes
     let positions := fun (rows : List (String × String)) => do
       let pairs ← rows.mapM fun (v,k) => do return (← address v,← address k)
       let some items := (← letters (max 8 pairs.length)).ordered? pairs | return ← failed "invalid byte positions"
       return items
-    let bytes ← match spec with
-      | [] => do decode ByteArray.empty (← positions (← remote.rows h))
-      | [layout] => do
-        let some t ← pageLayout? remote index layout | return ← failed "invalid page layout"
-        t.foldPages remote index positions failed h ByteArray.empty decode
-      | _ => failed "invalid byte request"
-    discard (send (hex bytes))
+    decodePaged h spec positions fun out items => do
+      let dict ← letters 8
+      let some bytes := dict.octets? items | return ← failed "expected a byte record"
+      return out ++ bytes
   | ["pgInit"] => sql Store.Postgres.init
   | ["pgSize",h] => sql (Store.Postgres.size (← address h) owner)
   | ["pgRead",h,i] => sql (Store.Postgres.read (← address h) (← sizeOfField i) owner)

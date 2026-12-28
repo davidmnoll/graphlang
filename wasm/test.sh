@@ -623,10 +623,31 @@ try {
     # A different relevant premise gives a different request, with no hits.
     assert single('publish',source,context,named(scope=z,term=z,other=root))=='+'
     fresh=schedule_once(z,denied_job)
-    _,finished=watch('done',last)
+    fresh_tip,finished=watch('done',last)
     assert single('resolve',finished,'done')==z
     assert run('lookup',finished,symbol('reuse'))==[]
     assert single('publish',schedule,fresh,z)=='+'
+    # Early call-stack grant revocation in native cron emits a proof-carrying
+    # grant_revoked error node on port "error" and routes it to the error listener.
+    rev_grant=symbol('grant-native-pay')
+    rev_at=symbol('2026-12-28T10:00:00Z')
+    rev_record=named(revokedAt=rev_at,revokedBy=alice,revocationProof=u)
+    assert single('publish',named(revoked=rev_grant),'-',rev_record)=='+'
+    rev_cont=named(grants=make((rev_grant,z)),error=make((z,converse)))
+    rev_plan=schedule_once(rev_cont,z)
+    rev_done,_=watch('done',fresh_tip)
+    assert single('publish',schedule,rev_plan,z)=='+'
+    rev_child=result('state',result('parents',rev_done))
+    rev_err_state=result('state',result('parents',result('parents',rev_done)))
+    assert single('resolve',rev_err_state,'cron')==symbol('error')
+    err_node=single('resolve',rev_err_state,'error')
+    assert single('resolve',err_node,'kind')==symbol('grant_revoked')
+    assert single('resolve',err_node,'grant')==rev_grant
+    assert single('resolve',err_node,'revokedAt')==rev_at
+    assert single('resolve',err_node,'revokedBy')==alice
+    assert single('resolve',err_node,'revocationProof')==u
+    assert rows(rows(single('resolve',rev_child,'process'))[0][0])==[(z,make((err_node,converse)))]
+    print('Passed native cron early grant_revoked error node and error-port routing',flush=True)
     print('Passed conditional proof reuse and single-spend listener delivery',flush=True)
     print('Passed in-process graph scheduling, concurrent claims, restart and proof logs',flush=True)
     # Two valid withdrawals from one snapshot. Only publication serializes them.
