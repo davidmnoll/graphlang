@@ -1067,7 +1067,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       }
       if (!valid) derived.get(argument).delete(fn)
       else {
-        const proofs = prior.prefix?.deref()
+        const proofs = Array.isArray(prior.prefix) ? prior.prefix : prior.prefix?.deref()
         if (one) {
           if (proofs?.length) { yield proofs[0]; return }
           if (prior.exhausted) return
@@ -1100,7 +1100,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       let pending = firstAnswers.get(request)
       if (!pending) {
         pending = firstOf(answers('first '+request,scratch,options,valueOnly)).then(answer=>{
-          remember(answer,answer!==undefined ? new WeakRef([answer]) : undefined,answer===undefined,true)
+          remember(answer,answer!==undefined ? [answer] : undefined,answer===undefined,true)
           return answer
         }).finally(()=>firstAnswers.delete(request))
         firstAnswers.set(request,pending)
@@ -1115,19 +1115,23 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     if (cachedPrefix) {
       for (const proof of cachedPrefix) { yield proof; skip++ }
     }
-    // No read-ahead. GC can abandon the memo during an unbounded stream.
+    // No read-ahead. Large unbounded in-progress streams use a WeakRef so GC
+    // can reclaim them; completed finite streams stay cached with the WeakMap entry.
     const prefixArr = cachedPrefix ? [...cachedPrefix] : []
-    const prefixRef = fn ? new WeakRef(prefixArr) : undefined
+    let prefixRef = fn ? prefixArr : undefined
     let index = 0
     for await (const proof of answers(request,scratch,options,valueOnly)) {
       if (index++ < skip) continue
       if (prefixRef && scratch.dependencies) {
-        prefixRef.deref()?.push(proof)
+        const arr = Array.isArray(prefixRef) ? prefixRef : prefixRef.deref()
+        arr?.push(proof)
+        if (Array.isArray(prefixRef) && prefixRef.length > 64) prefixRef = new WeakRef(prefixRef)
         remember(prefixArr[0],prefixRef,false,true)
       }
       yield proof
     }
-    if (prefixRef?.deref()) remember(prefixArr[0],prefixRef,true,true)
+    const finalArr = Array.isArray(prefixRef) ? prefixRef : prefixRef?.deref()
+    if (finalArr) remember(finalArr[0],finalArr,true,true)
   }
   async function* answers(request,scratch,options,valueOnly,retain=true) {
     for await (const event of exchange(valueOnly ? 'value '+request : request,{...options,scratch},!valueOnly)) {
@@ -1655,10 +1659,10 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       }
     }
     if (proofVersions && !baseline) {
-      const addedRows = [], removedRows = []
+      const added = [], removed = [], addedRows = [], removedRows = []
       for (const {value,old,witness} of deltas) {
-        if (value) addedRows.push(await pair(value,witness))
-        else if (old) removedRows.push(await pair(old,witness))
+        if (value) { added.push({value,witness}); addedRows.push(await pair(value,witness)) }
+        else if (old) { removed.push({value:old,witness}); removedRows.push(await pair(old,witness)) }
       }
       const diff = await named({
         before:priorVersion,
@@ -1669,6 +1673,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       })
       const proof = await record(...proofVersions)
       const observation = await pair(diff,proof)
+      options.onObservation?.({row:observation,diff,proof,added,removed,versions:proofVersions,before:priorVersion,after:version ?? empty})
       for (const {value,old,witness} of deltas) {
         if (await deliver(value,old,{witness,version,diff,proof,observation})===false) {
           sub.active = false
@@ -1685,79 +1690,46 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     }
     sub.cursor = cursor
   }
-  // Compute a single (StateDiff, EventLog) = (Δ, L) graph row between `since`
-  // (or a saved checkpoint) and the current tip. Left side is the net state
-  // diff Δ (type/summary); right side is the causal version log L (proof).
+  // Single-shot (StateDiff, EventLog) = (Δ, L) query routed directly through
+  // `depend(..., {live:false, coalesce:true})` so there is only one observation path.
   async function observeDelta(term,options={}) {
-    term = handle(term)
-    const policy = await observations(options)
-    const program = await lookup(policy,'instantiate')
-    const next = await continuation(await lookup(policy,'value'),options.continuation)
-    const context = options.context ?? await frame({local:empty})
-    const plan = await named({term,context,policy,program,continuation:next,pattern:options.pattern,
-      type:options.type,stream:await lookup(policy,'stream'),subscription:await lookup(policy,'subscription')})
-    const tip = (await contextTip()) ?? empty
-    let branch, savedCursor, start = options.since ?? empty, beforeAnswers = empty
-    if (options.checkpoint !== undefined) {
-      await symbol(options.checkpoint)
-      branch = 'graphlang.subscription.'+options.checkpoint
-      savedCursor = await store.head(branch)
-      if (savedCursor) {
-        if (await lookup(savedCursor,'plan')!==plan) throw Error('Subscription plan changed')
-        start = await lookup(savedCursor,'version')
-        beforeAnswers = await lookup(savedCursor,'answers')
-      }
+    let summary
+    await depend(term,()=>{},{...options,live:false,since:options.since ?? empty,coalesce:true,onObservation:obs=>{summary=obs}})
+    return summary
+  }
+  // Seed built-in FIFO overflow policies as ordinary Graphlang callable nodes
+  // so enqueue evaluates the graph policy directly with zero host policy branches.
+  let builtInBufferPolicies
+  async function bufferPolicies() {
+    if (builtInBufferPolicies) return builtInBufferPolicies
+    const tmpl = await lookup(stdlib,'template')
+    const lit = async value=>invoke('literal',{value},{scope:tmpl})
+    const symEvict = await symbol('evict'), symDropNewest = await symbol('dropNewest'), symBackpressure = await symbol('backpressure')
+    const i0 = await index(0), i1 = await index(1), i3 = await index(3)
+    const rLookup = await lookup(stdlib,'lookup'), rVal = await lookup(stdlib,'value')
+    const [[cfg,cap]] = await Array.fromAsync(store.rows(rLookup))
+    const cfgRows = await Array.fromAsync(store.rows(cfg))
+    const dropNonKeyframe = await store.make([[await store.make([...cfgRows.filter(([,k])=>k!==i3),[rVal,i3]]),cap]])
+    builtInBufferPolicies = {
+      symEvict,symDropNewest,symBackpressure,i0,i1,
+      dropOldest:await lit(await named({action:symEvict,index:i0})),
+      dropNewest:await lit(await named({action:symDropNewest})),
+      backpressure:await lit(await named({action:symBackpressure})),
+      dropNonKeyframe
     }
-    if (!savedCursor && start !== empty) {
-      const subStream = await lookup(plan,'subscription')
-      const baseInput = {plan,scope:await stateOf(start),context,before:empty,baseline:empty}
-      for await (const ev of evaluate(subStream,baseInput,{signal:options.signal})) {
-        const a = await bindingIn(ev,'answers')
-        if (a) beforeAnswers = a
-      }
-    }
-    const versions = []
-    if (start !== tip) {
-      await query('history',{tip,base:start},v=>{ versions.push(v); return true },{scope:policy,signal:options.signal})
-    }
-    const subStream = await lookup(plan,'subscription')
-    const diffInput = {plan,scope:tip===empty ? empty : await stateOf(tip),context,before:beforeAnswers,
-      effects:options.handlers ? empty : undefined}
-    const added = [], removed = [], addedRows = [], removedRows = []
-    let afterAnswers = beforeAnswers
-    for await (const ev of evaluate(subStream,diffInput,options)) {
-      const a = await bindingIn(ev,'answers')
-      if (a) { afterAnswers = a; continue }
-      const value = await bindingIn(ev,'after')
-      const old = value ? undefined : await lookup(ev,'before')
-      const witness = await lookup(ev,'witness')
-      if (value) { added.push({value,witness}); addedRows.push(await pair(value,witness)) }
-      else if (old) { removed.push({value:old,witness}); removedRows.push(await pair(old,witness)) }
-    }
-    const diff = await named({
-      before:start,
-      after:tip,
-      added:await record(...addedRows),
-      removed:await record(...removedRows),
-      answers:afterAnswers
-    })
-    const proof = await record(...versions)
-    const row = await pair(diff,proof)
-    if (branch) {
-      const cursor = await invoke('cursor',{plan,version:tip,answers:afterAnswers},{scope:policy})
-      if (cursor && cursor!==savedCursor) {
-        if (!await store.publish(branch,savedCursor,cursor)) throw Error('Subscription checkpoint moved')
-      }
-    }
-    return {row,diff,proof,added,removed,versions,before:start,after:tip}
+    return builtInBufferPolicies
   }
   // Fixed-length FIFO continuation attached directly to a `depend` subscription,
   // with an @ephemeral zero-copy payload pool strictly bounded by `capacity`.
   function makeSubBuffer(sub,cfg) {
-    const {capacity=16,overflow='dropOldest',durable=false,branch='graphlang.fifo',paused=false} = cfg
+    const {capacity=16,overflow='dropOldest',policy:customPolicy,durable=false,branch='graphlang.fifo',paused=false} = cfg
     if (!Number.isInteger(capacity) || capacity < 1) throw Error('Expected positive buffer capacity')
-    if (!['dropOldest','dropNewest','dropNonKeyframe','backpressure'].includes(overflow))
+    if (!customPolicy && !['dropOldest','dropNewest','dropNonKeyframe','backpressure'].includes(overflow))
       throw Error('Unknown buffer overflow policy: '+overflow)
+    const policyNode = async ()=>{
+      const p = await bufferPolicies()
+      return customPolicy ? handle(customPolicy) : p[overflow]
+    }
     const queue = []
     const payloadPool = new Map()
     let seq = 0, dropped = 0, handleSeq = 0, isPaused = Boolean(paused), draining = null, pendingDrain = false
@@ -1766,7 +1738,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       capacity:await index(capacity),
       len:await index(queue.length),
       dropped:await index(dropped),
-      overflow:await symbol(overflow),
+      policy:await policyNode(),
       items:await record(...queue.map(e=>e.event))
     })
     async function persist() {
@@ -1796,20 +1768,41 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       if (queue.length && !isPaused) scheduleDrain()
     }
     function release(entry) { if (entry?.handleId) payloadPool.delete(entry.handleId) }
-    function enqueue(event,attachment) {
+    async function enqueue(event,attachment) {
       if (!sub.active) return {accepted:false,dropped:false,backpressure:false}
       const keyframe = Boolean(attachment?.keyframe)
       if (queue.length >= capacity) {
-        if (overflow === 'backpressure') return {accepted:false,backpressure:true,dropped:false}
-        if (overflow === 'dropNewest') { dropped++; return {accepted:false,dropped:true,backpressure:false} }
-        if (overflow === 'dropNonKeyframe') {
-          const idx = queue.findIndex(e=>!e.keyframe)
-          release(queue.splice(idx >= 0 ? idx : 0,1)[0])
-          dropped++
-        } else {
-          release(queue.shift())
-          dropped++
+        const p = await bufferPolicies()
+        const idxMap = new Map()
+        const slotRows = []
+        for (let i = 0; i < queue.length; i++) {
+          const iNode = await index(i)
+          idxMap.set(iNode,i)
+          slotRows.push([await named({action:p.symEvict,index:iNode}),queue[i].keyframe ? p.i1 : p.i0])
         }
+        const input = await named({
+          scope:await store.make(slotRows),
+          term:p.i0,
+          capacity:await index(capacity),
+          len:await index(queue.length)
+        })
+        let decision, evictIdx
+        for await (const ans of evaluate(await policyNode(),input,{signal:sub.options.signal})) {
+          const act = await bindingIn(ans,'action')
+          if (act === p.symBackpressure) { decision = 'backpressure'; break }
+          if (act === p.symDropNewest) { decision = 'dropNewest'; break }
+          if (act === p.symEvict) {
+            const idxNode = await bindingIn(ans,'index')
+            const idx = idxNode ? (idxMap.get(idxNode) ?? 0) : 0
+            if (evictIdx === undefined || idx < evictIdx) evictIdx = idx
+            decision = 'evict'
+          }
+        }
+        if (decision === 'backpressure') return {accepted:false,backpressure:true,dropped:false}
+        if (decision === 'dropNewest') { dropped++; return {accepted:false,dropped:true,backpressure:false} }
+        const target = (evictIdx !== undefined && evictIdx >= 0 && evictIdx < queue.length) ? evictIdx : 0
+        release(queue.splice(target,1)[0])
+        dropped++
       }
       let handleId
       if (attachment && attachment.payload !== undefined) {
@@ -1899,7 +1892,8 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       if (start===undefined) return observe(sub,await stateOf(tip),tip)
       if (!sub.cursor) await observe(sub,start===empty ? empty : await stateOf(start),start,true)
       if (start===(tip ?? empty)) {
-        if (sub.scope && sub.scope!==await stateOf(tip)) await observe(sub,await stateOf(tip),tip)
+        if (sub.options.onObservation) await observe(sub,await stateOf(tip),tip,false,false,[])
+        else if (sub.scope && sub.scope!==await stateOf(tip)) await observe(sub,await stateOf(tip),tip)
         return
       }
       if (sub.options.coalesce) {
@@ -2027,13 +2021,13 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       for await (const [,k] of store.rows(delta)) keys.add(k)
     if (!endpoints.size) return stats
     const scope = await listeners, policy = await observations()
-    for (const key of keys) await query('route',{scope,term:key},token=>{
+    for (const key of keys) await query('route',{scope,term:key},async token=>{
       const target = endpoints.get(token)
       if (!target) return
       const {ch,id,sub} = target
       const retire = () => { if (ch.demands.get(id)===sub) stop(ch,id) }
       if (event && sub.buffer) {
-        const res = sub.buffer.enqueue(event,attachment)
+        const res = await sub.buffer.enqueue(event,attachment)
         if (res.accepted) stats.delivered++
         if (res.backpressure) stats.backpressure = true
         if (res.dropped) stats.dropped++
@@ -2437,15 +2431,21 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       return (await updateScope(scope=>effectOf(fn,{group,scope,input}))).receipt
     }
     const completeUndo = (id,witness)=>transition('complete',{id,witness})
-    async function undo(id) {
+    async function undo(id,extraHandlers) {
       if (closed) return denied()
       // The durable claim also leaves a manual task if the inverse
       // fails, gives no witness, or the device exits during the call.
       const entry = await transition('claim',{id})
       const table = []
-      for (const cap of handlers.keys()) table.push([await capability(cap),cap])
-      const witness = await invoke('reverse',{entry,handlers:await store.make(table)},{scope,handlers})
+      const all = extraHandlers ? new Map([...handlers,...extraHandlers]) : handlers
+      for (const cap of all.keys()) table.push([await capability(cap),cap])
+      const witness = await invoke('reverse',{entry,handlers:await store.make(table)},{scope,handlers:all})
       return witness ? completeUndo(id,witness) : entry
+    }
+    async function recordEffect({id,snapshot,capability:cap,input,title,reverse,result}) {
+      if (closed) return denied()
+      await transition('begin',{id,snapshot,capability:cap,input,title,reverse})
+      return transition('finish',{id,result})
     }
     async function reconcile(snapshot,book) {
       if (!snapshot || !book) return
@@ -2498,7 +2498,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       }
       return result
     }
-    return {close:()=>{closed=true;handlers.clear();journals.delete(group)},register,undo,completeUndo,read:async ()=>entries(await current(key)),
+    return {close:()=>{closed=true;handlers.clear();journals.delete(group)},register,recordEffect,undo,completeUndo,read:async ()=>entries(await current(key)),
       watch:(receive,{signal}={})=>depend(key,async v=>{if(v) return receive(await entries(v.root))},{live:true,signal}),
       follow:()=>depend(group,async v=>{if(v) await reconcile(v.root,await current(key))},{live:true})}
   }
@@ -4478,30 +4478,45 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       ...(write ? {submitProject} : {})
     }
   }
-  // Unified durable execution frontier: one graph-backed state machine for
-  // long-running queries, clock/cron callbacks, delegated services, offline
-  // session mailboxes (linear claim -> ack), required-arg grant revocation
-  // error nodes, and automatic transaction unwind / reversion tasks.
-  function frontier(branch='graphlang.frontier') {
+  // Unified durable execution frontier: backed directly by Graphlang's
+  // `cron.log` commit format (`stdlib.commit` / `stdlib.state`), `stdlib.inventory`
+  // (linear stock, one-shot clock claims, linear in-flight delivery claims),
+  // `stdlib.effects` (`openJournal` for reversible effects & durable undo tasks),
+  // `stdlib.session` (durable session stacks), and shared `{revoked: grant}` refs
+  // interoperable with native Lean `cron`.
+  function frontier(branch='cron.log') {
     const services = new Map()
     const attached = new Map()
     const encodeStr = v => typeof v==='string' && !/^[A-Z0-9]+-\d{78}$/.test(v) ? text(v) : Promise.resolve(handle(v))
+    const invScope = ()=>lookup(stdlib,'inventory')
+    const sessScope = ()=>lookup(stdlib,'session')
     const emptyState = async ()=>named({
-      frames:empty,inFlight:empty,uncertain:empty,revoked:empty,
-      txEffects:empty,txErrors:empty,clockClaims:empty,stock:empty
+      pending:empty,stock:empty,cron:await symbol('init'),unixMs:await symbol('0'),
+      uncertain:empty,txErrors:empty
     })
     async function loadState() {
       const head = await store.head(branch)
-      return {head,state:head ?? await emptyState()}
+      if (!head) return {head:undefined,state:await emptyState()}
+      const st = await invoke('state',head)
+      return {head,state:st ?? await emptyState()}
     }
-    async function mutate(fn) {
+    async function mutate(fn,event='step') {
       for (;;) {
         const {head,state} = await loadState()
         const out = await fn(state)
         if (!out) return
         const {next,value} = out
         if (next === state) return value
-        if (await store.publish(branch,head,next)) return value
+        const stamped = await named({
+          pending:await bindingIn(next,'pending') ?? empty,
+          stock:await bindingIn(next,'stock') ?? empty,
+          cron:await symbol(event),
+          unixMs:await symbol(String(Date.now())),
+          uncertain:await bindingIn(next,'uncertain') ?? empty,
+          txErrors:await bindingIn(next,'txErrors') ?? empty
+        })
+        const version = await invoke('commit',{state:stamped,...(head ? {previous:head} : {})})
+        if (await store.publish(branch,head,version)) return value
       }
     }
     async function mapGet(mapNode,key) {
@@ -4519,9 +4534,8 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     async function listItems(rec) {
       if (!rec || rec===empty) return []
       const out = []
-      let idx = 0
-      for (;;) {
-        const v = await at(rec,idx++)
+      for (let idx = 0; ; idx++) {
+        const v = await at(rec,idx)
         if (v === undefined) break
         out.push(v)
       }
@@ -4535,73 +4549,70 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     }
     async function updateFields(state,patch) {
       const fields = {}
-      for (const name of ['frames','inFlight','uncertain','revoked','txEffects','txErrors','clockClaims','stock']) {
-        fields[name] = patch[name] ?? await lookup(state,name)
+      for (const name of ['pending','stock','cron','unixMs','uncertain','txErrors']) {
+        fields[name] = patch[name] ?? await bindingIn(state,name) ?? empty
       }
       return named(fields)
+    }
+    async function withStatus(fnode,statusStr,extra={}) {
+      const entries = Object.fromEntries(await Promise.all((await mapEntries(fnode)).map(async ([k,v])=>[await readText(k),v])))
+      return named({...entries,status:await text(statusStr),...extra})
     }
     async function makeRevokedError(grantId,revNode,frameId) {
       return named({
         kind:await text('grant_revoked'),
         grant:grantId,
-        revokedAt:await lookup(revNode,'revokedAt'),
-        revokedBy:await lookup(revNode,'revokedBy'),
-        revocationProof:await lookup(revNode,'revocationProof'),
+        revokedAt:await bindingIn(revNode,'revokedAt') ?? empty,
+        revokedBy:await bindingIn(revNode,'revokedBy') ?? empty,
+        revocationProof:await bindingIn(revNode,'revocationProof') ?? empty,
         frame:frameId
       })
     }
-    // Cancel all remaining pending/parked frames in `tx` and enqueue durable
-    // reversion tasks (in reverse causal order) for every completed effect.
-    async function unwindTxInState(state,txId,errorNode) {
-      let frames = await lookup(state,'frames')
-      let txErrors = await lookup(state,'txErrors')
-      const txEffects = await lookup(state,'txEffects')
-      txErrors = await mapPut(txErrors,txId,errorNode)
-      for (const [fid,fnode] of await mapEntries(frames)) {
-        const ftx = await bindingIn(fnode,'tx')
-        const st = await readText(await lookup(fnode,'status'))
-        const fk = await readText(await lookup(fnode,'kind'))
-        if (ftx===txId && st==='pending' && fk!=='revert') {
-          const cancelled = await named({
-            ...Object.fromEntries(await Promise.all((await mapEntries(fnode)).map(async ([k,v])=>[await readText(k),v]))),
-            status:await text('cancelled'),
-            error:errorNode
-          })
-          frames = await mapPut(frames,fid,cancelled)
-        }
-      }
-      const logNode = await mapGet(txEffects,txId)
-      const effects = (await listItems(logNode)).reverse()
-      for (let i=0;i<effects.length;i++) {
-        const eff = effects[i]
-        const revCap = await bindingIn(eff,'reverseCapability')
-        if (!revCap) continue
-        const revId = await text('revert:'+await readText(await lookup(eff,'frame'))+':'+i)
-        if (await mapGet(frames,revId)) continue
-        const revPayload = await bindingIn(eff,'reversePayload') ?? await bindingIn(eff,'result') ?? empty
-        const revSession = await bindingIn(eff,'reverseSession')
-        const revFrame = await named({
-          id:revId,
-          kind:await text('revert'),
-          capability:revCap,
-          payload:revPayload,
-          ...(revSession ? {session:revSession} : {}),
-          tx:txId,
-          originFrame:await lookup(eff,'frame'),
-          cause:errorNode,
-          durability:await text('durable'),
-          status:await text('pending')
-        })
-        frames = await mapPut(frames,revId,revFrame)
-      }
-      return updateFields(state,{frames,txErrors})
-    }
-    async function findRevocation(revokedMap,grantsRec) {
+    // Check shared `{revoked: grantId}` refs (the exact same graph-keyed refs
+    // checked by native Lean `cron` in formal/Native.lean).
+    async function findRevocation(grantsRec) {
       for (const gid of await listItems(grantsRec)) {
-        const rev = await mapGet(revokedMap,gid)
+        const rev = await store.head({key:await named({revoked:gid})})
         if (rev) return {grantId:gid,revNode:rev}
       }
       return undefined
+    }
+    async function unwindTxInState(state,txId,errorNode) {
+      let pending = await bindingIn(state,'pending') ?? empty
+      let txErrors = await bindingIn(state,'txErrors') ?? empty
+      txErrors = await mapPut(txErrors,txId,errorNode)
+      for (const [fid,fnode] of await mapEntries(pending)) {
+        const ftx = await bindingIn(fnode,'tx')
+        const st = await readText(await lookup(fnode,'status'))
+        if (ftx===txId && st==='pending') {
+          pending = await mapPut(pending,fid,await withStatus(fnode,'cancelled',{error:errorNode}))
+        }
+      }
+      return updateFields(state,{pending,txErrors})
+    }
+    // Run due reversals for an unwound transaction through Graphlang's shared
+    // on-graph `stdlib.effects` journal (`openJournal`: claim -> reverse -> complete).
+    async function pumpReversions() {
+      const {state} = await loadState()
+      let ran = 0
+      for (const [txId] of await mapEntries(await bindingIn(state,'txErrors'))) {
+        const journal = await effects(txId)
+        const rows = (await journal.read()).reverse()
+        for (const row of rows) {
+          if (!row.record || row.proof) continue
+          const eff = await bindingIn(row.record,'effect')
+          const revCap = eff && await bindingIn(eff,'reverse')
+          if (!revCap || !services.has(revCap)) continue
+          const revHandlers = new Map([[revCap,async arg=>{
+            const e = await lookup(arg,'effect')
+            const out = await services.get(revCap)(await lookup(e,'input'),{effect:e,result:await bindingIn(arg,'result')})
+            return out === undefined ? empty : encodeStr(out)
+          }]])
+          await journal.undo(row.id,revHandlers)
+          ran++
+        }
+      }
+      return ran
     }
     async function buildFrame(spec,inherited={}) {
       const id = await encodeStr(spec.id ?? crypto.randomUUID())
@@ -4614,17 +4625,11 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       const tx = spec.tx !== undefined ? await encodeStr(spec.tx) : inherited.tx
       const kind = spec.kind ?? (spec.after !== undefined ? 'clock' : spec.program ? 'pure' : spec.session ? 'session' : 'capability')
       const fields = {
-        id,
-        kind:await text(kind),
-        grants:await record(...grantList),
-        durability:await text(spec.durability ?? 'durable'),
-        status:await text('pending')
+        id,kind:await text(kind),grants:await record(...grantList),
+        durability:await text(spec.durability ?? 'durable'),status:await text('pending')
       }
       if (tx) fields.tx = tx
-      if (spec.program) {
-        fields.program = handle(spec.program)
-        fields.input = spec.input !== undefined ? handle(spec.input) : empty
-      }
+      if (spec.program) { fields.program = handle(spec.program); fields.input = spec.input !== undefined ? handle(spec.input) : empty }
       if (spec.capability !== undefined) fields.capability = await encodeStr(spec.capability)
       if (spec.payload !== undefined) fields.payload = await encodeStr(spec.payload)
       if (spec.session !== undefined) fields.session = await encodeStr(spec.session)
@@ -4645,148 +4650,136 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       }
       return named(fields)
     }
+    const inFlightKey = fid=>named({inFlight:fid})
     async function depositStock(slot,token) {
       const debit = await pair(handle(token),handle(slot))
-      const inv = await lookup(stdlib,'inventory')
+      const inv = await invScope()
       return mutate(async state=>{
-        const stock = await lookup(state,'stock')
-        const nextStock = await invoke('deposit',{stock,put:debit},{scope:inv})
+        const stock = await bindingIn(state,'stock') ?? empty
+        const nextStock = await invoke('deposit',{stock,add:debit},{scope:inv})
         return {next:await updateFields(state,{stock:nextStock}),value:nextStock}
-      })
+      },'fund')
     }
     async function enqueue(spec) {
       const frameNode = await buildFrame(spec)
       const fid = await lookup(frameNode,'id')
       return mutate(async state=>{
-        let frames = await lookup(state,'frames')
-        if (await mapGet(frames,fid)) return {next:state,value:{id:fid,frame:frameNode}}
-        frames = await mapPut(frames,fid,frameNode)
-        return {next:await updateFields(state,{frames}),value:{id:fid,frame:frameNode}}
-      })
+        let pending = await bindingIn(state,'pending') ?? empty
+        if (await mapGet(pending,fid)) return {next:state,value:{id:fid,frame:frameNode}}
+        pending = await mapPut(pending,fid,frameNode)
+        return {next:await updateFields(state,{pending}),value:{id:fid,frame:frameNode}}
+      },'enqueue')
     }
     async function revokeGrant(grantId,{by='system',at:revokedAt=Date.now(),proof=empty}={}) {
       const gid = await encodeStr(grantId)
       const revNode = await named({
-        grant:gid,
-        revokedAt:await text(String(revokedAt)),
-        revokedBy:await encodeStr(by),
-        revocationProof:handle(proof)
+        grant:gid,revokedAt:await text(String(revokedAt)),
+        revokedBy:await encodeStr(by),revocationProof:handle(proof)
       })
-      return mutate(async state=>{
-        let revoked = await lookup(state,'revoked')
-        revoked = await mapPut(revoked,gid,revNode)
-        let cur = await updateFields(state,{revoked})
-        // Early stack check: fail any pending frame carrying this grant now,
-        // cancelling its transaction and enqueueing reversion tasks.
-        const triggered = []
-        for (const [fid,fnode] of await mapEntries(await lookup(cur,'frames'))) {
-          const st = await readText(await lookup(fnode,'status'))
-          const fk = await readText(await lookup(fnode,'kind'))
-          if (st!=='pending' || fk==='revert') continue
-          const hit = await findRevocation(revoked,await bindingIn(fnode,'grants'))
+      // Publish to the shared `{revoked: grantId}` ref used by both JS frontier and native Lean `cron`.
+      const revRef = {key:await named({revoked:gid})}
+      for (;;) {
+        const prior = await store.head(revRef)
+        if (prior === revNode || await store.publish(revRef,prior,revNode)) break
+      }
+      const triggered = await mutate(async state=>{
+        let cur = state
+        const errs = []
+        for (const [fid,fnode] of await mapEntries(await bindingIn(cur,'pending'))) {
+          if (await readText(await lookup(fnode,'status'))!=='pending') continue
+          const hit = await findRevocation(await bindingIn(fnode,'grants'))
           if (!hit) continue
           const errNode = await makeRevokedError(hit.grantId,hit.revNode,fid)
-          triggered.push({frameId:fid,error:errNode})
-          let frames = await lookup(cur,'frames')
-          const failed = await named({
-            ...Object.fromEntries(await Promise.all((await mapEntries(fnode)).map(async ([k,v])=>[await readText(k),v]))),
-            status:await text('failed'),
-            error:errNode
-          })
-          frames = await mapPut(frames,fid,failed)
-          cur = await updateFields(cur,{frames})
+          errs.push({frameId:fid,error:errNode})
+          let pending = await bindingIn(cur,'pending') ?? empty
+          pending = await mapPut(pending,fid,await withStatus(fnode,'failed',{error:errNode}))
+          cur = await updateFields(cur,{pending})
           const tx = await bindingIn(fnode,'tx')
           if (tx) cur = await unwindTxInState(cur,tx,errNode)
         }
-        return {next:cur,value:{revocation:revNode,errors:triggered}}
-      })
+        return {next:cur,value:errs}
+      },'error')
+      await pumpReversions()
+      return {revocation:revNode,errors:triggered}
     }
     async function completeFrame(fid,fnode,result) {
       const resultNode = result === undefined ? empty : await encodeStr(result)
-      return mutate(async state=>{
-        let frames = await lookup(state,'frames')
-        let inFlight = await lookup(state,'inFlight')
-        let uncertain = await lookup(state,'uncertain')
-        let txEffects = await lookup(state,'txEffects')
-        let stock = await lookup(state,'stock')
-        const latest = await mapGet(frames,fid)
+      const inv = await invScope(), ck = await inFlightKey(fid)
+      const recorded = await mutate(async state=>{
+        let pending = await bindingIn(state,'pending') ?? empty
+        let stock = await bindingIn(state,'stock') ?? empty
+        let uncertain = await bindingIn(state,'uncertain') ?? empty
+        const latest = await mapGet(pending,fid)
         if (!latest) return {next:state,value:false}
         const st = await readText(await lookup(latest,'status'))
         if (st==='done' || st==='cancelled' || st==='failed') return {next:state,value:false}
         const debit = await bindingIn(latest,'take')
         if (debit) {
-          const inv = await lookup(stdlib,'inventory')
           const nextStock = await invoke('withdraw',{stock,take:debit},{scope:inv})
           if (!nextStock) {
-            const unfunded = await named({
-              ...Object.fromEntries(await Promise.all((await mapEntries(latest)).map(async ([k,v])=>[await readText(k),v]))),
-              status:await text('failed'),
+            pending = await mapPut(pending,fid,await withStatus(latest,'failed',{
               error:await named({kind:await text('unfunded'),take:debit,frame:fid})
-            })
-            frames = await mapPut(frames,fid,unfunded)
-            inFlight = await mapPut(inFlight,fid,undefined)
-            return {next:await updateFields(state,{frames,inFlight}),value:false}
+            }))
+            return {next:await updateFields(state,{pending}),value:false}
           }
           stock = nextStock
         }
-        const doneNode = await named({
-          ...Object.fromEntries(await Promise.all((await mapEntries(latest)).map(async ([k,v])=>[await readText(k),v]))),
-          status:await text('done'),
-          result:resultNode
-        })
-        frames = await mapPut(frames,fid,doneNode)
-        inFlight = await mapPut(inFlight,fid,undefined)
+        const activeClaim = await mapGet(stock,ck)
+        if (activeClaim) stock = (await invoke('withdraw',{stock,take:await pair(activeClaim,ck)},{scope:inv})) ?? stock
+        pending = await mapPut(pending,fid,await withStatus(latest,'done',{result:resultNode}))
         uncertain = await mapPut(uncertain,fid,undefined)
-        const tx = await bindingIn(latest,'tx')
-        const revCap = await bindingIn(latest,'reverseCapability')
-        if (tx && revCap) {
-          const priorLog = await listItems(await mapGet(txEffects,tx))
-          const effEntry = await named({
-            frame:fid,
-            reverseCapability:revCap,
-            ...(await bindingIn(latest,'reversePayload') ? {reversePayload:await bindingIn(latest,'reversePayload')} : {}),
-            ...(await bindingIn(latest,'reverseSession') ? {reverseSession:await bindingIn(latest,'reverseSession')} : {}),
-            result:resultNode
-          })
-          txEffects = await mapPut(txEffects,tx,await record(...priorLog,effEntry))
-        }
-        // Enqueue child continuations into the same frontier, injecting the
-        // parent's result as `payload` / `input` if not already set.
         for (const child of await listItems(await bindingIn(latest,'next'))) {
           const cid = await lookup(child,'id')
-          if (await mapGet(frames,cid)) continue
-          const existingEntries = Object.fromEntries(await Promise.all((await mapEntries(child)).map(async ([k,v])=>[await readText(k),v])))
-          if (existingEntries.payload === undefined && existingEntries.program === undefined) existingEntries.payload = resultNode
-          if (existingEntries.program !== undefined && existingEntries.input === empty) existingEntries.input = resultNode
-          frames = await mapPut(frames,cid,await named(existingEntries))
+          if (await mapGet(pending,cid)) continue
+          const entries = Object.fromEntries(await Promise.all((await mapEntries(child)).map(async ([k,v])=>[await readText(k),v])))
+          if (entries.payload === undefined && entries.program === undefined) entries.payload = resultNode
+          if (entries.program !== undefined && entries.input === empty) entries.input = resultNode
+          pending = await mapPut(pending,cid,await named(entries))
         }
-        return {next:await updateFields(state,{frames,inFlight,uncertain,txEffects,stock}),value:true}
-      })
+        return {next:await updateFields(state,{pending,stock,uncertain}),value:latest}
+      },'done')
+      if (!recorded) return false
+      // Record reversible transaction effects in Graphlang's shared `stdlib.effects` journal.
+      const tx = await bindingIn(recorded,'tx')
+      const revCap = await bindingIn(recorded,'reverseCapability')
+      if (tx && revCap) {
+        const journal = await effects(tx)
+        await journal.recordEffect({
+          id:fid,snapshot:tx,
+          capability:await bindingIn(recorded,'capability') ?? empty,
+          input:await bindingIn(recorded,'reversePayload') ?? await bindingIn(recorded,'payload') ?? resultNode,
+          title:await text('Undo '+await readText(fid)),
+          reverse:revCap,result:resultNode
+        })
+      }
+      return true
     }
     async function claimInFlight(fid,sessionCid) {
-      const claimId = await text(crypto.randomUUID())
+      const claim = await named({frame:fid,session:sessionCid,claimId:await text(crypto.randomUUID())})
+      const inv = await invScope(), ck = await inFlightKey(fid)
       return mutate(async state=>{
-        const frames = await lookup(state,'frames')
-        let inFlight = await lookup(state,'inFlight')
-        const uncertain = await lookup(state,'uncertain')
-        const fnode = await mapGet(frames,fid)
+        const pending = await bindingIn(state,'pending') ?? empty
+        let stock = await bindingIn(state,'stock') ?? empty
+        const uncertain = await bindingIn(state,'uncertain') ?? empty
+        const fnode = await mapGet(pending,fid)
         if (!fnode || await readText(await lookup(fnode,'status'))!=='pending') return {next:state,value:undefined}
-        if (await mapGet(inFlight,fid) || await mapGet(uncertain,fid)) return {next:state,value:undefined}
-        const claim = await named({frame:fid,session:sessionCid,claimId})
-        inFlight = await mapPut(inFlight,fid,claim)
-        return {next:await updateFields(state,{inFlight}),value:claim}
-      })
+        if (await mapGet(uncertain,fid)) return {next:state,value:undefined}
+        const nextStock = await invoke('deposit',{stock,add:await pair(claim,ck)},{scope:inv}).catch(()=>undefined)
+        if (!nextStock) return {next:state,value:undefined}
+        return {next:await updateFields(state,{stock:nextStock}),value:claim}
+      },'claim')
     }
     async function markUncertain(fid) {
+      const inv = await invScope(), ck = await inFlightKey(fid)
       return mutate(async state=>{
-        let inFlight = await lookup(state,'inFlight')
-        let uncertain = await lookup(state,'uncertain')
-        const claim = await mapGet(inFlight,fid)
+        let stock = await bindingIn(state,'stock') ?? empty
+        let uncertain = await bindingIn(state,'uncertain') ?? empty
+        const claim = await mapGet(stock,ck)
         if (!claim) return {next:state,value:false}
-        inFlight = await mapPut(inFlight,fid,undefined)
+        stock = (await invoke('withdraw',{stock,take:await pair(claim,ck)},{scope:inv})) ?? stock
         uncertain = await mapPut(uncertain,fid,claim)
-        return {next:await updateFields(state,{inFlight,uncertain}),value:true}
-      })
+        return {next:await updateFields(state,{stock,uncertain}),value:true}
+      },'uncertain')
     }
     async function registerService(capability,fn) {
       const cid = await encodeStr(capability)
@@ -4797,26 +4790,45 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       const sid = await encodeStr(sessionId)
       const bound = new Map()
       for (const [k,fn] of Object.entries(handlers)) bound.set(await encodeStr(k),fn)
-      // Promote any stale inFlight claims from a crashed prior session into `uncertain`.
-      const stale = await mutate(async state=>{
-        let inFlight = await lookup(state,'inFlight')
-        let uncertain = await lookup(state,'uncertain')
-        const found = []
-        for (const [fid,claim] of await mapEntries(inFlight)) {
-          if (await lookup(claim,'session') === sid) {
-            inFlight = await mapPut(inFlight,fid,undefined)
-            uncertain = await mapPut(uncertain,fid,claim)
-            found.push({frameId:fid,claim})
-          }
+      // Record session lifecycle through Graphlang's on-graph `stdlib.session` stack.
+      const sessBranch = 'graphlang.session.'+await readText(sid)
+      const sScope = await sessScope(), freshKey = await symbol(crypto.randomUUID())
+      let sessId, sessWaiting
+      for (;;) {
+        const head = await store.head(sessBranch)
+        const eff = await invoke('attach',{stack:head ?? empty,fresh:freshKey,waiting:empty},{scope:sScope})
+        const next = await lookup(eff,'after')
+        if (next === (head ?? empty) || await store.publish(sessBranch,head,next)) {
+          const rec = await lookup(eff,'receipt')
+          sessId = await lookup(rec,'id')
+          sessWaiting = await lookup(rec,'waiting')
+          break
         }
-        return {next:await updateFields(state,{inFlight,uncertain}),value:found}
-      })
+      }
+      const inv = await invScope()
+      const promoteStale = async state=>{
+        let stock = await bindingIn(state,'stock') ?? empty
+        let uncertain = await bindingIn(state,'uncertain') ?? empty
+        const found = []
+        for (const [ck,val] of await mapEntries(stock)) {
+          const fid = await bindingIn(ck,'inFlight')
+          if (!fid || await bindingIn(val,'session') !== sid) continue
+          stock = (await invoke('withdraw',{stock,take:await pair(val,ck)},{scope:inv})) ?? stock
+          uncertain = await mapPut(uncertain,fid,val)
+          found.push({frameId:fid,claim:val})
+        }
+        return {stock,uncertain,found}
+      }
+      const stale = await mutate(async state=>{
+        const {stock,uncertain,found} = await promoteStale(state)
+        return {next:await updateFields(state,{stock,uncertain}),value:found}
+      },'attach')
       const {state:nowState} = await loadState()
       const uncertainList = []
-      const framesMap = await lookup(nowState,'frames')
-      for (const [fid,claim] of await mapEntries(await lookup(nowState,'uncertain'))) {
+      const pendingMap = await bindingIn(nowState,'pending') ?? empty
+      for (const [fid,claim] of await mapEntries(await bindingIn(nowState,'uncertain'))) {
         if (await lookup(claim,'session') === sid) {
-          uncertainList.push({frameId:fid,claim,frame:await mapGet(framesMap,fid)})
+          uncertainList.push({frameId:fid,claim,frame:await mapGet(pendingMap,fid)})
         }
       }
       if (onUncertain && uncertainList.length) {
@@ -4827,28 +4839,23 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       async function detach() {
         entry.active = false
         if (attached.get(sid)===entry) attached.delete(sid)
-        // Ephemeral frames drop on disconnect; durable frames stay parked;
-        // any in-flight claimed-but-unacked frames become `uncertain`.
+        for (;;) {
+          const head = await store.head(sessBranch)
+          const eff = await invoke('detach',{stack:head ?? empty,session:sessId,waiting:sessWaiting},{scope:sScope})
+          const next = await lookup(eff,'after')
+          if (next === (head ?? empty) || await store.publish(sessBranch,head,next)) break
+        }
         await mutate(async state=>{
-          let frames = await lookup(state,'frames')
-          let inFlight = await lookup(state,'inFlight')
-          let uncertain = await lookup(state,'uncertain')
-          for (const [fid,claim] of await mapEntries(inFlight)) {
-            if (await lookup(claim,'session')===sid) {
-              inFlight = await mapPut(inFlight,fid,undefined)
-              uncertain = await mapPut(uncertain,fid,claim)
-            }
-          }
-          for (const [fid,fnode] of await mapEntries(frames)) {
+          const {stock,uncertain} = await promoteStale(state)
+          let pending = await bindingIn(state,'pending') ?? empty
+          for (const [fid,fnode] of await mapEntries(pending)) {
             const fsid = await bindingIn(fnode,'session')
             const dur = await readText(await lookup(fnode,'durability'))
             const st = await readText(await lookup(fnode,'status'))
-            if (fsid===sid && dur==='ephemeral' && st==='pending') {
-              frames = await mapPut(frames,fid,undefined)
-            }
+            if (fsid===sid && dur==='ephemeral' && st==='pending') pending = await mapPut(pending,fid,undefined)
           }
-          return {next:await updateFields(state,{frames,inFlight,uncertain}),value:true}
-        })
+          return {next:await updateFields(state,{pending,stock,uncertain}),value:true}
+        },'detach')
       }
       return {sid,uncertain:uncertainList,stale,detach,drain:(opts)=>pump(opts)}
     }
@@ -4856,134 +4863,109 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       const fid = await encodeStr(frameId)
       if (action === 'ack') {
         const {state} = await loadState()
-        const fnode = await mapGet(await lookup(state,'frames'),fid)
-        if (!fnode) return false
-        return completeFrame(fid,fnode,result)
+        const fnode = await mapGet(await bindingIn(state,'pending'),fid)
+        return fnode ? completeFrame(fid,fnode,result) : false
       }
       if (action === 'retry') {
         return mutate(async state=>{
-          let uncertain = await lookup(state,'uncertain')
+          let uncertain = await bindingIn(state,'uncertain') ?? empty
           if (!await mapGet(uncertain,fid)) return {next:state,value:false}
           uncertain = await mapPut(uncertain,fid,undefined)
           return {next:await updateFields(state,{uncertain}),value:true}
-        })
+        },'reconcile')
       }
       if (action === 'revert') {
-        return mutate(async state=>{
-          let uncertain = await lookup(state,'uncertain')
-          let frames = await lookup(state,'frames')
-          const fnode = await mapGet(frames,fid)
+        const ok = await mutate(async state=>{
+          let uncertain = await bindingIn(state,'uncertain') ?? empty
+          let pending = await bindingIn(state,'pending') ?? empty
+          const fnode = await mapGet(pending,fid)
           if (!fnode) return {next:state,value:false}
           uncertain = await mapPut(uncertain,fid,undefined)
           const errNode = await named({kind:await text('uncertain_reverted'),frame:fid})
-          const failed = await named({
-            ...Object.fromEntries(await Promise.all((await mapEntries(fnode)).map(async ([k,v])=>[await readText(k),v]))),
-            status:await text('failed'),
-            error:errNode
-          })
-          frames = await mapPut(frames,fid,failed)
-          let cur = await updateFields(state,{frames,uncertain})
+          pending = await mapPut(pending,fid,await withStatus(fnode,'failed',{error:errNode}))
+          let cur = await updateFields(state,{pending,uncertain})
           const tx = await bindingIn(fnode,'tx')
           if (tx) cur = await unwindTxInState(cur,tx,errNode)
           return {next:cur,value:true}
-        })
+        },'error')
+        await pumpReversions()
+        return ok
       }
       throw Error('Unknown reconcile action: '+action)
     }
     async function pump({now=Date.now()}={}) {
+      const inv = await invScope()
       let steps = 0
       for (;;) {
-        let progressed = false
+        let progressed = (await pumpReversions()) > 0
+        if (progressed) steps++
         const {state} = await loadState()
-        const framesMap = await lookup(state,'frames')
-        const inFlightMap = await lookup(state,'inFlight')
-        const uncertainMap = await lookup(state,'uncertain')
-        const revokedMap = await lookup(state,'revoked')
-        const clockClaimsMap = await lookup(state,'clockClaims')
-        for (const [fid,fnode] of await mapEntries(framesMap)) {
-          const st = await readText(await lookup(fnode,'status'))
-          if (st !== 'pending') continue
-          if (await mapGet(inFlightMap,fid) || await mapGet(uncertainMap,fid)) continue
-          const fk = await readText(await lookup(fnode,'kind'))
-          // 1. Check passed-down grant requirements first (early call-stack check).
-          if (fk !== 'revert') {
-            const hit = await findRevocation(revokedMap,await bindingIn(fnode,'grants'))
-            if (hit) {
-              const errNode = await makeRevokedError(hit.grantId,hit.revNode,fid)
-              await mutate(async cur=>{
-                let fs = await lookup(cur,'frames')
-                const failed = await named({
-                  ...Object.fromEntries(await Promise.all((await mapEntries(fnode)).map(async ([k,v])=>[await readText(k),v]))),
-                  status:await text('failed'),
-                  error:errNode
-                })
-                fs = await mapPut(fs,fid,failed)
-                let next = await updateFields(cur,{frames:fs})
-                const tx = await bindingIn(fnode,'tx')
-                if (tx) next = await unwindTxInState(next,tx,errNode)
-                return {next,value:true}
-              })
-              progressed = true; steps++; continue
-            }
+        const pendingMap = await bindingIn(state,'pending') ?? empty
+        const stockMap = await bindingIn(state,'stock') ?? empty
+        const uncertainMap = await bindingIn(state,'uncertain') ?? empty
+        for (const [fid,fnode] of await mapEntries(pendingMap)) {
+          if (await readText(await lookup(fnode,'status')) !== 'pending') continue
+          if (await mapGet(stockMap,await inFlightKey(fid)) || await mapGet(uncertainMap,fid)) continue
+          // 1. Check shared `{revoked: grantId}` refs (early call-stack check).
+          const hit = await findRevocation(await bindingIn(fnode,'grants'))
+          if (hit) {
+            const errNode = await makeRevokedError(hit.grantId,hit.revNode,fid)
+            await mutate(async cur=>{
+              let p = await bindingIn(cur,'pending') ?? empty
+              p = await mapPut(p,fid,await withStatus(fnode,'failed',{error:errNode}))
+              let next = await updateFields(cur,{pending:p})
+              const tx = await bindingIn(fnode,'tx')
+              if (tx) next = await unwindTxInState(next,tx,errNode)
+              return {next,value:true}
+            },'error')
+            progressed = true; steps++; continue
           }
-          // 2. Clock capability gate: park until now >= after, then claim slot once.
+          // 2. Clock gate: park until now >= after, then claim slot once via `stdlib.inventory`.
           const afterNode = await bindingIn(fnode,'after')
           if (afterNode) {
-            const dueAt = Number(await readText(afterNode))
-            if (now < dueAt) continue
+            if (now < Number(await readText(afterNode))) continue
             const slotKey = await lookup(fnode,'slot')
-            if (!await mapGet(clockClaimsMap,slotKey)) {
+            const owner = await mapGet(stockMap,slotKey)
+            if (owner && owner !== fid) continue
+            if (!owner) {
               const claimed = await mutate(async cur=>{
-                let cc = await lookup(cur,'clockClaims')
-                if (await mapGet(cc,slotKey)) return {next:cur,value:false}
-                cc = await mapPut(cc,slotKey,await named({firedAt:await text(String(now)),frame:fid}))
-                return {next:await updateFields(cur,{clockClaims:cc}),value:true}
-              })
+                const st = await bindingIn(cur,'stock') ?? empty
+                const nextStock = await invoke('deposit',{stock:st,add:await pair(fid,slotKey)},{scope:inv}).catch(()=>undefined)
+                if (!nextStock) return {next:cur,value:false}
+                return {next:await updateFields(cur,{stock:nextStock}),value:true}
+              },'clock')
               if (!claimed) continue
             }
           }
-          // 3. Pure graph evaluation: runs immediately regardless of session presence.
+          // 3. Pure graph evaluation.
           const prog = await bindingIn(fnode,'program')
           if (prog) {
-            const input = await bindingIn(fnode,'input') ?? empty
-            const out = await firstOf(evaluate(prog,input,{},false,true))
+            const out = await firstOf(evaluate(prog,await bindingIn(fnode,'input') ?? empty,{},false,true))
             await completeFrame(fid,fnode,out ?? empty)
             progressed = true; steps++; continue
           }
-          // 4. Session-bound capability (UI callback / device key): linear claim -> ack.
+          // 4. Session-bound capability: linear claim (`stdlib.inventory`) -> ack.
           const sid = await bindingIn(fnode,'session')
           const cap = await bindingIn(fnode,'capability')
           if (sid) {
             const live = attached.get(sid)
             const fn = live?.active && cap && live.handlers.get(cap)
-            if (!fn) continue // parked cleanly in session mailbox until reconnect!
+            if (!fn) continue
             const claim = await claimInFlight(fid,sid)
             if (!claim) continue
             let acked = false
-            const ack = async res=>{
-              if (acked) return
-              acked = true
-              await completeFrame(fid,fnode,res)
-            }
+            const ack = async res=>{ if (acked) return; acked = true; await completeFrame(fid,fnode,res) }
             try {
-              const payload = await bindingIn(fnode,'payload') ?? empty
-              const res = await fn(payload,{ack,frame:fnode,frameId:fid,claim,
+              const res = await fn(await bindingIn(fnode,'payload') ?? empty,{ack,frame:fnode,frameId:fid,claim,
                 tx:await bindingIn(fnode,'tx'),grants:await listItems(await bindingIn(fnode,'grants'))})
-              if (!live.active && !acked) {
-                await markUncertain(fid)
-              } else if (!acked) {
-                await ack(res)
-              }
-            } catch {
-              if (!acked) await markUncertain(fid)
-            }
+              if (!live.active && !acked) await markUncertain(fid)
+              else if (!acked) await ack(res)
+            } catch { if (!acked) await markUncertain(fid) }
             progressed = true; steps++; continue
           }
-          // 5. Delegated / online service capability (including online reversion handlers):
-          // keeps churning even while the originating session is disconnected!
+          // 5. Delegated / online service capability (keeps churning while session is offline).
           if (cap && services.has(cap)) {
-            const payload = await bindingIn(fnode,'payload') ?? empty
-            const res = await services.get(cap)(payload,{frame:fnode,frameId:fid,
+            const res = await services.get(cap)(await bindingIn(fnode,'payload') ?? empty,{frame:fnode,frameId:fid,
               tx:await bindingIn(fnode,'tx'),grants:await listItems(await bindingIn(fnode,'grants'))})
             await completeFrame(fid,fnode,res)
             progressed = true; steps++; continue
@@ -4994,23 +4976,35 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       return steps
     }
     async function status() {
-      const {state} = await loadState()
-      const frames = await mapEntries(await lookup(state,'frames'))
+      const {head,state} = await loadState()
+      const frames = await mapEntries(await bindingIn(state,'pending'))
       const pending = [], done = [], cancelled = [], failed = [], reversions = []
       for (const [fid,fnode] of frames) {
         const st = await readText(await lookup(fnode,'status'))
         const fk = await readText(await lookup(fnode,'kind'))
         const item = {id:fid,name:await readText(fid),kind:fk,status:st,frame:fnode}
-        if (fk==='revert') reversions.push(item)
         if (st==='pending') pending.push(item)
         else if (st==='done') done.push(item)
         else if (st==='cancelled') cancelled.push(item)
         else if (st==='failed') failed.push(item)
       }
-      const inFlight = (await mapEntries(await lookup(state,'inFlight'))).map(([id,claim])=>({id,claim}))
-      const uncertain = (await mapEntries(await lookup(state,'uncertain'))).map(([id,claim])=>({id,claim}))
-      const txErrors = new Map(await mapEntries(await lookup(state,'txErrors')))
-      return {pending,done,cancelled,failed,reversions,inFlight,uncertain,txErrors,state}
+      const inFlight = []
+      for (const [ck,val] of await mapEntries(await bindingIn(state,'stock'))) {
+        const fid = await bindingIn(ck,'inFlight')
+        if (fid) inFlight.push({id:fid,claim:val})
+      }
+      const uncertain = (await mapEntries(await bindingIn(state,'uncertain'))).map(([id,claim])=>({id,claim}))
+      const txErrors = new Map(await mapEntries(await bindingIn(state,'txErrors')))
+      for (const [txId] of txErrors) {
+        for (const row of await (await effects(txId)).read()) {
+          if (!row.record) continue
+          reversions.push({
+            id:row.id,name:await readText(row.id),kind:'revert',
+            status:row.proof ? 'done' : 'pending',proof:row.proof,task:row.task,witness:row.witness
+          })
+        }
+      }
+      return {pending,done,cancelled,failed,reversions,inFlight,uncertain,txErrors,state,version:head}
     }
     async function mailbox(sessionId) {
       const sid = await encodeStr(sessionId)
@@ -5027,7 +5021,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     }
     async function txError(txId) {
       const {state} = await loadState()
-      return mapGet(await lookup(state,'txErrors'),await encodeStr(txId))
+      return mapGet(await bindingIn(state,'txErrors'),await encodeStr(txId))
     }
     return {enqueue,registerService,attachSession,revokeGrant,pump,reconcile,depositStock,status,mailbox,txError}
   }

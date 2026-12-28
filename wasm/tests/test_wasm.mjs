@@ -526,6 +526,19 @@ if (process.argv[2]==='--parallel') {
     assert.deepEqual(reversed,['seat-7'],'durable reversion task executed once undo capability came online')
     st = await f3.status()
     assert.equal(st.reversions[0].status,'done')
+    assert.ok(st.reversions[0].proof,'reversion completed via shared stdlib.effects journal proof')
+    // Verify cron.log commit format (stdlib.commit/state), shared {revoked: grant} ref, and stdlib.inventory stock
+    assert.ok(st.version,'frontier tip is a stdlib.commit version')
+    const decodedState = (await g3.call('state',st.version)).cid
+    assert.equal(decodedState,st.state,'frontier version decodes cleanly via stdlib.state (native cron.log compatible)')
+    const sharedRev = await g3.store.head({key:await g3.named({revoked:await g3.text('grant-pay')})})
+    assert.ok(sharedRev,'revocation stored at shared {revoked: grant} ref readable by native Lean cron')
+    const slotSym = await g3.symbol('budget-slot'), tokSym = await g3.symbol('budget-tok')
+    await f3.depositStock(slotSym,tokSym)
+    await f3.registerService('svc.funded',async p=>p)
+    await f3.enqueue({id:'funded-ok',capability:'svc.funded',payload:'paid',take:await g3.store.make([[tokSym,slotSym]])})
+    await f3.pump()
+    assert.ok((await f3.status()).done.some(x=>x.name==='funded-ok'),'stdlib.inventory stock deposit+withdraw succeeded')
     await g3.close()
     console.log('Passed durable frontier, (Δ, L) diff/proof, disconnected session mailboxes, clock, linear ack, and grant_revoked tx unwind')
 
@@ -623,7 +636,7 @@ if (process.argv[2]==='--parallel') {
       assert.equal(snap.len,3)
       assert.equal(snap.dropped,1)
       assert.equal(snap.poolSize,3,'@ephemeral pool bounded strictly by capacity')
-      assert.equal(await wg.readText(await wg.lookup(snap.node,'overflow')),'dropNonKeyframe')
+      assert.ok(await wg.lookup(snap.node,'policy'),'FIFO snapshot records its on-graph policy node CID')
       stopCam.resume()
       await stopCam.flush()
       assert.equal(receivedFrames.length,3)
@@ -632,6 +645,22 @@ if (process.argv[2]==='--parallel') {
       assert.equal(receivedFrames[2].frame.data,kf2,'zero-copy ArrayBuffer preserved for keyframe 2')
       assert.equal(stopCam.poolSize,0,'@ephemeral pool freed after delivery')
       await stopCam()
+
+      // 7a2. Custom on-graph buffer policy node changes eviction semantics without editing host code
+      const tmplScope = await wg.lookup(wg.stdlib,'template')
+      const evictMiddlePolicy = (await wg.call('literal',{
+        value:await wg.named({action:await wg.symbol('evict'),index:await wg.index(1)})
+      },{scope:tmplScope})).cid
+      const polTopic = await wg.symbol('webrtc.custom.policy')
+      const polSeen = []
+      const stopPol = await wg.depend(polTopic,async view=>{
+        if (view) polSeen.push(await wg.readText(view.root))
+      },{buffer:{capacity:2,policy:evictMiddlePolicy,paused:true}})
+      for (const s of ['p0','p1','p2']) await wg.emit(polTopic,await wg.clause({local:wg.empty},await wg.text(s)))
+      stopPol.resume()
+      await stopPol.flush()
+      assert.deepEqual(polSeen,['p0','p2'],'custom graph policy evicted slot 1 instead of slot 0')
+      await stopPol()
 
       // 7b. Backpressure flows natively through g.emit return status
       const bpTopic = await wg.symbol('webrtc.bp')
