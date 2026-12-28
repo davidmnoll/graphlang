@@ -2963,8 +2963,11 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
         const delivery = Promise.withResolvers()
         const stop = await project.depend(null,v=>{if (v && v.root!==original) delivery.resolve(v.root)},{live:true})
         const task = await server.named({title:await server.text('published'),rank:await server.text('a'),children:server.empty})
-        const outline = await server.named({children:await server.named({first:task})})
-        const next = await server.bind(original,'todos',outline)
+        const hidden = await server.named({body:await server.text('offscreen')})
+        const sibling = await server.named({title:await server.text('second'),children:hidden})
+        const outline = await server.named({children:await server.named({first:task,second:sibling})})
+        const base = await callId(server,'commit',{state:outline})
+        const next = await server.bind(original,'todos',base)
         assert.ok(await server.publishProject(original,next))
         assert.equal(await delivery.promise,next)
         await stop()
@@ -2982,9 +2985,9 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
             await Promise.race([sent.promise,reading])
           })
         } finally { hostRegister = register; releaseRead.resolve() }
-        assert.equal(await reading,outline)
+        assert.equal(await reading,base)
         const resume = Promise.withResolvers(), started = Promise.withResolvers()
-        let copying
+        let copying, edited, draft, editTicket
         const retained = await project.project(async v=>{
           copying = alice.client.adopt(v,next,{onLevel:async depth=>{
             if (!depth) { started.resolve(); await resume.promise }
@@ -2994,19 +2997,49 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
         })
         try {
           const scope = await alice.client.lookup(alice.client.stdlib,'taskOutline')
-          const subtree = await retained.lookup(next,'todos')
+          const subtree = await callId(retained,'state',await retained.lookup(next,'todos'))
           for (const options of [{scope},{view:'taskOutline'}]) {
             const rows = []
             await retained.query('rows',subtree,async ({id,task,display,completion})=>{
               const shown = await display.asObject()
               rows.push([await id.asString(),(await task.first()).cid,await shown.label.asString(),await completion.first()])
             },{...options,concurrency:4,pattern:{id:'key',task:'value',display:['value','describe'],completion:['value','completed']}})
-            assert.deepEqual(rows,[['first',task,'published',undefined]])
+            assert.deepEqual(rows.sort(),[['first',task,'published',undefined],['second',sibling,'second',undefined]])
           }
+          // Edit and submit through the normal graph programs before the
+          // initial copy has progressed past the project root.
+          const v = retained
+          pullsSent.length=0
+          assert.equal(await v.store.publish('outline',undefined,base),true)
+          const branch = await v.reference('outline')
+          const replacement = await v.named({title:await v.text('edited')})
+          const path = await v.record(await v.symbol('first'))
+          edited = await callId(v,'changeAt',{root:subtree,path,before:task,after:replacement},{scope})
+          draft = await callId(v,'publish',{state:edited,previous:base},branch)
+          assert.ok(draft)
+          assert.equal(await callId(v,'publish',{state:subtree,previous:base},branch),undefined)
+          v.store.evict()
+          assert.equal(await v.store.head('outline'),draft)
+          assert.equal(await callId(v,'state',draft),edited)
+          assert.equal(await alice.client.store.head('outline'),undefined)
+          await assert.rejects(alice.client.store.rows(hidden).next())
+          pullsReceived.length=0
+          const edit = await v.named({previous:base,state:edited})
+          editTicket = await project.submitProject(edit,v.store)
+          assert.equal(await server.lookup(editTicket,'input'),edit)
+          assert.equal(await server.lookup(await server.lookup(edited,'children'),'second'),sibling)
+          assert.ok(!pullsReceived.includes(sibling) && !pullsReceived.includes(hidden))
+          assert.ok(!pullsSent.some(({node})=>node===sibling || node===hidden))
+          assert.equal(await server.project(),next)
         } finally { resume.resolve(); await copying }
         assert.equal(await copying,next)
+        pullsSent.length=0
+        assert.equal(await alice.client.adopt(retained,draft),draft)
+        assert.equal(pullsSent.length,0)
+        assert.ok(await alice.client.store.publish('outline',undefined,draft))
+        assert.equal(await alice.client.lookup(await alice.client.lookup(edited,'children'),'second'),sibling)
         const subtree = await retained.lookup(next,'todos')
-        assert.equal(await alice.client.adopt(retained,subtree),outline)
+        assert.equal(await alice.client.adopt(retained,subtree),base)
         const submission = await alice.client.named({title:await alice.client.text('hello'),user:await alice.client.text('bob')})
         const receipt = await project.submitProject(submission)
         assert.equal(await project.receipt(receipt),receipt)
@@ -3037,7 +3070,7 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
         const through = downstream.client.remoteProject(address,{peer:downstream.peer,submit:true})
         assert.equal(await through.project(),next)
         const delivered = Promise.withResolvers()
-        const unsubscribe = await server.depend(server.inbox,v=>{if (v && v.root!==receipt) delivered.resolve(v.root)},{live:true})
+        const unsubscribe = await server.depend(server.inbox,v=>{if (v && v.root!==receipt && v.root!==editTicket) delivered.resolve(v.root)},{live:true})
         const item = await through.submitProject(downstream.client.empty)
         const ticket = await delivered.promise
         const result = Promise.withResolvers()

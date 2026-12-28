@@ -391,7 +391,7 @@ async function adopt(target,from,root,migrate=false,options) {
     if (!copy) return
     const {keys,blocks,known} = copy
     if (destination) {
-      destination.install(blocks,storage.get(from.store).staged)
+      destination.install(blocks)
       for (const h of keys) {
         remote.verified(target).add(h)
         known?.add(h)
@@ -407,8 +407,12 @@ async function adopt(target,from,root,migrate=false,options) {
     if (local && await present(target,h)) return h
     // An edit made in a view has local ancestors and remote leaves.
     // Only a complete transfer can promote a remote edge into this store.
-    if (remote && !migrate && h!==root && remote.routes.has(h) && storage.has(target))
+    if (remote && !migrate && h!==root && remote.routes.has(h) && storage.has(target)) {
+      // A completed background copy has already installed this exact
+      // closure in this destination. Promotion only needs the edited path.
+      if (remote.verified(target).has(h)) return h
       return adopt(target,from,h)
+    }
     const rows = []
     for await (const [v,k] of await from.store.rows(h)) {
       rows.push([await install(v),await install(k)])
@@ -634,7 +638,10 @@ function persistent(io,exchange,symbol,address,reader,library) {
     },
     save(h) { return write([h]) },
     async head(name) {
-      const key = typeof name==='string' ? await symbol(name) : name.key, bytes = await io.head(key)
+      const key = typeof name==='string' ? await symbol(name) : name.key
+      const heads = upstream.get(store)?.heads
+      if (heads) return heads.get(key)
+      const bytes = await io.head(key)
       if (bytes === undefined) return
       const [h] = await first('decodeHead '+key+' '+hex(bytes))
       const file = await io.open(h)
@@ -643,6 +650,16 @@ function persistent(io,exchange,symbol,address,reader,library) {
     },
     async publish(name,expected,next,incoming) {
       const key = typeof name==='string' ? await symbol(name) : name.key
+      // A query view can hold private branch tips while its remote
+      // leaves are still in flight. No write reaches the source or disk.
+      const remote = upstream.get(store)
+      if (remote?.heads) {
+        address(next)
+        if (!remote.routes.has(next) && !staged.has(next)) throw Error('Unknown node')
+        if (remote.heads.get(key)!==expected) return false
+        remote.heads.set(key,next)
+        return true
+      }
       const encode = async h => {
         address(h)
         return unhex((await first('encodeHead '+key+' '+h))[0])
@@ -652,6 +669,7 @@ function persistent(io,exchange,symbol,address,reader,library) {
     },
     close() {
       if (upstream.has(store)) {
+        upstream.get(store).heads = undefined
         staged.clear()
         made.clear()
         recent = undefined
@@ -659,14 +677,13 @@ function persistent(io,exchange,symbol,address,reader,library) {
       return io.close?.()
     }
   }
-  storage.set(store,{open,staged,frame,install(keys,blocks) {
-    for (const h of keys) {
+  storage.set(store,{open,staged,frame,install(blocks) {
+    for (const [h,block] of blocks) {
       address(h)
-      if (!blocks.has(h)) throw Error('Incomplete answer')
+      if (!block) throw Error('Incomplete answer')
     }
-    for (const h of keys) {
+    for (const [h,block] of blocks) {
       if (staged.has(h)) continue
-      const block = blocks.get(h)
       staged.set(h,block)
       made.set(block.words,h)
     }
@@ -2865,7 +2882,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       }
       return paths.size ? [term,root,[...paths].join(',')] : []
     }
-    upstream.set(result.store,{root,pull,routes,collect,basis,received,verified(target) {
+    upstream.set(result.store,{root,pull,routes,collect,basis,received,heads:term ? new Map() : undefined,verified(target) {
       if (!verified.has(target)) verified.set(target,new Set())
       return verified.get(target)
     }})
@@ -2878,7 +2895,10 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     }
     async function walk(pull,requested,target,level,{onLevel,policy}={}) {
       const known = receipts(send,target,token.split('.')[1])
-      const keys = new Set([requested]), blocks = []
+      // Hold references until installation, even if the view evicts a
+      // completed level while the next one is waiting on the network.
+      const staged = storage.get(result.store).staged
+      const keys = new Set([requested]), blocks = new Map()
       const candidates = new Set()
       let reused = false
       async function observeNode(h) {
@@ -2887,7 +2907,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
           return
         }
         const nonce = crypto.randomUUID()
-        const cached = received.has(h)
+        const cached = received.has(h) && staged.get(h)
         const mode = known?.has(h) ? '!' : cached || (target && await present(target,h)) ? '#' : '?'
         const path = h===requested ? routes.get(h) : ''
         let page = await pull(' '+nonce+' '+mode+' '+h+path)
@@ -2898,7 +2918,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
         const children = new Set()
         if (mode==='#') {
           if (page!=='='+await evidence(cached ? result.store : target,h,nonce,children)) return denied()
-          if (cached) blocks.push(h)
+          if (cached) blocks.set(h,cached)
         } else {
           const rows = [], ids = []
           for (;;) {
@@ -2925,7 +2945,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
           }
           if (await result.store.make(rows)!==h) throw Error('Invalid answer address')
           received.add(h)
-          blocks.push(h)
+          blocks.set(h,staged.get(h))
         }
         // Publish work to the pool only after authenticating the parent.
         if (!level) for (const child of children) candidates.add(child)
