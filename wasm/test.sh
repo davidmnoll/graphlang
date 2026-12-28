@@ -648,6 +648,19 @@ try {
     assert single('resolve',err_node,'revocationProof')==u
     assert rows(rows(single('resolve',rev_child,'process'))[0][0])==[(z,make((err_node,converse)))]
     print('Passed native cron early grant_revoked error node and error-port routing',flush=True)
+    # Zero-float Haar structural DAG embeddings & k-NN proximity in native CLI.
+    e_rec1=named(title=alice,role=bob,flag=u)
+    e_rec2=named(title=alice,role=bob,flag=z)
+    e_rec3=named(other=root,count=u)
+    emb1=single('embed',e_rec1).split()
+    emb2=single('embed',e_rec2).split()
+    assert len(emb1)==2 and len(emb1[0])==16 and len(emb1[1])==272
+    assert emb1[1]!=emb2[1]
+    near_out=[line.split() for line in run('near',e_rec1,'3',e_rec3,e_rec2,e_rec1)]
+    assert len(near_out)==3
+    assert near_out[0][0]==e_rec1 and int(near_out[0][1])==10000 and int(near_out[0][2])==0 and int(near_out[0][3])==64
+    assert near_out[1][0]==e_rec2 and int(near_out[1][1])>int(near_out[2][1])
+    print('Passed native zero-float Haar structural embeddings and k-NN proximity',flush=True)
     print('Passed conditional proof reuse and single-spend listener delivery',flush=True)
     print('Passed in-process graph scheduling, concurrent claims, restart and proof logs',flush=True)
     # Two valid withdrawals from one snapshot. Only publication serializes them.

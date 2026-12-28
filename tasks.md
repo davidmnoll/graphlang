@@ -96,9 +96,22 @@ semantics on the graph and host primitives minimal).
 ## Further Down the List
 
 ### 1. Structural embeddings & proximity queries (`sortlearn/`)
-- Compute structural embeddings bottom-up over the content-addressed DAG (exploring Haar,
-  fractal-vector, and quotient-DAG work in `sortlearn/`). Cache lazily by node CID in an
-  ordinary scope, and add a k-NN / proximity query operator.
+- [x] **Zero-float Haar / Walsh-Hadamard structural DAG embeddings & k-NN proximity**
+  (`formal/GraphlangWasm.lean`, `formal/Native.lean`, `wasm/graphlang-wasm.mjs`):
+  - Implemented deterministic zero-float 64-dim Walsh-Hadamard (`H_64 / 8`) + discrete
+    Clifford/Haar right-rotor bottom-up DAG embeddings (`embedNode`, `sig64`, `lcp64`,
+    `hamming64`, `cosinePermille`, `rankNear`) in Lean, compiled to both native CLI
+    (`embed`, `near`) and WASM (`g.embed`, `g.near`).
+  - Cached lazily by node CID in an ordinary graph scope (`graphlang.embeddings`) so
+    shared subgraphs are never re-traversed and cached embeddings persist across store
+    close/reopen; supports progressive Matryoshka `minLcp` / `maxHamming` filtering and
+    exact integer cosine reranking.
+  - Verified byte-for-byte native/WASM parity, polarity asymmetry `(A, B) ≠ (B, A)`,
+    key-value binding sensitivity, subtree cache reuse, and progressive k-NN locality
+    in `wasm/tests/test_wasm.mjs` and `wasm/test.sh`.
+- [ ] **Optional next step**: Quotient-DAG learned/conflict-grown Haar basis refinement
+  (`sortlearn/QuotDAG`) and persistent prefix-trie index over `sig64` for sub-linear
+  approximate k-NN over large graphs.
 
 ### 2. First real application: Robo1 station routing, then bookings and wallets
 - Persist station routing rules in Graphlang; watch live session capabilities and drive

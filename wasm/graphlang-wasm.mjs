@@ -4851,11 +4851,78 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     }
     return {enqueue,registerService,attachSession,revokeGrant,pump,reconcile,depositStock,status,mailbox,txError}
   }
+  // Zero-float Haar / Walsh-Hadamard structural DAG embeddings computed by
+  // Lean (formal/GraphlangWasm.lean), lazily cached by CID in an ordinary graph scope.
+  function decodePackedEmbed(packedHex) {
+    const raw = unhex(packedHex)
+    const sig = packedHex.slice(0,16)
+    const vec = new Int16Array(64)
+    for (let i = 0; i < 64; i++) {
+      const u = (raw[8 + 2 * i] << 8) | raw[9 + 2 * i]
+      vec[i] = u >= 32768 ? u - 65536 : u
+    }
+    return {sig,vec:Array.from(vec),hex:packedHex}
+  }
+  async function embed(node,options={}) {
+    const cid = handle(node)
+    const {cacheBranch='graphlang.embeddings',maxDepth=32,persist=true} = options
+    const cacheScope = cacheBranch ? await durable.head(cacheBranch) : undefined
+    if (cacheScope) {
+      let cachedNode
+      for await (const [,val] of scan(cacheScope,cid)) { cachedNode = val; break }
+      if (cachedNode) {
+        const packedHex = hex(await octets(cachedNode))
+        return {cid,...decodePackedEmbed(packedHex),cacheHit:true,computedCount:0,cacheScope}
+      }
+    }
+    const req = 'store embed '+cid+' '+maxDepth+(cacheScope ? ' '+cacheScope : '')
+    const computed = []
+    let rootSig, rootHex
+    for await (const parts of exchange(req)) {
+      if (parts[0] === 'cache') computed.push([parts[1],parts[2]])
+      else if (parts[0] === 'embed') { rootSig = parts[1]; rootHex = parts[2] }
+    }
+    if (!rootHex) throw Error('Failed to compute structural embedding')
+    let nextScope = cacheScope
+    if (persist && cacheBranch && computed.length) {
+      const additions = await Promise.all(computed.map(async ([c,h])=>[await byteRecord(unhex(h)),c]))
+      for (;;) {
+        const prior = await durable.head(cacheBranch)
+        const baseRows = prior ? await Array.fromAsync(store.rows(prior)) : []
+        const seen = new Set(baseRows.map(([,k])=>k))
+        const fresh = additions.filter(([,k])=>!seen.has(k))
+        if (!fresh.length) { nextScope = prior; break }
+        const merged = await store.make([...baseRows,...fresh])
+        if (await durable.publish(cacheBranch,prior,merged)) { nextScope = merged; break }
+      }
+    }
+    return {cid,...decodePackedEmbed(rootHex),sig:rootSig,cacheHit:false,computedCount:computed.length,cacheScope:nextScope}
+  }
+  async function near(query,candidates,options={}) {
+    const {k=5,cacheBranch='graphlang.embeddings',maxDepth=32,persist=true,minLcp=0,maxHamming=64} = options
+    const qEmb = await embed(query,{cacheBranch,maxDepth,persist})
+    const items = []
+    if (Array.isArray(candidates)) {
+      for (const c of candidates) items.push({cid:handle(c),key:undefined})
+    } else {
+      for await (const [val,key] of await store.rows(handle(candidates))) items.push({cid:val,key})
+    }
+    const ranked = []
+    for (const item of items) {
+      const cEmb = await embed(item.cid,{cacheBranch,maxDepth,persist})
+      const [scoreStr,hamStr,lcpStr] = await firstOf(exchange('store embedScore '+qEmb.hex+' '+cEmb.hex))
+      const score = Number(scoreStr), hamming = Number(hamStr), lcp = Number(lcpStr)
+      if (lcp < minLcp || hamming > maxHamming) continue
+      ranked.push({cid:item.cid,key:item.key,score,hamming,lcp,sig:cEmb.sig,vec:cEmb.vec,hex:cEmb.hex,cacheHit:cEmb.cacheHit})
+    }
+    ranked.sort((a,b)=>(b.score - a.score) || (a.hamming - b.hamming) || (b.lcp - a.lcp))
+    return ranked.slice(0,k)
+  }
   const graph = {store,stdlib,remoteProject,callPeer,bytes:byteRecord,octets,readText,dataVersion,versionOf,handler,authClient,...(!access && !source && !endpoint ? {sso} : {}),
     migrate:(root,from=handler(root))=>adopt(store,from,root,true),
     identity:peer=>channels.get(peer)?.identity,detachSession:()=>leave('detach'),closeSession:()=>leave('close'),
     adopt:(from,root,options)=>adopt(store,from,handle(root),false,options),
-    empty,subpeer,accept,submit,remoteHandler,mount,group,effect,signatures,reference,fromAlias,intern,register,onPeer,connected,reconnect,frame,clause,rewrite,emit,depend,observeDelta,frontier,close,peers:async()=>{await updates;return peers},text,symbol,lookup,bind,named,...results,capability,
+    empty,subpeer,accept,submit,remoteHandler,mount,group,effect,signatures,reference,fromAlias,intern,register,onPeer,connected,reconnect,frame,clause,rewrite,emit,depend,observeDelta,frontier,embed,near,close,peers:async()=>{await updates;return peers},text,symbol,lookup,bind,named,...results,capability,
     index,record,at,apply,stream,first,resolve}
   if (access && !access.shared && (!access.send || (access.ownerSession && access.side==='client'))) {
     graph.review = async (fn,input)=>{

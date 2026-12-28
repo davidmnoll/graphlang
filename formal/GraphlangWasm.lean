@@ -120,6 +120,198 @@ def integer? (items : N → m (Array N)) (z u v : N) (signed : Bool) : m (Option
     n := 2*n + if b == u then 1 else 0
   return some n
 
+/-! ### Zero-Float Haar / Walsh-Hadamard Structural DAG Embeddings -/
+
+/-- Dimension of structural DAG embeddings (power of 2 with exact integer √64 = 8). -/
+def embedDim : Nat := 64
+
+private def zeroEmbedVec : Array Int := Array.replicate embedDim 0
+
+/-- Exact zero-float 64-point Walsh-Hadamard transform scaled by √64 = 8. -/
+def wht64 (v : Array Int) : Array Int := Id.run do
+  let mut a := if v.size == embedDim then v else zeroEmbedVec
+  let mut step := 1
+  while step < embedDim do
+    let stride := step * 2
+    let mut i := 0
+    while i < embedDim do
+      for j in [:step] do
+        let x := a[i + j]!
+        let y := a[i + j + step]!
+        a := a.set! (i + j) (x + y)
+        a := a.set! (i + j + step) (x - y)
+      i := i + stride
+    step := stride
+  return a.map (· / 8)
+
+/-- Discrete Clifford/Haar rotor for the right side of a row `(L, R)`:
+    cyclic permutation by 7 (coprime to 64) with alternating sign flip. -/
+private def rotRight (v : Array Int) : Array Int := Id.run do
+  let mut out := zeroEmbedVec
+  for i in [:embedDim] do
+    let x := v[i]!
+    let signed := if i % 2 == 1 then -x else x
+    out := out.set! ((i + 7) % embedDim) signed
+  return out
+
+private def unitImpulse (idx : Nat) : Array Int :=
+  zeroEmbedVec.set! (idx % embedDim) 128
+
+/-- Asymmetric zero-float binding of row `(L, R)`: preserves linear subtree
+    similarity while distinguishing `(L, R)` from `(R, L)` and swapped bindings. -/
+def bindRowEmbed (vL vR : Array Int) : Array Int := Id.run do
+  let r := rotRight vR
+  let mut mixed := zeroEmbedVec
+  for i in [:embedDim] do
+    let a := vL[i]!
+    let b := r[i]!
+    let sB : Int := if r[(i + 13) % embedDim]! ≥ 0 then 1 else -1
+    let sA : Int := if vL[(i + 29) % embedDim]! ≥ 0 then 1 else -1
+    mixed := mixed.set! i (a + b + (sB * a) / 2 + (sA * b) / 2)
+  return wht64 mixed
+
+/-- Power-of-two integer scaling keeps coordinates within `[-1024, 1024]` without floats. -/
+def normalizeEmbed (v : Array Int) : Array Int := Id.run do
+  let mut maxAbs : Nat := 0
+  for x in v do
+    let a := x.natAbs
+    if a > maxAbs then maxAbs := a
+  let mut shift : Nat := 0
+  while (maxAbs >>> shift) > 1024 do shift := shift + 1
+  if shift == 0 then return v
+  let div : Int := Int.ofNat (1 <<< shift)
+  return v.map (· / div)
+
+/-- 64-bit Matryoshka Haar sign signature (MSB = coordinate 0). -/
+def sig64 (v : Array Int) : UInt64 := Id.run do
+  let h := wht64 v
+  let mut bits : UInt64 := 0
+  for i in [:embedDim] do
+    bits := (bits <<< 1) ||| (if h[i]! ≥ 0 then 1 else 0)
+  return bits
+
+def hamming64 (a b : UInt64) : Nat := Id.run do
+  let mut x := a ^^^ b
+  let mut count := 0
+  for _ in [:64] do
+    if (x &&& 1) == 1 then count := count + 1
+    x := x >>> 1
+  return count
+
+/-- Ultrametric longest common prefix length (`0..64`, matching `TrieExp.lcp`). -/
+def lcp64 (a b : UInt64) : Nat := Id.run do
+  let x := a ^^^ b
+  let mut count := 0
+  for i in [:64] do
+    if ((x >>> (63 - i).toUInt64) &&& 1) != 0 then break
+    count := count + 1
+  return count
+
+/-- Exact integer cosine similarity scaled to `[-10000, +10000]` (zero floats). -/
+def cosinePermille (a b : Array Int) : Int := Id.run do
+  let mut dot : Int := 0
+  let mut na : Nat := 0
+  let mut nb : Nat := 0
+  for i in [:embedDim] do
+    let x := a[i]!
+    let y := b[i]!
+    dot := dot + x * y
+    na := na + x.natAbs * x.natAbs
+    nb := nb + y.natAbs * y.natAbs
+  if na == 0 && nb == 0 then return 10000
+  if na == 0 || nb == 0 then return 0
+  let denom := Nat.sqrt (na * nb)
+  if denom == 0 then return 0
+  return (dot * 10000) / Int.ofNat denom
+
+/-- Pack `(sig64, vec[0..63])` into 136 canonical big-endian bytes (8B sig + 64×Int16). -/
+def packEmbed (sig : UInt64) (v : Array Int) : ByteArray := Id.run do
+  let mut out := ByteArray.emptyWithCapacity 136
+  for i in [:8] do
+    out := out.push ((sig >>> ((7 - i) * 8).toUInt64) &&& 0xff).toUInt8
+  for i in [:embedDim] do
+    let raw := v[i]!
+    let clamped := max (-32768) (min 32767 raw)
+    let u : Nat := if clamped < 0 then (clamped + 65536).toNat else clamped.toNat
+    out := out.push ((u >>> 8) &&& 0xff).toUInt8
+    out := out.push (u &&& 0xff).toUInt8
+  return out
+
+def unpackEmbed? (bytes : ByteArray) : Option (UInt64 × Array Int) := Id.run do
+  if bytes.size != 136 then return none
+  let mut sig : UInt64 := 0
+  for i in [:8] do
+    sig := (sig <<< 8) ||| bytes[i]!.toNat.toUInt64
+  let mut v := Array.emptyWithCapacity embedDim
+  for i in [:embedDim] do
+    let hi := bytes[8 + 2 * i]!.toNat
+    let lo := bytes[9 + 2 * i]!.toNat
+    let u := (hi <<< 8) ||| lo
+    let n : Int := if u >= 32768 then Int.ofNat u - 65536 else Int.ofNat u
+    v := v.push n
+  return some (sig, v)
+
+def sigHex (sig : UInt64) : String := Id.run do
+  let mut bytes := ByteArray.emptyWithCapacity 8
+  for i in [:8] do
+    bytes := bytes.push ((sig >>> ((7 - i) * 8).toUInt64) &&& 0xff).toUInt8
+  return Store.hex bytes
+
+/-- Bottom-up zero-float structural embedding over a content-addressed DAG.
+    Lazily reuses cached CIDs from both the in-memory memo and an external
+    graph scope (`lookupCache`), never re-traversing shared subgraphs. -/
+partial def embedNode [BEq N] [Hashable N]
+    (s : Stdlib.Access m N σ) (empty : N)
+    (lookupCache : N → m (Option (UInt64 × Array Int)))
+    (onComputed : N → UInt64 → Array Int → m Unit)
+    (maxDepth : Nat) (h : N) :
+    StateT (Std.HashMap N (UInt64 × Array Int)) m (UInt64 × Array Int) := do
+  if let some hit := (← get)[h]? then return hit
+  if h == empty then
+    let res := (sig64 zeroEmbedVec, zeroEmbedVec)
+    modify (·.insert h res)
+    return res
+  if let some hit ← liftM (lookupCache h) then
+    modify (·.insert h hit)
+    return hit
+  let mut acc := zeroEmbedVec
+  let mut cur ← liftM (s.openRows h none)
+  let mut count := 0
+  while let some ((_,l,r),tail) ← liftM (s.next cur) do
+    count := count + 1
+    let vL ← if l == empty then pure (unitImpulse 0)
+      else if maxDepth == 0 then pure (unitImpulse (2 + count % 30))
+      else Prod.snd <$> embedNode s empty lookupCache onComputed (maxDepth - 1) l
+    let vR ← if r == empty then pure (unitImpulse 1)
+      else if maxDepth == 0 then pure (unitImpulse (32 + count % 30))
+      else Prod.snd <$> embedNode s empty lookupCache onComputed (maxDepth - 1) r
+    let contrib := bindRowEmbed vL vR
+    for i in [:embedDim] do
+      acc := acc.set! i (acc[i]! + contrib[i]!)
+    cur := tail
+  let vec := normalizeEmbed acc
+  let sig := sig64 vec
+  let res := (sig, vec)
+  modify (·.insert h res)
+  liftM (onComputed h sig vec)
+  return res
+
+/-- Rank candidate embeddings by exact integer cosine similarity, with
+    optional Matryoshka Haar `minLcp` and `maxHamming` pre-filtering. -/
+def rankNear (query : UInt64 × Array Int) (candidates : List (N × UInt64 × Array Int))
+    (k : Nat) (minLcp : Nat := 0) (maxHamming : Nat := 64) :
+    List (N × Int × Nat × Nat) :=
+  let scored := candidates.filterMap fun (h, cSig, cVec) =>
+    let lcp := lcp64 query.1 cSig
+    let ham := hamming64 query.1 cSig
+    if lcp < minLcp || ham > maxHamming then none
+    else some (h, cosinePermille query.2 cVec, ham, lcp)
+  let sorted := scored.toArray.qsort fun a b =>
+    if a.2.1 != b.2.1 then a.2.1 > b.2.1
+    else if a.2.2.1 != b.2.2.1 then a.2.2.1 < b.2.2.1
+    else a.2.2.2 > b.2.2.2
+  (sorted.toList).take k
+
 private def witness (s : Stdlib.Access m N σ) (put : FNode → m N) (w : Trace N)
     (position : Nat → m N := fun i => put (fIndex i)) : m N := do
   let hits ← w.2.mapM fun h => do
@@ -979,6 +1171,29 @@ private def storage (request : String) (send : String → Host Bool) : Host Unit
   | ["decodeHead",k,data] =>
     let some h ← Store.decodeHead digest (← address k) (← bytesOf data) | return ← failed "damaged root or wrong reference namespace"
     discard (send (Store.cid h))
+  | "embed" :: h :: rest =>
+    let maxDepth ← match rest.head? with
+      | none => pure 32
+      | some d => sizeOfField d
+    let cacheScope := rest.drop 1 |>.head?
+    let empty ← intern fZero
+    let decodeCached := fun (node : String) => do
+      let some scope := cacheScope | return none
+      let vals ← remote.fibre scope node
+      let [packed] := vals | return none
+      let rows ← remote.rows packed
+      let pairs ← rows.mapM fun (v,k) => do return (← address v,← address k)
+      let some items := (← letters (max 8 pairs.length)).ordered? pairs | return none
+      let some bytes := (← letters 8).octets? items | return none
+      return unpackEmbed? bytes
+    let computed := fun (node : String) (sig : UInt64) (vec : Array Int) => do
+      discard (send s!"cache {node} {hex (packEmbed sig vec)}")
+    let ((sig, vec), _) ← (embedNode remote empty decodeCached computed maxDepth h).run ∅
+    discard (send s!"embed {sigHex sig} {hex (packEmbed sig vec)}")
+  | ["embedScore",hexA,hexB] =>
+    let some a := unpackEmbed? (← bytesOf hexA) | return ← failed "invalid embedding A"
+    let some b := unpackEmbed? (← bytesOf hexB) | return ← failed "invalid embedding B"
+    discard (send s!"{cosinePermille a.2 b.2} {hamming64 a.1 b.1} {lcp64 a.1 b.1}")
   | _ => failed "invalid storage request"
 
 private def start (request : String) : Host Unit := do

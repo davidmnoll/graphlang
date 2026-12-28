@@ -81,6 +81,27 @@ private def request (s : Store) (library : IO Nat) (line : String) (emit : Strin
   | ["publish",k,old,h] =>
     let expected ← if old == "-" then pure none else some <$> address old
     emit (if ← s.compareExchange (← address k) expected (← address h) then "+" else "-")
+  | "embed" :: h :: rest =>
+    let maxDepth := match rest.head? >>= String.toNat? with | some d => d | none => 32
+    let target ← address h
+    let emptyNode ← s.address fZero
+    let ((sig, vec), _) ← (embedNode s.access emptyNode (fun _ => pure none) (fun _ _ _ => pure ()) maxDepth target).run ∅
+    emit s!"{sigHex sig} {Store.hex (packEmbed sig vec)}"
+  | "near" :: q :: kStr :: cands =>
+    let some k := kStr.toNat? | throw (IO.userError "expected k")
+    let qh ← address q
+    let emptyNode ← s.address fZero
+    let runEmbed := fun h => embedNode s.access emptyNode (fun _ => pure none) (fun _ _ _ => pure ()) 32 h
+    let (qEmb, memo) ← (runEmbed qh).run ∅
+    let mut cache := memo
+    let mut scoredInput := []
+    for c in cands do
+      let ch ← address c
+      let ((cSig, cVec), nextCache) ← (runEmbed ch).run cache
+      cache := nextCache
+      scoredInput := (ch, cSig, cVec) :: scoredInput
+    for (ch, score, ham, lcp) in rankNear qEmb scoredInput.reverse k do
+      emit s!"{Store.cid ch} {score} {ham} {lcp}"
   | [op,h] =>
     unless op == "run" || op == "first" do throw (IO.userError "unknown operation")
     discard (serve s.access s.put (← address h) (fun v => do send v; return op == "run")

@@ -528,6 +528,67 @@ if (process.argv[2]==='--parallel') {
     assert.equal(st.reversions[0].status,'done')
     await g3.close()
     console.log('Passed durable frontier, (Δ, L) diff/proof, disconnected session mailboxes, clock, linear ack, and grant_revoked tx unwind')
+
+    // 6. Zero-float Haar / Walsh-Hadamard structural DAG embeddings, CID caching & k-NN proximity
+    const eOpts = {bytes:binary,indexedDB:new IDBFactory()}
+    let eg = await load(eOpts)
+    try {
+      const aSym = await eg.symbol('alpha'), bSym = await eg.symbol('beta')
+      const rowAB = await eg.store.make([[aSym,bSym]])
+      const rowBA = await eg.store.make([[bSym,aSym]])
+      const eAB = await eg.embed(rowAB), eBA = await eg.embed(rowBA)
+      assert.equal(eAB.vec.length,64)
+      assert.equal(eAB.hex.length,272) // 136 bytes * 2 hex chars
+      assert.equal(eAB.cacheHit,false)
+      assert.notEqual(eAB.hex,eBA.hex,'polarity asymmetry: (A, B) != (B, A)')
+      // Second embed hits the ordinary graph cache scope with zero recomputation
+      const eAB2 = await eg.embed(rowAB)
+      assert.equal(eAB2.cacheHit,true)
+      assert.equal(eAB2.computedCount,0)
+      assert.equal(eAB2.hex,eAB.hex)
+      // Key-value binding sensitivity: {x: alpha, y: beta} != {x: beta, y: alpha}
+      const kv1 = await eg.named({x:aSym,y:bSym})
+      const kv2 = await eg.named({x:bSym,y:aSym})
+      const ekv1 = await eg.embed(kv1), ekv2 = await eg.embed(kv2)
+      assert.notEqual(ekv1.hex,ekv2.hex,'swapped key-value bindings must produce distinct embeddings')
+      // Structural locality & k-NN proximity over both arrays and ordinary graph scopes
+      const recOpen = await eg.named({title:await eg.text('Fix auth'),status:await eg.text('open'),owner:await eg.text('alice')})
+      const recDone = await eg.named({title:await eg.text('Fix auth'),status:await eg.text('done'),owner:await eg.text('alice')})
+      const recNear = await eg.named({title:await eg.text('Fix auth'),status:await eg.text('review'),owner:await eg.text('bob')})
+      const recUnrelated = await eg.named({count:await eg.symbol('42'),mode:await eg.symbol('batch'),flag:eg.empty})
+      const rankedArr = await eg.near(recOpen,[recUnrelated,recNear,recDone,recOpen],{k:4})
+      assert.equal(rankedArr.length,4)
+      assert.equal(rankedArr[0].cid,recOpen)
+      assert.equal(rankedArr[0].score,10000)
+      assert.equal(rankedArr[0].hamming,0)
+      assert.equal(rankedArr[0].lcp,64)
+      assert.equal(rankedArr[1].cid,recDone,'record sharing 2/3 exact fields ranks ahead of 1/3 and 0/3')
+      assert.ok(rankedArr[1].score > rankedArr[3].score)
+      // Querying candidates stored in an ordinary graph scope returns their keys too
+      const catalog = await eg.named({open:recOpen,done:recDone,near:recNear,other:recUnrelated})
+      const rankedScope = await eg.near(recOpen,catalog,{k:2})
+      assert.equal(rankedScope.length,2)
+      assert.equal(rankedScope[0].cid,recOpen)
+      assert.equal(rankedScope[1].cid,recDone)
+      // Adding a wrapper around an already-cached subtree reuses cached child CIDs
+      const wrapped = await eg.named({parent:recOpen,tag:await eg.symbol('v2')})
+      const eWrap = await eg.embed(wrapped)
+      assert.equal(eWrap.cacheHit,false)
+      assert.ok(eWrap.computedCount < 10,'should reuse cached recOpen subtree instead of re-traversing it')
+      // Cache persists across store close/reopen
+      await eg.close()
+      eg = await load(eOpts)
+      const eWrapReopen = await eg.embed(wrapped)
+      assert.equal(eWrapReopen.cacheHit,true)
+      assert.equal(eWrapReopen.computedCount,0)
+      assert.equal(eWrapReopen.hex,eWrap.hex)
+      // Matryoshka progressive minLcp filtering narrows from family -> closest cluster
+      const sameFamily = await eg.near(recOpen,[recUnrelated,recNear,recDone,recOpen],{k:4,minLcp:16})
+      assert.deepEqual(sameFamily.map(r=>r.cid),[recOpen,recDone,recNear])
+      const tightCluster = await eg.near(recOpen,[recUnrelated,recNear,recDone,recOpen],{k:4,minLcp:32})
+      assert.deepEqual(tightCluster.map(r=>r.cid),[recOpen,recDone])
+    } finally { await eg.close() }
+    console.log('Passed zero-float Haar structural DAG embeddings, CID scope caching and k-NN proximity')
   }
   for (const parallelism of [1,2]) {
     const g = await load({bytes:binary,indexedDB:new IDBFactory(),parallelism})
@@ -2860,6 +2921,10 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
     const branch = await g.symbol('outline')
     const state = await g.named({title:await g.text('Graph — Δ'),children:g.empty})
     const version = await callId(g,'publish',{state},await g.reference('outline'))
+    const wasmEmb = await g.embed(state,{persist:false})
+    const [natSig,natHex] = native('embed '+state).split(' ')
+    assert.equal(natSig,wasmEmb.sig,'native and WASM Haar signatures match bit-for-bit')
+    assert.equal(natHex,wasmEmb.hex,'native and WASM packed 64-dim embeddings match byte-for-byte')
     assert.equal(native('head '+branch),version)
     assert.equal(native('query '+g.stdlib+' state '+version),state)
     assert.equal(await b.store.head('outline'),version)
