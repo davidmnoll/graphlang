@@ -1617,6 +1617,29 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     const stream = await lookup(plan,'subscription')
     let answers
     const deltas = []
+    const deliver = async (value,old,meta)=>{
+      const att = sub.eventAttachment
+      const fullMeta = att ? {...meta,payload:att.payload,keyframe:att.keyframe} : meta
+      const tx = options.transducer
+      if (!tx || !value) return sub.emit(value,old,fullMeta)
+      if (typeof tx === 'function') {
+        const out = await tx(value,fullMeta)
+        if (out === undefined || out === null) return true
+        const list = Array.isArray(out) ? out : [out]
+        for (const item of list) {
+          const nextVal = typeof item==='string' ? handle(item) : handle(item.node)
+          const nextMeta = typeof item==='string' ? fullMeta : {...fullMeta,...(item.payload !== undefined ? {payload:item.payload} : {}),...(item.keyframe !== undefined ? {keyframe:item.keyframe} : {})}
+          if (await sub.emit(nextVal,old,nextMeta)===false) return false
+        }
+        return true
+      }
+      // On-graph transducer: evaluate an ordinary Graphlang callable node
+      // (0 answers = filter/drop, 1 = map, N = fan-out).
+      for await (const mapped of evaluate(handle(tx),value,{signal:options.signal})) {
+        if (await sub.emit(mapped,old,fullMeta)===false) return false
+      }
+      return true
+    }
     for await (const event of evaluate(stream,input,baseline ? {signal:options.signal} : options)) {
       if (!sub.active) return
       answers = await bindingIn(event,'answers')
@@ -1626,7 +1649,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       const old = value ? undefined : await lookup(event,'before')
       const witness = await lookup(event,'witness')
       if (proofVersions) deltas.push({value,old,witness})
-      else if (await sub.emit(value,old,{witness,version})===false) {
+      else if (await deliver(value,old,{witness,version})===false) {
         sub.active = false
         return
       }
@@ -1647,7 +1670,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       const proof = await record(...proofVersions)
       const observation = await pair(diff,proof)
       for (const {value,old,witness} of deltas) {
-        if (await sub.emit(value,old,{witness,version,diff,proof,observation})===false) {
+        if (await deliver(value,old,{witness,version,diff,proof,observation})===false) {
           sub.active = false
           return
         }
@@ -1728,14 +1751,143 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     }
     return {row,diff,proof,added,removed,versions,before:start,after:tip}
   }
-  function refresh(sub,event) {
+  // Fixed-length FIFO continuation attached directly to a `depend` subscription,
+  // with an @ephemeral zero-copy payload pool strictly bounded by `capacity`.
+  function makeSubBuffer(sub,cfg) {
+    const {capacity=16,overflow='dropOldest',durable=false,branch='graphlang.fifo',paused=false} = cfg
+    if (!Number.isInteger(capacity) || capacity < 1) throw Error('Expected positive buffer capacity')
+    if (!['dropOldest','dropNewest','dropNonKeyframe','backpressure'].includes(overflow))
+      throw Error('Unknown buffer overflow policy: '+overflow)
+    const queue = []
+    const payloadPool = new Map()
+    let seq = 0, dropped = 0, handleSeq = 0, isPaused = Boolean(paused), draining = null, pendingDrain = false
+    let persisting = Promise.resolve()
+    const encodeStateNode = async ()=>named({
+      capacity:await index(capacity),
+      len:await index(queue.length),
+      dropped:await index(dropped),
+      overflow:await symbol(overflow),
+      items:await record(...queue.map(e=>e.event))
+    })
+    async function persist() {
+      if (!durable) return
+      const node = await encodeStateNode()
+      for (;;) {
+        const prior = await store.head(branch)
+        if (prior === node || await store.publish(branch,prior,node)) return node
+      }
+    }
+    function schedulePersist() {
+      if (!durable) return persisting
+      persisting = persisting.then(persist,persist)
+      return persisting
+    }
+    async function hydrate() {
+      if (!durable || queue.length) return
+      const tip = await store.head(branch)
+      if (!tip) return
+      const itemsNode = await bindingIn(tip,'items')
+      if (!itemsNode || itemsNode === empty) return
+      for (let i = 0; ; i++) {
+        const ev = await at(itemsNode,i)
+        if (!ev) break
+        queue.push({event:ev,handleId:undefined,keyframe:false,seq:++seq})
+      }
+      if (queue.length && !isPaused) scheduleDrain()
+    }
+    function release(entry) { if (entry?.handleId) payloadPool.delete(entry.handleId) }
+    function enqueue(event,attachment) {
+      if (!sub.active) return {accepted:false,dropped:false,backpressure:false}
+      const keyframe = Boolean(attachment?.keyframe)
+      if (queue.length >= capacity) {
+        if (overflow === 'backpressure') return {accepted:false,backpressure:true,dropped:false}
+        if (overflow === 'dropNewest') { dropped++; return {accepted:false,dropped:true,backpressure:false} }
+        if (overflow === 'dropNonKeyframe') {
+          const idx = queue.findIndex(e=>!e.keyframe)
+          release(queue.splice(idx >= 0 ? idx : 0,1)[0])
+          dropped++
+        } else {
+          release(queue.shift())
+          dropped++
+        }
+      }
+      let handleId
+      if (attachment && attachment.payload !== undefined) {
+        handleId = 'eph_'+(++handleSeq)
+        payloadPool.set(handleId,attachment.payload)
+      }
+      queue.push({event,handleId,keyframe,seq:++seq})
+      if (durable) schedulePersist().catch(()=>{})
+      if (!isPaused) scheduleDrain()
+      return {accepted:true,dropped:false,backpressure:false}
+    }
+    function scheduleDrain() {
+      if (isPaused || !sub.active) return
+      pendingDrain = true
+      if (draining) return
+      draining = (async()=>{
+        await Promise.resolve()
+        try {
+          while (pendingDrain && !isPaused && sub.active) {
+            pendingDrain = false
+            while (queue.length && !isPaused && sub.active) {
+              const entry = queue.shift()
+              const payload = entry.handleId ? payloadPool.get(entry.handleId) : undefined
+              release(entry)
+              if (durable) await schedulePersist()
+              const att = payload !== undefined || entry.keyframe ? {payload,keyframe:entry.keyframe} : undefined
+              await refresh(sub,entry.event,att)
+              if (!sub.active) break
+            }
+          }
+        } finally {
+          draining = null
+          if (pendingDrain && queue.length && !isPaused && sub.active) scheduleDrain()
+        }
+      })()
+    }
+    async function pop() {
+      const entry = queue.shift()
+      if (!entry) return undefined
+      const payload = entry.handleId ? payloadPool.get(entry.handleId) : undefined
+      release(entry)
+      if (durable) await schedulePersist()
+      let clauseNode
+      for await (const [val] of store.rows(entry.event)) { clauseNode = val; break }
+      return {event:entry.event,clause:clauseNode,payload,keyframe:entry.keyframe,seq:entry.seq}
+    }
+    async function flush() {
+      while (draining || (pendingDrain && queue.length && !isPaused && sub.active)) {
+        if (draining) await draining
+        else await Promise.resolve()
+      }
+      await persisting
+      await sub.pending
+    }
+    function resume() { isPaused = false; if (queue.length) scheduleDrain() }
+    function pause() { isPaused = true }
+    async function snapshot() {
+      await persisting
+      const node = await encodeStateNode()
+      return {node,capacity,len:queue.length,dropped,overflow,poolSize:payloadPool.size,
+        items:queue.map(e=>({event:e.event,keyframe:e.keyframe,seq:e.seq,hasPayload:Boolean(e.handleId)}))}
+    }
+    function clear() {
+      for (const e of queue.splice(0)) release(e)
+      payloadPool.clear()
+    }
+    return {enqueue,pop,flush,resume,pause,snapshot,hydrate,persist,clear,
+      get length(){return queue.length},get dropped(){return dropped},get poolSize(){return payloadPool.size}}
+  }
+  function refresh(sub,event,attachment) {
     const transientScope = offers
     sub.pending = sub.pending.then(async()=>{
       if (!sub.active) return
       if (event) {
         sub.eventContext = await contextFor(await contextScope(sub.term),sub.ch,sub.context)
+        sub.eventAttachment = attachment
         try { return await observe(sub,event) }
-        finally { delete sub.eventContext }
+        finally { delete sub.eventContext; delete sub.eventAttachment }
       }
       const tip = await contextTip()
       if (transientScope) for await (const _ of scan(transientScope,sub.term)) {
@@ -1788,6 +1940,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     if (ch.demands.has(id)) return denied()
     const history = options.since!==undefined || options.checkpoint!==undefined
     const sub = {ch,term,context,emit,live,history,options,active:true,pending:Promise.resolve()}
+    if (options.buffer) sub.buffer = makeSubBuffer(sub,options.buffer)
     ch.demands.set(id,sub)
     try {
       const policy = sub.policy = await observations(options)
@@ -1815,6 +1968,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
           sub.pending = watching
         }
       }
+      if (sub.buffer?.hydrate) await sub.buffer.hydrate()
       await refresh(sub)
     } catch (e) { sub.active = false; throw e }
     finally { if ((!live || !sub.active) && ch.demands.get(id) === sub) stop(ch,id) }
@@ -1822,6 +1976,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   function stop(ch,id) {
     const sub = ch.demands.get(id)
     if (sub?.delivery) ch.copies.delete(sub.delivery)
+    if (sub?.buffer) sub.buffer.clear()
     if (sub) sub.active = false
     if (sub?.row) {
       endpoints.delete(sub.token)
@@ -1865,25 +2020,37 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   }
   // Route a changed relation or a single unjournalled premise through
   // the same listener rows. Only retained relations have a prior cursor.
-  async function dispatch(deltas,event) {
+  async function dispatch(deltas,event,attachment) {
+    const stats = {delivered:0,backpressure:false,dropped:0}
     const keys = new Set()
     for (const delta of deltas) if (delta)
       for await (const [,k] of store.rows(delta)) keys.add(k)
-    if (!endpoints.size) return
+    if (!endpoints.size) return stats
     const scope = await listeners, policy = await observations()
     for (const key of keys) await query('route',{scope,term:key},token=>{
       const target = endpoints.get(token)
       if (!target) return
       const {ch,id,sub} = target
       const retire = () => { if (ch.demands.get(id)===sub) stop(ch,id) }
+      if (event && sub.buffer) {
+        const res = sub.buffer.enqueue(event,attachment)
+        if (res.accepted) stats.delivered++
+        if (res.backpressure) stats.backpressure = true
+        if (res.dropped) stats.dropped++
+        return
+      }
+      stats.delivered++
       // A handler can emit to its own input. Acknowledge enqueueing,
       // leaving the existing serial cursor to await each continuation.
-      refresh(sub,event).then(()=>{if (!sub.active) retire()},retire)
+      refresh(sub,event,attachment).then(()=>{if (!sub.active) retire()},retire)
     },{scope:policy})
+    return stats
   }
-  async function emit(term,clause) {
+  async function emit(term,clause,options={}) {
     const event = await pair(handle(clause),handle(term))
-    await dispatch([event],event)
+    const attachment = (options && (options.payload !== undefined || options.keyframe !== undefined))
+      ? {payload:options.payload,keyframe:Boolean(options.keyframe)} : undefined
+    return dispatch([event],event,attachment)
   }
   async function depend(term,onResult,options={}) {
     const {peer,live=true,context,signal} = options
@@ -1893,7 +2060,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     const ch = peer === undefined ? local : channels.get(peer)
     if (!ch) throw Error('Peer is not connected')
     if (ch !== local && context !== undefined) throw Error('Peer supplies the context')
-    if (ch!==local && (options.since!==undefined || options.checkpoint!==undefined || options.continuation || options.observations || options.stream))
+    if (ch!==local && (options.since!==undefined || options.checkpoint!==undefined || options.continuation || options.observations || options.stream || options.buffer || options.transducer))
       throw Error('History and custom continuations require a local rewrite journal')
     const cancel = async () => {
       signal?.removeEventListener('abort',cancel)
@@ -1906,6 +2073,19 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
         const env = context ?? await frame({local:empty})
         signal?.throwIfAborted()
         await listen(ch,id,term,env,(root,old,meta)=>onResult(root && {store,root,lookup,...results},old,meta),live,options)
+        const sub = ch.demands.get(id)
+        if (sub?.buffer) {
+          cancel.snapshot = ()=>sub.buffer.snapshot()
+          cancel.pop = ()=>sub.buffer.pop()
+          cancel.flush = ()=>sub.buffer.flush()
+          cancel.pause = ()=>sub.buffer.pause()
+          cancel.resume = ()=>sub.buffer.resume()
+          Object.defineProperty(cancel,'length',{get:()=>sub.buffer.length})
+          Object.defineProperty(cancel,'dropped',{get:()=>sub.buffer.dropped})
+          Object.defineProperty(cancel,'poolSize',{get:()=>sub.buffer.poolSize})
+        } else if (sub) {
+          cancel.flush = ()=>sub.pending
+        }
       } else {
         ch.sinks.set(id,async (root,old,token,witness)=>{
           if (!root) return onResult(undefined,old,{witness})
@@ -4918,274 +5098,11 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     ranked.sort((a,b)=>(b.score - a.score) || (a.hamming - b.hamming) || (b.lcp - a.lcp))
     return ranked.slice(0,k)
   }
-  // Bounded FIFO continuation & async on-graph transducer + zero-copy @ephemeral
-  // payload pool (raw WebRTC DataChannel/media buffers never enter graph.pack).
-  function fifo(options={}) {
-    const {capacity=16,overflow='dropOldest',durable=false,branch='graphlang.fifo',transducer:defaultTransducer} = options
-    if (!Number.isInteger(capacity) || capacity < 1) throw Error('Expected positive FIFO capacity')
-    if (!['dropOldest','dropNewest','dropNonKeyframe','backpressure'].includes(overflow))
-      throw Error('Unknown FIFO overflow policy: '+overflow)
-    const queue = []
-    const payloadPool = new Map()
-    const sinks = []
-    let seq = 0, dropped = 0, handleSeq = 0, draining = null, pendingDrain = false, closed = false
-    const encodeStateNode = async ()=>named({
-      capacity:await index(capacity),
-      len:await index(queue.length),
-      dropped:await index(dropped),
-      overflow:await symbol(overflow),
-      items:await record(...queue.map(entry=>entry.node))
-    })
-    async function persistState() {
-      if (!durable) return undefined
-      const node = await encodeStateNode()
-      for (;;) {
-        const prior = await store.head(branch)
-        if (prior === node || await store.publish(branch,prior,node)) return node
-      }
-    }
-    async function hydrate() {
-      if (!durable || queue.length) return
-      const tip = await store.head(branch)
-      if (!tip) return
-      const itemsNode = await bindingIn(tip,'items')
-      if (!itemsNode || itemsNode === empty) return
-      for (let i = 0; ; i++) {
-        const item = await at(itemsNode,i)
-        if (!item) break
-        queue.push({node:item,handleId:undefined,keyframe:false,seq:++seq})
-      }
-    }
-    function allocHandle(payload) {
-      if (payload === undefined) return undefined
-      const id = 'eph_'+(++handleSeq)
-      payloadPool.set(id,payload)
-      return id
-    }
-    function releaseEntry(entry) {
-      if (entry?.handleId) payloadPool.delete(entry.handleId)
-    }
-    async function push(eventNode,{payload,keyframe=false}={}) {
-      if (closed) return {accepted:false,closed:true,len:queue.length,dropped}
-      const node = handle(eventNode)
-      let evicted
-      if (queue.length >= capacity) {
-        if (overflow === 'backpressure') {
-          return {accepted:false,backpressure:true,len:queue.length,dropped}
-        }
-        if (overflow === 'dropNewest') {
-          dropped++
-          return {accepted:false,dropped:true,len:queue.length,droppedCount:dropped}
-        }
-        if (overflow === 'dropNonKeyframe') {
-          const idx = queue.findIndex(e=>!e.keyframe)
-          evicted = queue.splice(idx >= 0 ? idx : 0,1)[0]
-          releaseEntry(evicted)
-          dropped++
-        } else {
-          evicted = queue.shift()
-          releaseEntry(evicted)
-          dropped++
-        }
-      }
-      const handleId = allocHandle(payload)
-      const entry = {node,handleId,keyframe:Boolean(keyframe),seq:++seq}
-      queue.push(entry)
-      if (durable) await persistState()
-      scheduleDrain()
-      return {accepted:true,seq:entry.seq,handleId,evicted:evicted?.node,len:queue.length,droppedCount:dropped}
-    }
-    async function pop() {
-      if (!queue.length && durable) await hydrate()
-      const entry = queue.shift()
-      if (!entry) return undefined
-      const payload = entry.handleId ? payloadPool.get(entry.handleId) : undefined
-      releaseEntry(entry)
-      if (durable) await persistState()
-      return {node:entry.node,payload,keyframe:entry.keyframe,seq:entry.seq,handleId:entry.handleId}
-    }
-    async function applyTransducer(tx,entry,payload) {
-      if (!tx) return [{node:entry.node,payload,keyframe:entry.keyframe,seq:entry.seq}]
-      if (typeof tx === 'function') {
-        const out = await tx(entry.node,payload,{seq:entry.seq,keyframe:entry.keyframe,handleId:entry.handleId})
-        if (out === undefined || out === null) return []
-        const list = Array.isArray(out) ? out : [out]
-        return list.map(item=>typeof item==='string'
-          ? {node:handle(item),payload,keyframe:entry.keyframe,seq:entry.seq}
-          : {node:handle(item.node),payload:item.payload !== undefined ? item.payload : payload,keyframe:item.keyframe ?? entry.keyframe,seq:entry.seq})
-      }
-      // On-graph transducer: evaluate an ordinary Graphlang callable node asynchronously
-      // (0 answers = filter/drop, 1 answer = map, N answers = fan-out/flatMap).
-      const outputs = []
-      for await (const answer of evaluate(handle(tx),entry.node)) {
-        outputs.push({node:answer,payload,keyframe:entry.keyframe,seq:entry.seq})
-      }
-      return outputs
-    }
-    function scheduleDrain() {
-      if (!sinks.length || closed) return
-      pendingDrain = true
-      if (draining) return
-      draining = (async()=>{
-        await Promise.resolve()
-        try {
-          while (pendingDrain && !closed) {
-            pendingDrain = false
-            while (queue.length && sinks.length && !closed) {
-              const entry = queue.shift()
-              const payload = entry.handleId ? payloadPool.get(entry.handleId) : undefined
-              releaseEntry(entry)
-              if (durable) await persistState()
-              for (const sub of [...sinks]) {
-                const tx = sub.transducer ?? defaultTransducer
-                const emitted = await applyTransducer(tx,entry,payload)
-                for (const out of emitted) {
-                  await sub.sink(out.node,out.payload,{seq:out.seq,keyframe:out.keyframe,fifo:api})
-                }
-              }
-            }
-          }
-        } finally {
-          draining = null
-          if (pendingDrain && queue.length && sinks.length && !closed) scheduleDrain()
-        }
-      })()
-    }
-    function attachSink(sink,{transducer}={}) {
-      const sub = {sink,transducer}
-      sinks.push(sub)
-      if (queue.length) scheduleDrain()
-      return ()=>{ const i = sinks.indexOf(sub); if (i >= 0) sinks.splice(i,1) }
-    }
-    async function flush() {
-      while (draining || (pendingDrain && queue.length && sinks.length && !closed)) {
-        if (draining) await draining
-        else await Promise.resolve()
-      }
-    }
-    async function snapshot() {
-      if (!queue.length && durable) await hydrate()
-      const node = await encodeStateNode()
-      return {node,capacity,len:queue.length,dropped,overflow,poolSize:payloadPool.size,items:queue.map(e=>({node:e.node,keyframe:e.keyframe,seq:e.seq,hasPayload:Boolean(e.handleId)}))}
-    }
-    function bridgeToFrontier(targetFrontier,{capability:cap,op,session,durable:frameDurable=true,grants,tx,transducer}={}) {
-      return attachSink(async (itemNode)=>{
-        await targetFrontier.enqueue({
-          capability:cap ?? op,payload:itemNode,session,
-          durability:frameDurable ? 'durable' : 'ephemeral',grants,tx
-        })
-        await targetFrontier.pump()
-      },{transducer})
-    }
-    function closeFifo() {
-      closed = true
-      for (const entry of queue.splice(0)) releaseEntry(entry)
-      payloadPool.clear()
-      sinks.length = 0
-    }
-    const api = {push,pop,attachSink,flush,snapshot,bridgeToFrontier,hydrate,close:closeFifo,
-      get length(){return queue.length},get dropped(){return dropped},get poolSize(){return payloadPool.size}}
-    return api
-  }
-  function webrtc(targetFifo,options={}) {
-    const f = targetFifo ?? fifo(options)
-    let frameSeq = 0
-    function byteLengthOf(data) {
-      if (typeof data === 'string') return encoder.encode(data).byteLength
-      if (data instanceof ArrayBuffer) return data.byteLength
-      if (ArrayBuffer.isView(data)) return data.byteLength
-      return 0
-    }
-    async function makeDataDescriptor(streamName,data,seqNo) {
-      const fields = {
-        kind:await symbol('datachannel'),
-        stream:await symbol(streamName),
-        seq:await text(String(seqNo)),
-        bytes:await text(String(byteLengthOf(data)))
-      }
-      if (typeof data === 'string' && data.length <= 256) fields.text = await text(data)
-      return named(fields)
-    }
-    async function makeFrameDescriptor(streamName,frame,seqNo) {
-      const keyframe = frame.type === 'key' || Boolean(frame.keyframe)
-      return named({
-        kind:await symbol('media'),
-        stream:await symbol(streamName),
-        seq:await text(String(seqNo)),
-        pts:await text(String(frame.timestamp ?? 0)),
-        keyframe:keyframe ? await index(1) : empty,
-        bytes:await text(String(byteLengthOf(frame.data)))
-      })
-    }
-    function bindDataChannel(channel,{stream='data',direction='both',transducer}={}) {
-      let detachSink
-      const onMessage = async event=>{
-        const data = event && typeof event === 'object' && 'data' in event ? event.data : event
-        const seqNo = ++frameSeq
-        const desc = await makeDataDescriptor(stream,data,seqNo)
-        await f.push(desc,{payload:data,keyframe:true})
-      }
-      if (direction === 'in' || direction === 'both') {
-        if (typeof channel.addEventListener === 'function') channel.addEventListener('message',onMessage)
-        else channel.onmessage = onMessage
-      }
-      if (direction === 'out' || direction === 'both') {
-        detachSink = f.attachSink(async (descNode,payload)=>{
-          if (payload !== undefined) channel.send(payload)
-          else {
-            const txt = await bindingIn(descNode,'text')
-            channel.send(txt ? await readText(txt) : descNode)
-          }
-        },{transducer})
-      }
-      return ()=>{
-        detachSink?.()
-        if (direction === 'in' || direction === 'both') {
-          if (typeof channel.removeEventListener === 'function') channel.removeEventListener('message',onMessage)
-          else if (channel.onmessage === onMessage) channel.onmessage = null
-        }
-      }
-    }
-    function bindEncodedTrack({stream='video',readable,writable,onFrame,transducer}={}) {
-      let stopped = false
-      const writer = writable?.getWriter ? writable.getWriter() : null
-      const pushFrame = async frame=>{
-        if (stopped) return {accepted:false,closed:true}
-        const keyframe = frame.type === 'key' || Boolean(frame.keyframe)
-        const seqNo = ++frameSeq
-        const desc = await makeFrameDescriptor(stream,frame,seqNo)
-        return f.push(desc,{payload:frame,keyframe})
-      }
-      let readerTask
-      if (readable?.getReader) {
-        const reader = readable.getReader()
-        readerTask = (async()=>{
-          try {
-            while (!stopped) {
-              const {done,value} = await reader.read()
-              if (done) break
-              await pushFrame(value)
-            }
-          } finally { reader.releaseLock?.() }
-        })()
-      }
-      const detachSink = (writer || onFrame) ? f.attachSink(async (descNode,payload,meta)=>{
-        if (writer) await writer.write(payload)
-        if (onFrame) await onFrame(payload,descNode,meta)
-      },{transducer}) : undefined
-      return {
-        pushFrame,
-        flush:async()=>{ await readerTask; await f.flush() },
-        close:()=>{ stopped = true; detachSink?.(); writer?.releaseLock?.() }
-      }
-    }
-    return {fifo:f,bindDataChannel,bindEncodedTrack}
-  }
   const graph = {store,stdlib,remoteProject,callPeer,bytes:byteRecord,octets,readText,dataVersion,versionOf,handler,authClient,...(!access && !source && !endpoint ? {sso} : {}),
     migrate:(root,from=handler(root))=>adopt(store,from,root,true),
     identity:peer=>channels.get(peer)?.identity,detachSession:()=>leave('detach'),closeSession:()=>leave('close'),
     adopt:(from,root,options)=>adopt(store,from,handle(root),false,options),
-    empty,subpeer,accept,submit,remoteHandler,mount,group,effect,signatures,reference,fromAlias,intern,register,onPeer,connected,reconnect,frame,clause,rewrite,emit,depend,observeDelta,frontier,fifo,webrtc,embed,near,close,peers:async()=>{await updates;return peers},text,symbol,lookup,bind,named,...results,capability,
+    empty,subpeer,accept,submit,remoteHandler,mount,group,effect,signatures,reference,fromAlias,intern,register,onPeer,connected,reconnect,frame,clause,rewrite,emit,depend,observeDelta,frontier,embed,near,close,peers:async()=>{await updates;return peers},text,symbol,lookup,bind,named,...results,capability,
     index,record,at,apply,stream,first,resolve}
   if (access && !access.shared && (!access.send || (access.ownerSession && access.side==='client'))) {
     graph.review = async (fn,input)=>{
