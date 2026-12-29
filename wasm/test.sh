@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
+node tests/test_wasm.mjs --http
 node tests/test_wasm.mjs --parallel
 node tests/test_wasm.mjs
 "${WASMTIME_PYTHON:-python3}" - <<'PY'
@@ -38,6 +39,93 @@ def checkSearch : IO Unit := do
       unless expected.isEmpty do throw (IO.userError "lost derivation")
       total := total + actual.length
   IO.println s!"Passed {nodes.length ^ 2} five-rule comparisons ({total} derivations with hit traces)"
+
+def checkIndexes (base : Store) : IO Unit := do
+  let custom := {base with addressRows := fun _ => pure 12345}
+  let view ← custom.scratch
+  assert! (← view.putRows [(1,2)]) == 12345
+  let s ← base.scratch
+  let high := 2^240
+  let rows := (List.range 1024).map fun i => (1024-i,high + (i % 257)*17)
+  let h ← s.putRows (rows.reverse ++ rows)
+  assert! h == (← base.addressRows rows)
+  let ordered ← s.getRows h
+  assert! ordered.length == 1024
+  -- Probe below, between and above keys before and after radix promotion.
+  for _ in [:2] do
+    for i in [:520] do
+      let key := high + (i/2)*17 + i%2
+      assert! (← s.access.fibre h key) == Stdlib.Access.lookup ordered key
+  let next ← s.range h 0 (2^256)
+  for (v,k) in ordered, i in [:ordered.length] do
+    assert! (← next) == some (i,v,k)
+  assert! (← next).isNone
+  -- Interleaved guards share a clause, preserving first occurrence and
+  -- mapping order. A failed guard must not open the mapping behind it.
+  let a := {s.access with loaded := some fun n _ => do
+    match n with
+    | 0 => return some [(11,1),(12,2),(13,1),(14,3)]
+    | 1 | 2 => return some []
+    | 3 => return some [(1,2)]
+    | 14 => throw (IO.userError "unguarded read")
+    | _ => return some [(n,n)]}
+  let (out,_) ← (← a.projection 0) (fun k => pure [k]) ∅
+  assert! out == some [(12,12),(13,13),(11,11)]
+  IO.println "Passed staged radix ranges and exact guard grouping"
+
+def checkDelegation (s : Store) (lib : Nat) (root : System.FilePath) : IO Unit := do
+  let get := Wasm.resolve s.access s.put
+  let scope ← get lib "delegation"
+  let branch ← s.symbol "delegation-test"
+  let device := fun name => do
+    let path := root / (name : String)
+    discard <| IO.Process.run {cmd := "openssl", args := #["genpkey","-algorithm","ED25519","-out",path.toString]}
+    s.signatures lib (some path)
+  let (b,signB) ← device "b.pem"
+  let (c,signC) ← device "c.pem"
+  let (_,verify) ← s.signatures lib
+  let verifyKey ← get (← get (← get lib "group") "replica") "verify"
+  let source := fun op args => do
+    let (view,head) ← s.headGrant branch true
+    let some result ← view.query? scope op args (some fun cap config input => do
+      if cap == verifyKey then return ← verify view cap config input
+      for (key,run) in view.runtimeGrants do
+        if cap == (← view.symbol key) then return some (← run input)
+      head cap config input) | throw (IO.userError "no result")
+    return result
+  let empty ← s.putRows []
+  let mode ← get (← get lib "modality") "linear"
+  let first ← source "issue" (← s.named [("holder",b),("resource",branch),("modality",mode),("value",empty)])
+  let rev ← get first "revision"
+  let request ← s.named [("grant",← get first "root"),("revision",rev),("holder",c)]
+  let some cert ← s.query? scope "delegate" request (some (signB s)) | throw (IO.userError "no grant")
+  let value ← s.symbol "accepted"
+  let args ← s.named [("grant",← get cert "grant"),("revision",rev),("value",value)]
+  let some signed ← s.query? scope "authorize" args (some (signC s)) | throw (IO.userError "no signature")
+  let proof ← s.named [("message",← get signed "message"),("signature",← get signed "signature"),("proof",cert)]
+  let result ← source "redeem" proof
+  assert! (← get result "value") == value && (← get result "active") == empty
+  assert! (← source "redeem" proof) == empty
+  assert! (← s.head branch) == some result
+  IO.println "Passed native direct delegation and replay rejection"
+  let roles ← get (← get lib "group") "roles"
+  let run := fun scope op args => do
+    let some value ← s.query? scope op (← s.named args) | throw (IO.userError "missing role result")
+    return value
+  let name ← s.symbol "editor"
+  let group ← s.symbol "project"
+  let member ← s.named [("user",← s.symbol "alice"),("client",← s.symbol "desktop")]
+  let slot ← run roles "term" [("group",group),("name",name),("author",b)]
+  let assignment ← run roles "key" [("name",name),("author",b)]
+  let template ← run roles "template" [("resource",branch),("modality",mode)]
+  let head ← run lib "commit" [("state",← s.putRows [(template,assignment)])]
+  let resolve := fun author => do
+    let roster ← s.named [("keys",← s.putRows [(member,author)])]
+    let snapshot ← s.named [("root",roster),("group",group),("head",head)]
+    run roles "resolve" [("slot",slot),("snapshot",snapshot)]
+  assert! (← get (← resolve b) "member") == member
+  assert! (← resolve c) == empty
+  IO.println "Passed native group role assignment and roster removal"
 
 def checkInputs (s : Store) (lib : Nat) : IO Unit := do
   let tx ← Wasm.resolve s.access s.put lib "transaction"
@@ -107,14 +195,79 @@ def checkCaching (dest : Store) (inputs title source lib catalog : Nat) : IO Uni
     assert! (← cached.getRows many).length == 2
     assert! (← cached.access.fibre many title).length == 2
 
+def checkPrivacy (src dest : Store) (lib title source catalog image imageRef : Nat) : IO Unit := do
+  let ephemeral ← dest.scratch
+  let secret ← ephemeral.symbol "session-only"
+  let child ← ephemeral.named [("field",secret),("modality",← ephemeral.put fZero)]
+  let parent ← ephemeral.named [("child",child)]
+  let protectedView ← ephemeral.confine lib parent
+  assert! !(← protectedView.transferable child)
+  assert! !(← protectedView.transferable secret)
+  assert! ← protectedView.transferable (← ephemeral.named [("field",source)])
+  let narrowed ← protectedView.confine lib title
+  let mixed ← narrowed.named [("hidden",secret),("visible",source)]
+  assert! (← narrowed.readSymbol secret) == "session-only"
+  assert! !(← narrowed.transferable mixed)
+  assert! !(← narrowed.transferable title)
+  assert! ← narrowed.transferable source
+  assert! ← protectedView.transferable title
+  let refused ← try discard (src.copyFrom narrowed mixed); pure false catch _ => pure true
+  assert! refused
+  let isolated ← dest.withImports lib catalog fun _ => src.confine lib image
+  let hiddenImage ← try discard (isolated.resolveNode imageRef); pure false catch _ => pure true
+  assert! hiddenImage
+  IO.println "Passed session restrictions on exports, copies and imports"
+
+def checkBuild (root : System.FilePath) (lib : Nat) : IO Unit := do
+  let buildDir := root / "build"
+  let disk := Store.directory buildDir true
+  let hashes ← IO.mkRef 0
+  let counted := {disk with addressRows := fun rows => do
+    hashes.modify (·+1)
+    disk.addressRows rows}
+  let (stage,library) ← counted.withLibrary
+  assert! library == lib
+  assert! (← hashes.get) == 0
+  let rootRows ← stage.getRows lib
+  assert! !rootRows.isEmpty && (← hashes.get) == 1
+  assert! (← stage.getRows lib) == rootRows && (← hashes.get) == 1
+  let a := rootRows.head!
+  let b := rootRows[1]!
+  let pair ← stage.putRows [a,b]
+  let once ← hashes.get
+  assert! (← stage.putRows [b,a,b]) == pair && (← hashes.get) == once
+  let templates ← Wasm.resolve stage.access stage.put library "template"
+  let literal := fun text => do
+    let args ← stage.named [("value",← stage.symbol text)]
+    let some fn ← stage.query? templates "literal" args | throw (IO.userError "literal")
+    return fn
+  let fields ← stage.named [("title",← literal "First"),("body",← literal "Second")]
+  let some program ← stage.query? templates "record" (← stage.named [("fields",fields)])
+    | throw (IO.userError "record")
+  assert! !(← buildDir.pathExists)
+  assert! (← disk.copyFrom stage program) == program
+  let size := (← (buildDir / "graph.pack").metadata).byteSize
+  discard (disk.copyFrom stage program)
+  assert! (← (buildDir / "graph.pack").metadata).byteSize == size
+  let fresh ← (Store.directory buildDir true).scratch
+  let some result ← fresh.query? (← fresh.named [("page",program)]) "page" (← fresh.putRows [])
+    | throw (IO.userError "missing page")
+  assert! result == (← fresh.named [("title",← fresh.symbol "First"),("body",← fresh.symbol "Second")])
+  IO.println "Passed staged construction, selective publication and durable replay"
+
 def main (args : List String) : IO Unit := do
   let root : System.FilePath := args.head!
   let path := root / "scl"
   let src := Store.directory path true
   let dest := Store.directory (root / "dmn") true
-  let some lib ← installStdlib dest.putRows | throw (IO.userError "bad library")
+  let lib ← dest.ensureLibrary
+  let reopened := {dest with putRows := fun _ => throw (IO.userError "reinstalled library")}
+  assert! (← reopened.ensureLibrary) == lib
+  checkBuild root lib
   checkSearch
+  checkIndexes dest
   checkInputs dest lib
+  checkDelegation dest lib root
   let catalog ← dest.putRows [(← dest.symbol path.toString, ← dest.symbol "scl")]
   let live ← dest.importNode lib "scl" (.inl "section")
   let post ← dest.putRows [(live,← dest.symbol "slot")]
@@ -211,6 +364,24 @@ def main (args : List String) : IO Unit := do
   let types ← dest.constructors lib dest.symbol
   let q ← dest.scratch
   let c : Store.Codec := ⟨q,types,fun i => q.put (fIndex i),q.symbol⟩
+  let formats ← Wasm.resolve q.access q.put lib "formats"
+  for (name,before,after) in [
+      ("markdown","# First *λ*","# Second *λ*"),
+      ("html","<p title='{{title}}'>First</p>","<p title='{{title}}'>Second</p>"),
+      ("yaml","title: 'First' # kept","title: 'Second' # kept")] do
+    let scope ← Wasm.resolve q.access q.put formats name
+    let run := fun op fields => do
+      let some h ← q.query? scope op (← q.named fields) | throw (IO.userError s!"{name}.{op}")
+      pure h
+    let source ← c.encode (.str before)
+    let target ← c.encode (.str after)
+    let tree ← run "get" [("source",source)]
+    let edit ← run "get" [("source",target)]
+    assert! (← run "put" [("source",source),("value",tree)]) == source
+    assert! (← run "put" [("source",source),("value",edit)]) == target
+    let fresh ← run "create" [("value",tree)]
+    assert! (← run "get" [("source",fresh)]) == tree
+  IO.println "Passed standalone Markdown, YAML and HTML lenses"
   let lists ← Wasm.resolve q.access q.put lib "list"
   let strings ← Wasm.resolve q.access q.put lib "string"
   let xs := Array.replicate (types.layout.width+1) title
@@ -239,6 +410,7 @@ def main (args : List String) : IO Unit := do
   let image ← codec.encodeBlob bytes
   let imageRef ← dest.importNode lib "scl" (.inr image)
   assert! (← {codec with store := next}.decodeBlob imageRef) == bytes
+  checkPrivacy src dest lib title source catalog image imageRef
   IO.println "Passed lazy imports, live snapshots, pinned CIDs, missing grants and binary pages"
 ''')
     libs = Path('../formal/.lake/build/lib').resolve()
@@ -685,6 +857,257 @@ try {
     assert single('auth','delete','alice',pw2)=='ok'
     assert raw('auth','login','alice',pw2,'cli')[0].startswith('error ')
     print('Passed native Lean stdlib.directory auth, app membership, revocation and rotation',flush=True)
+    def check_permissions():
+        user=symbol('user')
+        client=symbol('client')
+        alice,bob=symbol('alice'),symbol('bob')
+        desk,relay=symbol('desk'),symbol('relay')
+        def context(who,where):
+            return make((make((make((user,user),(client,client)),named(user=who,client=where))),z))
+        def clause(value,**requirements):
+            refs=[(symbol(k),make((z,symbol(k))),v) for k,v in requirements.items()]
+            return make((make(*[(k,ref) for k,ref,v in refs]),make((value,make(*[(v,ref) for k,ref,v in refs])))))
+        left=symbol('protected')
+        key=named(permissions=left)
+        parent=named(query=clause(u,user=alice))
+        policy=named(parent=named(parent=parent),send=clause(u,client=desk))
+        ok=context(alice,desk)
+        wrong_user=context(bob,desk)
+        wrong_peer=context(alice,relay)
+        for op in ('instantiate','eval','route'):
+            right=z if op=="eval" else symbol("message")
+            value=clause(left) if op=='instantiate' else left
+            def read(ctx,rule=policy,target=right):
+                fields=dict(scope=make((value,target),(rule,key)),term=target)
+                if op=='eval': fields['evaluator']=make((u,z))
+                if ctx is not None:fields['context']=ctx
+                return run('query',lib,op,named(**fields))
+            for env in ([wrong_peer,wrong_user] if op=='instantiate' else [wrong_peer,wrong_user,None]):
+                assert not read(env),(op,env)
+            [answer]=read(ok)
+            assert (answer if op=='route' else at(answer,0))==left
+            assert not read(wrong_user,target=u if op=='eval' else symbol('alias'))
+            assert not read(wrong_user,named(parent=parent,query=clause(u,user=bob)))
+            assert not read(ok,named(query=z))
+            assert read(ok,named(query=clause(u,user=alice)))
+            assert read(wrong_user,z)
+        def replay(rule):
+            scope=make((clause(left),right),(rule,key))
+            return run('query',lib,'replay',named(scope=scope,term=right,context=ok,bound=ok))
+        assert replay(policy)
+        assert not replay(named(parent=policy,send=clause(u,client=relay)))
+        # The function is selected by the owner's scope. Its sole input
+        # from the querying side is the ordinary term.
+        secret=symbol('never-export-this-verifier')
+        question=symbol('signed-in')
+        account=make((secret,question),(symbol('private-salt'),symbol('salt')))
+        public=symbol('yes')
+        program=single('resolve',lib,'route')
+        def ask(ctx,rule,operation='instantiate'):
+            binding=clause(account) if operation=='instantiate' else account
+            scope=make((binding,question),(rule,named(permissions=account)))
+            return run('query',lib,operation,named(scope=scope,term=question,context=ctx))
+        grant=clause(program,client=desk)
+        rule=named(parent=parent,compute=grant,release=make((public,secret)))
+        for operation in ('instantiate','route'):
+            [answer]=ask(ok,rule,operation)
+            assert answer==(public if operation=='route' else record(public,z))
+            assert not ask(wrong_peer,rule,operation)
+            assert not ask(wrong_user,rule,operation)
+            assert not ask(ok,named(compute=grant),operation)
+            assert not ask(ok,named(release=make((public,secret))),operation)
+            assert not ask(ok,named(compute=grant,release=z),operation)
+            assert ask(ok,named(parent=rule),operation)==[answer]
+        # Even exporting the complete answer proof leaves the client's
+        # private input, policy and evaluator out of the requester's store.
+        [proof]=ask(ok,rule)
+        with tempfile.TemporaryDirectory() as caller:
+            commands=['put '+single('get',proof),'lookup '+proof+' '+z]
+            commands.extend('rows '+h for h in (secret,account,rule,program))
+            result=subprocess.run([exe,'--batch',caller],input='\n'.join(commands)+'\n',
+                                  text=True,capture_output=True,check=True)
+            replies=result.stdout.split('.\n')
+            assert replies[:2]==[proof+'\n',public+'\n']
+            assert len(replies)==7 and all(r.startswith('error unknown node') for r in replies[2:6])
+        print('Passed inherited contextual query and delivery permissions',flush=True)
+    check_permissions()
+    def check_offline():
+        endpoint=Path('../tools/local/graphlang').resolve()
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)
+            for name in ('sender','recipient','relay'):
+                subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes',
+                    '-subj','/CN='+name,'-keyout',name+'.key','-out',name+'.pem'],
+                    cwd=path,check=True,capture_output=True)
+            def endpoint_call(op,peer,local,data):
+                return subprocess.run([endpoint,op,peer+'.pem','--cert',local+'.pem',
+                                       '--key',local+'.key'],input=data,capture_output=True,cwd=path)
+            message=b'An offline message\x00with binary content\n'
+            def seal():
+                sent=endpoint_call('--seal-to','recipient','sender',message)
+                sent.check_returncode()
+                return sent.stdout.strip()
+            packet=seal()
+            assert packet!=seal()
+            def restart():
+                return subprocess.Popen([exe,'--batch',path/'queue'],stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE,text=True)
+            def exchange(*words):
+                print(*words,file=server.stdin,flush=True)
+                replies=[]
+                for line in server.stdout:
+                    if line=='.\n': return replies
+                    assert not line.startswith('error '),line
+                    replies.append(line.strip())
+                raise AssertionError('relay exited')
+            def one(*args):
+                [reply]=exchange(*args)
+                return reply
+            def stop():
+                server.stdin.close()
+                assert server.wait()==0
+            def fields(**items):
+                return one('make',*(h for k,v in items.items() for h in (v,one('symbol',k))))
+            def operation(name,**items):
+                return exchange('query',programs,name,fields(**items))
+            def edit(port,scope,who,**body):
+                frame=fields(term=branch,scope=scope,actor=fields(user=who),input=fields(**body))
+                return one('query',ports,port,frame)
+            def pending(scope,who):
+                slot=one('symbol','user')
+                context=one('make',one('make',one('make',slot,slot),fields(user=who)),zero)
+                return operation('instantiate',scope=scope,term=inbox,context=context)
+            # Transfer only the public programs. The recipient is offline.
+            server=restart()
+            mailbox=single('resolve',single('resolve',lib,'services'),'mailbox')
+            public=named(mailbox=mailbox,**{k:single('resolve',lib,k) for k in ('subpeer','instantiate','change')})
+            programs=one('put',single('get',public))
+            ports=one('resolve',one('resolve',programs,'mailbox'),'ports')
+            branch=one('symbol','pending')
+            sender=one('symbol','sender')
+            recipient=one('symbol','recipient')
+            [inbox]=operation('subpeer',parent=branch,role=recipient)
+            zero=one('make')
+            sealed=one('put',packet.decode())
+            post=edit('post',zero,sender,recipient=recipient,message=sealed)
+            [queue]=operation('change',node=zero,after=one('resolve',post,'after'))
+            assert one('publish',branch,'-',queue)=='+'
+            stop()
+            server=restart()
+            tip=one('head',branch)
+            assert not pending(tip,sender)
+            [proof]=pending(tip,recipient)
+            delivery=one('lookup',proof,zero)
+            assert delivery==sealed
+            # The sender cannot acknowledge another user's message.
+            forged=edit('ack',tip,sender,message=sealed,recipient=recipient)
+            assert one('resolve',forged,'before')!=one('resolve',post,'after')
+            wire=one('get',delivery).encode()
+            def reject(peer,local,data):
+                failed=endpoint_call('--open-from',peer,local,data)
+                assert failed.returncode and not failed.stdout
+            reject('sender','relay',wire)
+            reject('relay','recipient',wire)
+            reject('sender','recipient',wire[:-8])
+            # A well-formed record with a changed byte must also be rejected.
+            octets=[row.split() for row in exchange('rows',delivery)]
+            octets[0][0]=next(v for v,k in octets if v!=octets[0][0])
+            altered=one('make',*(item for pair in octets for item in pair))
+            reject('sender','recipient',one('get',altered).encode())
+            received=endpoint_call('--open-from','sender','recipient',wire)
+            received.check_returncode()
+            assert received.stdout==message
+            ack=edit('ack',tip,recipient,message=delivery)
+            [empty]=operation('change',node=tip,before=one('resolve',ack,'before'))
+            assert one('publish',branch,tip,empty)=='+'
+            assert empty==zero and not pending(one('head',branch),recipient)
+            stop()
+    check_offline()
+    print('Passed authenticated offline delivery through a restarted store',flush=True)
+    # Run the directory programs against immutable snapshots. Only the kernel
+    # decides which effects to return and applies them through stdlib.change.
+    def check_directory():
+        directory=single('resolve',lib,'directory')
+        site=single('resolve',directory,'site')
+        ports=single('resolve',directory,'ports')
+        scope=z
+        def request(source,op,who=None,**fields):
+            frame=dict(scope=scope,input=named(**{k:symbol(v) for k,v in fields.items()}))
+            if who is not None: frame['actor']=named(user=symbol(who))
+            return run('query',source,op,named(**frame))
+        def update(source,op,who=None,**fields):
+            nonlocal scope
+            [effect]=request(source,op,who,**fields)
+            scope=single('query',lib,'change',make(*rows(effect),(scope,symbol('node'))))
+        alice=dict(username='alice',user='a',salt='salt-a',verifier='hash-a')
+        bob=dict(username='bob',user='b',salt='salt-b',verifier='hash-b')
+        appFields=dict(app='site',name='Site')
+        update(site,'add','a',**alice,**appFields,epoch='e1')
+        update(site,'add','a',**bob,**appFields,epoch='e2')
+        public=named(username=symbol('bob'),user=symbol('b'))
+        assert request(directory,'byName',username='bob')==[public]
+        assert set(request(site,'members',app='site'))=={public,named(username=symbol('alice'),user=symbol('a'))}
+        session=dict(app='site',client='sync',credential='proof')
+        assert not request(site,'signIn',**dict(bob,verifier='wrong'),**session)
+        update(site,'signIn',**bob,**session)
+        auth=dict(user='b',app='site',client='sync',verifier='proof')
+        assert request(site,'check',**auth)==[public]
+        assert not request(site,'check',**dict(auth,app='other'))
+        update(ports,'revokeCredential','b',verifier='proof')
+        assert not request(site,'check',**auth)
+        update(site,'signIn',**bob,**dict(session,credential='web',client='editor'))
+        auth.update(verifier='web',client='editor')
+        assert request(site,'check',**auth)==[public]
+
+        right=dict(user='b',app='site',right='read')
+        assert not request(ports,'grantRight','b',**right,generation='g')
+        update(ports,'grantRight','a',**right,generation='g')
+        token=dict(right,verifier='limited',client='db',window='minute1')
+        update(ports,'issueScoped','b',**token)
+        assert request(directory,'authenticateScoped',**token)==[public]
+        for k in ['window','client','right','user','app','verifier']:
+            assert not request(directory,'authenticateScoped',**{**token,k:'wrong'})
+        assert not request(site,'check',**token)
+        update(ports,'revokeRight','a',**right)
+        assert not request(directory,'authenticateScoped',**token)
+
+        update(ports,'setSigningKey','b',publicKey='key')
+        assert request(directory,'signingKey',user='b')==[symbol('key')]
+        update(directory,'bootstrapAdmin',user='a')
+        assert not request(directory,'bootstrapAdmin',user='b')
+        assert not request(ports,'setSetting','b',name='socket',value='open')
+        update(ports,'setSetting','a',name='socket',value='open')
+        assert request(directory,'setting',name='socket')==[symbol('open')]
+
+        for _ in range(10): update(directory,'attempt',address='ip',window='minute')
+        assert not request(directory,'attempt',address='ip',window='minute')
+        update(directory,'attempt',address='other',window='minute')
+        update(directory,'attempt',address='ip',window='next')
+
+        assert not request(site,'remove','a',username='alice',app='site')
+        assert not request(site,'remove','b',username='bob',app='site')
+        update(site,'remove','a',username='bob',app='site')
+        assert not request(site,'check',**auth)
+        assert public not in request(site,'members',app='site')
+        assert not request(site,'signIn',**bob,**dict(session,credential='other'))
+
+        legacy=dict(user='c',username='carol',salt='native',legacySalt='old',legacyHash='digest')
+        assert not request(ports,'importAccount','b',**legacy)
+        update(ports,'importAccount','a',**legacy)
+        native=dict(user='c',username='carol',salt='native',verifier='fresh')
+        assert not request(directory,'login',**native)
+        upgrade=dict(legacy,verifier='fresh',generation='v1')
+        assert not request(directory,'upgradePassword',**dict(upgrade,legacyHash='wrong'))
+        update(directory,'upgradePassword',**upgrade)
+        assert request(directory,'login',**native)
+        assert not request(directory,'upgradePassword',**upgrade)
+        reset=dict(user='c',verifier='new',generation='v2')
+        assert not request(ports,'resetPassword','b',**reset)
+        update(ports,'resetPassword','a',**reset)
+        assert not request(directory,'login',**native)
+        assert request(directory,'login',**dict(native,verifier='new'))
+    check_directory()
+    print('Passed on-graph directory, site sessions and scoped access',flush=True)
     print('Passed conditional proof reuse and single-spend listener delivery',flush=True)
     print('Passed in-process graph scheduling, concurrent claims, restart and proof logs',flush=True)
     # Two valid withdrawals from one snapshot. Only publication serializes them.
@@ -723,7 +1146,7 @@ try {
     def projection(plan,arg):
         program=make((record(plan),z))
         return at(single('run',make((arg,program))),0)
-    assert 'no handler in scope' in raw('run',make((z,make((record(z),symbol('custom'))))))[0]
+    assert 'no handler in scope' in raw('run',make((z,make((record(z),symbol('custom'))))))[0].lower()
     # A damaged first leaf must be irrelevant to a seek near the far end.
     keys = sorted([index(i) for i in range(63)],key=number)
     wide = make(*[(u,k) for k in keys],(z,keys[-1]))

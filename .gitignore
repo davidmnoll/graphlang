@@ -1,5 +1,6 @@
 .lake/
 .graphlang/
+.env
 artifacts/
 .vscode/
 *.pyc

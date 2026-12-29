@@ -3,7 +3,86 @@ import os
 from pathlib import Path
 import sys
 
-binary = Path(__file__).resolve().parents[2] / "formal/.lake/build/bin/graphlang"
-if not binary.is_file():
+formal = Path(__file__).resolve().parents[2] / "formal"
+binary = formal / ".lake/build/bin/graphlang"
+
+
+def transport():
+    """Exchange an opaque byte record. Only the endpoints hold keys."""
+    import argparse
+    import subprocess
+    sys.path.insert(0, str(formal))
+    from closure import tree, library_hashes
+
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--seal-to", metavar="RECIPIENT_CERT")
+    mode.add_argument("--open-from", metavar="SENDER_CERT")
+    parser.add_argument("--cert", required=True)
+    parser.add_argument("--key", required=True)
+    args = parser.parse_args()
+
+    def cms(data, *flags):
+        # Buffer until OpenSSL has authenticated the complete input.
+        return subprocess.run(["openssl", "cms", "-binary", *flags], input=data,
+                              capture_output=True, check=True).stdout
+
+    def alphabet(size):
+        indices = [tree([])]
+        while len(indices) < max(size, 8):
+            indices.append(tree([indices[-1] + indices[0]]))
+        return indices
+
+    def encode(data):
+        # Same eight-slot bytes and position keys as the kernel's byteRecord.
+        ids = alphabet(len(data))
+        lines = ["-"] + [f"0:{i}" for i in range(len(ids)-1)]
+        def row(pairs):
+            pairs.sort(key=lambda pair: ids[pair[1]] + ids[pair[0]])
+            lines.append(" ".join(f"{v}:{k}" for v,k in pairs))
+            ids.append(tree([ids[k]+ids[v] for v,k in pairs]))
+            return len(lines)-1
+        codes = {b:row([((b>>i)&1,i) for i in range(8)]) for b in sorted(set(data))}
+        row([(codes[b],i) for i,b in enumerate(data)])
+        return ";".join(lines)
+
+    def decode(packet):
+        # A relay can reorder the closure. Resolve its offsets by address.
+        text = packet.decode("ascii").strip().replace(";", "\n")
+        hashes = library_hashes(text)
+        rows = text.splitlines()[-1].split()
+        ids = alphabet(len(rows))
+        codes = {tree(sorted(ids[i]+ids[(b>>i)&1] for i in range(8))):b for b in range(256)}
+        result = {hashes[int(k)]:codes[hashes[int(v)]] for v,k in
+                  (pair.split(":") for pair in rows)}
+        return bytes(result[ids[i]] for i in range(len(rows)))
+
+    data = sys.stdin.buffer.read()
+    try:
+        if args.seal_to:
+            encrypted = cms(data, "-encrypt", "-outform", "DER", "-aes-256-gcm",
+                            "-recip", args.seal_to, "-keyopt", "rsa_padding_mode:oaep",
+                            "-keyopt", "rsa_oaep_md:sha256")
+            signed = cms(encrypted, "-sign", "-md", "sha256", "-outform", "DER",
+                         "-nosmimecap", "-nodetach", "-nocerts", "-signer", args.cert,
+                         "-inkey", args.key)
+            print(encode(signed))
+        else:
+            # Never accept a signer certificate supplied by the relay.
+            peer = args.open_from
+            encrypted = cms(decode(data), "-verify", "-inform", "DER", "-verify_retcode",
+                            "-nointern", "-certfile", peer, "-CAfile", peer,
+                            "-no-CApath", "-no-CAstore", "-partial_chain")
+            plain = cms(encrypted, "-decrypt", "-inform", "DER", "-recip", args.cert,
+                        "-inkey", args.key)
+            sys.stdout.buffer.write(plain)
+    except (ValueError, IndexError, KeyError, subprocess.CalledProcessError):
+        raise SystemExit("Message encryption or authentication failed")
+
+
+if sys.argv[1:2] in (["--seal-to"], ["--open-from"]):
+    transport()
+elif not binary.is_file():
     raise SystemExit("Run make build in the Graphlang checkout first.")
-os.execv(binary, [str(binary), *sys.argv[1:]])
+else:
+    os.execv(binary, [str(binary), *sys.argv[1:]])

@@ -1,6 +1,937 @@
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
-import {load,connectMcp,serveMcp,openProject,gitRepository,subprocess} from '../dist/graphlang-wasm.mjs'
+import {load,graphSocket,webPage,connectMcp,serveMcp,openProject,gitRepository,subprocess} from '../dist/graphlang-wasm.mjs'
+
+if (process.argv[2] === '--http') {
+  // The same handlers run directly in WASM without a listener or native routes.
+  const {mkdtempSync,rmSync,statSync} = await import('node:fs')
+  const {tmpdir} = await import('node:os')
+  const storeDir = mkdtempSync(tmpdir()+'/graphlang-registry-')
+  const g = await load({bytes:readFileSync(new URL('../dist/graphlang.wasm',import.meta.url)),name:storeDir})
+  try {
+    const body = await g.symbol('test')
+    await assert.rejects(g.lookup(await g.lookup(g.stdlib,'webQueries'),'demo'),/Missing binding/)
+    const echo = await g.call('webEcho',{method:await g.symbol('POST'),path:await g.symbol('/'),body})
+    assert.equal(await g.lookup(echo,'body'),body)
+    const upgrade = await g.call('index',{method:await g.symbol('UPGRADE'),path:await g.symbol('/ws')})
+    assert.equal(await g.lookup(upgrade,'status'),await g.symbol('101'))
+    // Dispatch with no listener. Rebinding the host changes the invoked continuation.
+    const domain = await g.symbol('site.test')
+    const input = {domain,method:await g.symbol('POST'),path:await g.symbol('/'),body,
+      stack:await g.named({active:g.empty,pending:g.empty}),ticket:g.empty}
+    const dispatch = async domains=>g.lookup(await g.call('http',{...input,domains}),'reply')
+    const registry = await g.lookup(g.stdlib,'domainRegistry')
+    const branch = await g.readText(await g.lookup(registry,'branch'))
+    const edit = async (op,fields)=>callId(g,op,fields,{scope:registry,
+      handlers:await g.headGrant(branch,{write:true})})
+    const handler = await g.lookup(g.stdlib,'webEcho')
+    const site = {domain,handler,scope:g.empty}
+    const secondHost = await g.symbol('second.test')
+    assert.equal(await g.lookup(await dispatch(g.empty),'status'),await g.symbol('421'))
+    const firstRoot = await edit('set',site)
+    assert.equal(await g.store.head(branch),firstRoot)
+    assert.equal(await g.lookup(await dispatch(firstRoot),'body'),body)
+    await edit('set',{...site,domain:secondHost})
+    const replacement = {...site,handler:await g.lookup(g.stdlib,'index'),scope:body}
+    const updated = await edit('set',replacement)
+    const listed = []
+    await g.query('list',{},async ({cid:row})=>{
+      listed.push([await g.at(row,0),await g.at(row,1),await g.at(row,2)])
+      return true
+    },{scope:registry,handlers:await g.headGrant(branch)})
+    assert.deepEqual(listed.sort(),[[domain,replacement.handler,body],[secondHost,handler,g.empty]].sort())
+    assert.equal(await edit('set',{...site,handler:g.empty}),undefined)
+    assert.equal(await edit('set',{...site,handler:body}),undefined)
+    assert.equal(await g.store.head(branch),updated)
+    await edit('remove',{domain})
+    assert.equal(await edit('remove',{domain:secondHost}),g.empty)
+    assert.equal(await g.store.head(branch),g.empty)
+    const runtime = await g.lookup(g.stdlib,'runtime')
+    const grants = {scope:runtime,handlers:await g.runtimeGrants()}
+    const raw=new TextEncoder().encode('list=a&list=b&list=b&text=a+b%3D%26')
+    const parsed=await g.form(raw)
+    assert.equal(await callId(g,'form',await g.bytes(raw),grants),parsed)
+    assert.equal(await g.readText(await g.at(await g.lookup(parsed,'text'),0)),'a b=&')
+    await assert.rejects(g.form(new TextEncoder().encode('bad=%ff')))
+    const scopeByValue=await g.store.make([[body,g.empty]])
+    for (const term of [g.empty,body])
+      assert.equal(await callId(g,'choose',{scope:scopeByValue,term,fallback:g.empty},grants),term===g.empty ? body : g.empty)
+    const forms=await g.lookup(g.stdlib,'forms')
+    const textType=await g.lookup(await g.lookup(g.stdlib,'string'),'type')
+    const topics=await g.lookup(forms,'strings')
+    const required=await g.named({email:textType})
+    const query=await g.named({name:await g.symbol('signup'),requires:required,
+      fields:await g.named({email:textType,topic:topics}),views:await g.named({
+        email:await g.lookup(await g.lookup(forms,'views'),'email')})})
+    const formCall=(op,args)=>callId(g,op,args,{scope:forms})
+    const inputs=async values=>g.decodeValue(await formCall('controls',{query,values}))
+    assert.equal((await inputs(g.empty)).length,2)
+    const partial=await formCall('supply',{query,prior:g.empty,fields:await g.form(new TextEncoder().encode('topic=a&topic=b'))})
+    const prior=await g.lookup(partial,'values')
+    assert.deepEqual(await g.decodeValue(await g.lookup(prior,'topic')),['a','b'])
+    const [control]=await inputs(prior)
+    assert.equal(control.fields.children[0].fields.value,'email')
+    assert.equal(control.fields.children[1].fields.attributes.find(a=>a.fields.name==='type').fields.value.fields.val,'email')
+    const templates=await g.lookup(g.stdlib,'template')
+    const build=(op,args)=>callId(g,op,args,{scope:templates})
+    const constant=value=>build('literal',{value})
+    const extra=await g.named({email:textType,topic:topics,detail:textType})
+    const next=await g.named({fields:extra,requires:extra})
+    const table=await g.store.make([[next,prior]])
+    const program=await build('call',{fn:await g.lookup(await g.lookup(g.stdlib,'lens'),'select'),
+      args:await build('field',{key:await g.symbol('term'),value:await build('input',{key:await g.symbol('values')}),
+        base:await build('field',{key:await g.symbol('scope'),value:await constant(table),base:await g.lookup(templates,'empty')})})})
+    const answersFor=async raw=>g.form(new TextEncoder().encode(raw))
+    const resumed=await formCall('resume',{query,fields:await answersFor('topic=a&topic=b'),prior:g.empty,program})
+    assert.equal(await g.lookup(resumed,'query'),next)
+    assert.equal((await g.decodeValue(await g.lookup(resumed,'controls'))).length,2)
+    const finish={query,prior,complete:await constant(next),incomplete:await constant(query)}
+    assert.equal(await formCall('run',{...finish,fields:await answersFor('email=')}),query)
+    assert.equal(await formCall('run',{...finish,fields:await answersFor('email=a%40example.org')}),next)
+    // A dependent pair inside a list. Its second child changes shape
+    // according to the first answer and contains a tagged alternative.
+    {
+      const io=await g.lookup(g.stdlib,'io')
+      const make=(op,args)=>callId(g,op,args,{scope:io})
+      const product=await make('product',{first:textType,second:textType})
+      const sum=await make('sum',{left:textType,right:product})
+      const mode=await callId(g,'string',{value:await g.symbol('work')},{scope:await g.lookup(g.stdlib,'data')})
+      const sigma=await make('sigma',{first:textType,cases:await g.store.make([[sum,mode]])})
+      const result=await make('list',{element:sigma})
+      const fields=await g.named({contacts:result})
+      const query=await g.named({fields,requires:fields})
+      const raw='contacts.0.first=work&contacts.0.second.side=right'
+      const answers=await answersFor(raw)
+      const changed=await formCall('resume',{query,fields:answers,prior:g.empty,program:await constant(query)})
+      const nodes=await g.decodeValue(await g.lookup(changed,'controls'))
+      assert.deepEqual(nodes.map(n=>n.fields.children[0].fields.value).sort(),[
+        'contacts.0.first','contacts.0.second.side','contacts.0.second.value.first','contacts.0.second.value.second'])
+      const check=async input=>formCall('supply',{query,fields:await answersFor(input),prior:g.empty})
+      const full=raw+'&contacts.0.second.value.first=A&contacts.0.second.value.second=B'
+      const report=await check(full)
+      assert.equal(await g.lookup(report,'invalid'),g.empty)
+      assert.equal(await g.lookup(report,'missing'),g.empty)
+      const value=await g.lookup(await g.lookup(report,'values'),'contacts')
+      assert.equal(await make('check',{result,value}),value)
+      for (const bad of [raw,full.replace('work','home'),full.replace('right','left'),full+'&contacts.0.first=work'])
+        assert.notEqual(await g.lookup(await check(bad),'invalid'),g.empty)
+
+      // An unanswered entry does not block its independent neighbour.
+      const flag=await g.lookup(await g.lookup(g.stdlib,'bool'),'type')
+      const item=await make('product',{first:textType,second:flag})
+      const both=await g.named({note:textType,rows:await make('list',{element:item})})
+      const slots=await g.record(await g.symbol('home'),await g.symbol('work'))
+      const table=await g.named({fields:both,requires:both,items:await g.named({rows:slots})})
+      const partial=await formCall('supply',{query:table,prior:g.empty,fields:await answersFor('note=ready')})
+      const priorValues=await g.lookup(partial,'values')
+      assert.equal(await g.decodeValue(await g.lookup(priorValues,'note')),'ready')
+      assert.equal((await g.decodeValue(await formCall('controls',{query:table,values:priorValues}))).length,4)
+      const filled=await formCall('supply',{query:table,prior:priorValues,
+        fields:await answersFor('rows.work.second=true&rows.home.second=false&rows.home.first=A&rows.work.first=B')})
+      assert.equal(await g.lookup(filled,'missing'),g.empty)
+      assert.equal(await g.lookup(filled,'invalid'),g.empty)
+    }
+    const bodyField=await g.bytes(new TextEncoder().encode('email=a%40example.org'))
+    await assert.rejects(g.call('submit',{query,body:bodyField},grants),/No handler/)
+    const now = Number(await g.readText(await callId(g,'clock',{},grants)))
+    assert.ok(now>0 && now<=Date.now())
+    assert.equal((await g.octets(await callId(g,'random',{},grants))).length,32)
+    assert.deepEqual(await g.octets(await callId(g,'sha256',body,grants)),
+      new Uint8Array(await crypto.subtle.digest('SHA-256',await g.octets(body))))
+    assert.equal(await callId(g,'receive',input,grants),body)
+    assert.equal(await g.lookup(await g.call('send',input,grants),'body'),body)
+    assert.equal(await g.lookup(await g.call('observe',input,grants),'domain'),domain)
+    const stale = {scope:runtime,handlers:await g.headGrant(branch,{write:true})}
+    await g.call('head.read',{},stale)
+    await edit('set',site)
+    await assert.rejects(g.call('head.compareExchange',g.empty,stale),/Head changed/)
+    assert.equal(await g.store.head(branch),firstRoot)
+    await assert.rejects(g.call('head.compareExchange',g.empty,
+      {scope:runtime,handlers:await g.headGrant(branch)}),/No handler/)
+    const schedule = await g.lookup(g.stdlib,'webTicks')
+    const cron = await g.readText(await g.lookup(runtime,'branch'))
+    assert.equal(await callId(g,'install',{schedule},{scope:runtime,
+      handlers:await g.headGrant(cron,{write:true})}),schedule)
+    assert.equal(await g.store.head(cron),schedule)
+    const scope = await g.lookup(g.stdlib,'session')
+    const revision = await g.symbol('revision-1'), fresh = await g.symbol('session-1')
+    const waiting = await g.named({created:await g.symbol('1000'),revision,domain,user:body})
+    const attached = await g.call('attach',{stack:g.empty,fresh,waiting,session:g.empty},{scope})
+    const stack = await g.lookup(attached,'after')
+    const clock = await g.symbol('clock.within')
+    const live = (accepted,version=revision)=>callId(g,'httpLive',{stack,revision:version},{
+      handlers:new Map([[clock,async (args,config)=>{
+        assert.equal(await g.readText(await g.lookup(args,'created')),'1000')
+        assert.equal(await g.readText(await g.at(config,2)),'3600')
+        return accepted ? await g.index(1) : undefined
+      }]])
+    })
+    assert.equal(await live(true),stack)
+    assert.equal(await live(false),input.stack)
+    assert.equal(await live(true,g.empty),input.stack)
+    const other=await load({bytes:readFileSync(new URL('../dist/graphlang.wasm',import.meta.url)),name:storeDir+'/other'})
+    try {
+      const local=await g.symbol('session-local'), pinned=await g.symbol('instance-local')
+      const mixed=await g.named({nested:await g.named({local}),body})
+      const modality=await g.lookup(g.stdlib,'modality')
+      const privateMode=await g.lookup(modality,'private')
+      const annotated=await callId(g,'annotate',{value:mixed,mode:privateMode},{scope:modality})
+      assert.equal(await g.lookup(annotated,'modality'),privateMode)
+      assert.equal(await g.lookup(annotated,'body'),body)
+      await assert.rejects(other.adopt(g,await g.named({page:annotated})),/modality/)
+      await g.store.save(annotated)
+      const transient=await g.named({modality:await g.lookup(modality,'session'),body})
+      await assert.rejects(g.store.save(transient),/modality/)
+      const permitted=await g.named({modality:await g.named({transfer:await g.index(1)}),body})
+      assert.equal(await other.adopt(g,permitted),permitted)
+      const child=await g.named({local,modality:await g.lookup(modality,'public')})
+      const parent=await g.named({inner:await g.named({child})})
+      const roots=await g.confine(parent,{session:true})
+      const [[left,original]]=await Array.fromAsync(g.store.rows(roots))
+      assert.equal(original,parent)
+      assert.equal(await g.lookup(left,'modality'),await g.lookup(modality,'session'))
+      assert.equal(await g.lookup(left,'inner'),await g.lookup(parent,'inner'))
+      await assert.rejects(other.adopt(g,local),/modality/)
+      await assert.rejects(other.adopt(g,child),/modality/)
+      await assert.rejects(other.adopt(g,await g.named({alias:local})),/modality/)
+      const sibling=await g.named({inner:body})
+      assert.equal(await other.adopt(g,sibling),sibling)
+      assert.equal(await g.store.head('graphlang.private'),undefined)
+      assert.equal(await g.lookup(await g.lookup(mixed,'nested'),'local'),local)
+      await assert.rejects(other.adopt(g,mixed),/modality/)
+      await assert.rejects(g.store.save(mixed),/modality/)
+      await assert.rejects(g.store.publish('escape',undefined,mixed),/modality/)
+      assert.equal(await g.store.head('escape'),undefined)
+      await g.confine(await g.named({record:await g.named({pinned})}))
+      assert.ok(await g.store.head('graphlang.private'))
+      await assert.rejects(other.adopt(g,pinned),/modality/)
+      await assert.rejects(other.adopt(g,await g.store.make([[body,pinned]])),/modality/)
+      await assert.rejects(other.adopt(g,mixed),/modality/)
+      assert.equal(await other.adopt(g,body),body)
+    } finally { await other.close() }
+  } finally {
+    await g.close()
+    rmSync(storeDir,{recursive:true,force:true})
+  }
+  const {execFileSync,spawn} = await import('node:child_process')
+  const {fileURLToPath} = await import('node:url')
+  const {once} = await import('node:events')
+  const {createSocket} = await import('node:dgram')
+  const {request} = await import('node:http')
+  const {createInterface} = await import('node:readline')
+  const exe = fileURLToPath(new URL('../../formal/.lake/build/bin/graphlang',import.meta.url))
+  const cwd = mkdtempSync(tmpdir()+'/graphlang-http-')
+  const cli = (...lines)=>execFileSync(exe,['--batch','.graphlang'],{
+    input:lines.join('\n')+'\n',cwd,encoding:'utf8'
+  }).split('\n.\n').slice(0,-1)
+  const udp = createSocket('udp4')
+  let server,ws
+  const timeout = setTimeout(()=>{server?.kill(); throw Error('HTTP test timed out')},240000)
+  try {
+    const [key,val,hidden,secret,perm,query,z] = cli('symbol greeting','symbol <A&B>',
+      'symbol hidden','symbol PRIVATE','symbol permissions','symbol query','make')
+    const [deny,target] = cli('make '+z+' '+query,'make '+secret+' '+perm)
+    const [scope] = cli(`make ${val} ${key} ${secret} ${hidden} ${deny} ${target}`)
+    const [bob] = cli('auth register bob another-long-password')
+    const bootstrap = ()=>execFileSync(exe,['--create-superuser'],{
+      cwd,encoding:'utf8',stdio:['ignore','pipe','pipe']
+    })
+    const log = bootstrap()
+    const credentials = ()=>readFileSync(cwd+'/.env','utf8')
+    assert.equal(statSync(cwd+'/.env').mode & 0o777,0o600)
+    const env = Object.fromEntries(credentials().trim().split('\n').map(line=>line.split('=')))
+    assert.deepEqual(Object.keys(env).sort(),['GRAPHLANG_ADMIN_PASSWORD','GRAPHLANG_ADMIN_USER'])
+    cli('domain set 127.0.0.1 index '+scope,'domain set OTHER.test webEcho','cron install webTicks')
+    const alice = {username:env.GRAPHLANG_ADMIN_USER,password:env.GRAPHLANG_ADMIN_PASSWORD}
+    assert.ok(alice.password.length>=32 && !log.includes(alice.password))
+    assert.throws(bootstrap)
+    assert.ok(credentials().includes(alice.password))
+    assert.match(cli('domain list')[0],/other\.test /)
+    let signupHandler
+    const {writeFileSync,mkdirSync,symlinkSync}=await import('node:fs')
+    {
+      const bytes=readFileSync(new URL('../dist/graphlang.wasm',import.meta.url))
+      const siteGraph=await load({bytes,name:cwd+'/site'})
+      const {store,stdlib,symbol,lookup,named,record}=siteGraph
+      const data=await lookup(stdlib,'data')
+      const str=await lookup(await lookup(stdlib,'string'),'type')
+      const seq=await lookup(await lookup(stdlib,'list'),'type')
+      const family=await lookup(data,'namedType')
+      const typed=(kind,value)=>store.make([[kind,value]])
+      const string=async value=>typed(str,await symbol(value))
+      const list=async (...items)=>typed(seq,await record(...items))
+      const ctor=async (name,fields)=>typed(await typed(family,await symbol(name)),await named(fields))
+      const attr=async (name,value)=>ctor('Attribute.mk',{name:await string(name),
+        value:value===undefined ? await ctor('Option.none',{}) : await ctor('Option.some',{val:await string(value)})})
+      const element=async (name,attrs,...children)=>ctor('Html.Node.element',{
+        name:await string(name),attributes:await list(...attrs),children:await list(...children)})
+      const textNode=await ctor('Html.Node.text',{value:await string('Hello <reader> & λ')})
+      const title=await element('h1',[await attr('title','"Hello"')],textNode)
+      const link=await element('link',[await attr('rel','stylesheet'),await attr('href','/style.css')])
+      const doc=await list(await ctor('Html.Node.doctype',{value:await string(' html')}),
+        await element('html',[],await element('head',[],link),
+          await element('body',[],title,await element('input',[await attr('disabled')]),title)))
+      const decoded=await siteGraph.decodeValue(doc)
+      const children=decoded[1].fields.children[1].fields.children
+      assert.equal(children[0],children[2])
+      assert.equal(children[0].fields.children[0].fields.value,'Hello <reader> & λ')
+      const scopeTemplate=await lookup(stdlib,'template')
+      const template=async (op,args)=>(await siteGraph.call(op,args,{scope:scopeTemplate})).cid
+      const paragraph=await list(...Array(50).fill(textNode))
+      const large=await list(...Array(20).fill(paragraph))
+      const decl=async (property,value)=>ctor('CSS.declaration',{property:await string(property),value:await string(value)})
+      const style=await list(await decl('color','tomato'),await ctor('CSS.rule',{
+        selector:await string('&:hover'),children:await list(await decl('color','navy'))}),
+        await ctor('CSS.media',{query:await string('(max-width: 600px)'),children:await list(await decl('display','block'))}))
+      const on=async (name,handler)=>ctor('DOM.prevent',{name:await string(name),handler:await string(handler)})
+      const ui=async (name,ref,event,label)=>ctor('Html.Node.element',{
+        name:await string(name),attributes:await list(await attr('class','base')),ref:await string(ref),
+        style,events:await list(event),children:await list(await ctor('Html.Node.text',{value:await string(label)}))})
+      const controls=await list(await element('html',[],await element('head',[]),await element('body',[],
+        await ui('button','first',await on('click','select'),'Select'),
+        await ui('button','second',await on('click','reset'),'Reset'),
+        await ui('output','result',await on('state','paint'),'Ready'))))
+      const field=async (key,value)=>template('field',{base:await lookup(scopeTemplate,'empty'),key:await symbol(key),value})
+      const input=async key=>template('input',{key:await symbol(key)})
+      const select=await field('state',await input('target'))
+      const reset=await template('literal',{value:await named({state:await symbol('Ready')})})
+      const paint=await field('patch',await field('result',await field('text',await input('state'))))
+      const client=await named({select,reset,paint,unreferenced:await symbol('SECRET')})
+      const styled=await list(await ctor('Html.Node.element',{name:await string('p'),style,attributes:await list(),children:await list(textNode)}))
+      const routes=await named({
+        '/interactive/':await named({body:controls,client}),
+        '/swapped/':await named({body:controls,client:await named({select:reset,reset:select,paint})}),
+        '/styled/':await named({body:styled}),
+        '/graphlang-wasm.mjs':await named({asset:await symbol('/graphlang-wasm.mjs'),type:await symbol('text/javascript')}),
+        '/graphlang.wasm':await named({asset:await symbol('/graphlang.wasm'),type:await symbol('application/wasm')}),
+        '/':await named({body:doc}),
+        '/news':await named({body:large}),
+        '/invalid':await named({body:await list(await element('img onload',[]))}),
+        '/style.css':await named({asset:await symbol('/style.css'),type:await symbol('text/css')}),
+        '/font.woff2':await named({asset:await symbol('/font.woff2'),type:await symbol('font/woff2')}),
+        '/image.png':await named({asset:await symbol('/image.png'),type:await symbol('image/png')}),
+        '/bad':await named({asset:await symbol('/../private')}),
+        '/outside':await named({asset:await symbol('/outside')}),
+        '/plain':await named({type:await symbol('text/plain'),body:await list(await string('a'),await string('&b'))})
+      })
+      let args=await lookup(scopeTemplate,'empty')
+      for (const [key,value] of [
+        ['scope',await template('literal',{value:routes})],
+        ['term',await template('input',{key:await symbol('path')})]
+      ]) args=await template('field',{base:args,key:await symbol(key),value})
+      const handler=await template('call',{fn:await lookup(await lookup(stdlib,'lens'),'select'),args})
+      const install=async handler=>{
+        const ids=new Map(), lines=[]
+        async function visit(h) {
+          if (ids.has(h)) return ids.get(h)
+          const rows=[]
+          for await (const [v,k] of store.rows(h)) rows.push(await visit(v)+':'+await visit(k))
+          ids.set(h,lines.length)
+          lines.push(rows.join(' ') || '-')
+          return ids.get(h)
+        }
+        await visit(handler)
+        const [id]=cli('put '+lines.join(';'))
+        assert.equal(id,handler)
+      }
+      const register=async (host,handler)=>{
+        await install(handler)
+        cli('domain set '+host+' '+handler)
+      }
+      // The native worker join must retain the result, including shared
+      // children, after its private staging stores have disappeared.
+      {
+        const literal=value=>template('literal',{value})
+        const part=await literal(title)
+        const [[,collector]]=await Array.fromAsync(store.rows(part))
+        const slots=[part,await literal(link),part,await literal(textNode),part]
+        const plan=await store.make(await Promise.all(slots.map(async (v,i)=>[v,await literal(await siteGraph.index(i))])))
+        const fn=await store.make([[await record(plan),collector]])
+        const request=await store.make([[siteGraph.empty,fn]])
+        await install(request)
+        const expected=await record(title,link,title,textNode,title)
+        const [event]=cli('first '+request)
+        assert.deepEqual(cli('lookup '+event+' '+siteGraph.empty),[expected])
+        assert.deepEqual(cli('lookup '+expected+' '+await siteGraph.index(4)),[title])
+      }
+      await register('page.test',handler)
+      // Only the typed source and a program are installed. The standalone
+      // exporter evaluates the lens after this WASM instance closes.
+      const htmlLens=await lookup(await lookup(stdlib,'formats'),'html')
+      const source=await string("<p title='{{name}}'>Hello λ</p>")
+      const body=await template('call',{fn:await lookup(htmlLens,'get'),
+        args:await template('literal',{value:await named({source})})})
+      await register('source.test',await field('body',body))
+      {
+        const runtime=await lookup(stdlib,'runtime')
+        const using=async (scope,op,args)=>template('call',{fn:await lookup(scope,op),args})
+        const literal=value=>template('literal',{value})
+        const input=async key=>template('input',{key:await symbol(key)})
+        const fields=async obj=>{
+          let base=await lookup(scopeTemplate,'empty')
+          for(const [key,value] of Object.entries(obj)) base=await template('field',{key:await symbol(key),value,base})
+          return base
+        }
+        const byKey=async (scope,term)=>using(await lookup(stdlib,'lens'),'select',await fields({scope:await literal(scope),term}))
+        const query=await named({name:await symbol('signup'),requires:await named({email:str}),
+          fields:await named({email:str,blank:str,topic:await lookup(await lookup(stdlib,'forms'),'strings')})})
+        const status=await using(runtime,'submit',await fields({query:await literal(query),body:await input('body')}))
+        const statuses=await named({'200':(await siteGraph.call('redirect',{location:await symbol('/thanks')},{scope:runtime})).cid,
+          '422':await named({status:await symbol('422')}),'413':await named({status:await symbol('413')}),'429':await named({status:await symbol('429')})})
+        const post=await byKey(statuses,status)
+        const packet=await fields({packet:status})
+        const upgrade=await literal(await named({status:await symbol('101'),format:await symbol('graph')}))
+        const publicRead=await using(runtime,'head.read',await lookup(scopeTemplate,'empty'))
+        const publicPage=await fields({cache:await literal(await symbol('public')),body:await using(await lookup(stdlib,'lens'),'select',await fields({
+          scope:publicRead,term:await literal(await symbol('current'))}))})
+        const methods=await named({GET:publicPage,POST:post,BINARY:packet,UPGRADE:upgrade})
+        const handler=await template('apply',{fn:await byKey(methods,await input('method')),
+          args:await fields({body:await input('body')})})
+        await register('signup.test',handler)
+        signupHandler=handler
+      }
+      await siteGraph.close()
+    }
+    const publicDir=cwd+'/public'
+    const files=publicDir+'/page.test'
+    mkdirSync(files,{recursive:true})
+    const stylesheet='h1 { color: green }'
+    writeFileSync(files+'/style.css',stylesheet)
+    writeFileSync(files+'/font.woff2',Buffer.from([0,1,2,255]))
+    writeFileSync(files+'/image.png',Buffer.from([137,80,78,71]))
+    writeFileSync(publicDir+'/private','PRIVATE')
+    symlinkSync(publicDir+'/private',files+'/outside')
+    const envSite={...process.env,GRAPHLANG_PUBLIC:publicDir}
+    const build=()=>execFileSync(exe,['--export-site','page.test','built','/','/news','/style.css','/font.woff2','/image.png','/plain'],
+      {cwd,env:envSite,stdio:'pipe'})
+    build()
+    execFileSync(exe,['--export-site','source.test','parsed','/'],{cwd})
+    assert.match(readFileSync(cwd+'/parsed/index.html','utf8'),/<p title="{{name}}">Hello λ<\/p>/)
+    assert.throws(build)
+    const html=readFileSync(cwd+'/built/index.html','utf8')
+    assert.match(html,/^<!DOCTYPE html><html>/)
+    assert.match(html,/<h1 title="&quot;Hello&quot;">Hello &lt;reader&gt; &amp; λ<\/h1><input disabled>/)
+    assert.equal(readFileSync(cwd+'/built/plain','utf8'),'a&b')
+    assert.equal(readFileSync(cwd+'/built/style.css','utf8'),stylesheet)
+    const {mountDOM}=await import('../dist/graphlang-wasm.mjs')
+    execFileSync(exe,['--export-site','page.test','ui','/interactive/','/swapped/','/styled/'],{cwd})
+    const readExport=path=>readFileSync(cwd+'/ui/'+path+'/index.html','utf8')
+    for (const path of ['interactive','swapped']) {
+      const html=readExport(path)
+      const pack=Buffer.from(html.match(/data-gl-dom="([^"]+)"/)[1],'base64')
+      const nodes=['first','second','result'].map(glRef=>Object.assign(new EventTarget(),{
+        localName:'button',dataset:{glRef},attributes:[],childElementCount:0,textContent:'Ready'
+      }))
+      const errors=[]
+      const dom=await mountDOM({querySelectorAll:()=>nodes,contains:n=>nodes.includes(n)},pack,{bytes:readFileSync(new URL('../dist/graphlang.wasm',import.meta.url)),onError:e=>errors.push(e)})
+      try {
+        const {graph,dom:module,catalog,imports,handlers}=dom
+        const node=await graph.lookup(module,'result')
+        const read=async()=>graph.call('resolve',{scope:catalog,imports,node},{scope:imports,handlers})
+        assert.equal(await graph.readText(await graph.lookup(await read(),'text')),'Ready')
+        for(const node of nodes.slice(0,2)) {
+          assert.equal(node.dispatchEvent(new Event('click',{cancelable:true})),false)
+          await dom.flush()
+          if (errors.length) throw errors[0]
+          const expected=(path==='interactive')===(node===nodes[0]) ? node.dataset.glRef : 'Ready'
+          assert.equal(nodes[2].textContent,expected)
+          assert.equal(await graph.readText(await graph.lookup(await read(),'text')),expected)
+        }
+      } finally { await dom.close() }
+    }
+    assert.doesNotMatch(readExport('styled'),/script|graphlang-wasm/)
+    const exported=readExport('interactive')
+    const cssFile=exported.match(/href="\/(gl-[a-f0-9]+\.css)"/)[1]
+    const css=readFileSync(cwd+'/ui/'+cssFile,'utf8')
+    assert.equal(exported.match(/class="base gl-/g).length,3)
+    assert.equal(css.match(/color:tomato/g).length,1)
+    assert.match(css,/:hover\{color:navy;/)
+    assert.match(css,/@media \(max-width: 600px\)/)
+    assert.deepEqual(readFileSync(cwd+'/ui/graphlang.wasm'),readFileSync(new URL('../dist/graphlang.wasm',import.meta.url)))
+    server = spawn(exe,['--http','127.0.0.1','0','--udp','127.0.0.1','0','stun'],
+      {cwd,env:envSite,stdio:['ignore','pipe','inherit']})
+    let host,port
+    for await (const line of createInterface({input:server.stdout})) {
+      if (line.startsWith('HTTP ')) host = line.slice(5)
+      else port = Number(line.split(':')[1])
+      if (host && port) break
+    }
+    assert.ok(host && port)
+    const base = 'http://'+host
+    const post = (path,fields,cookie='',origin=base)=>fetch(base+path,{
+      method:'POST',body:new URLSearchParams(fields),headers:{cookie,origin},redirect:'manual'
+    })
+    ws = new WebSocket('ws://'+host+'/ws')
+    ws.binaryType = 'arraybuffer'
+    await once(ws,'open')
+    const stun = once(udp,'message')
+    udp.send(Buffer.from('000100002112a442b7e7a701bc34d686fa87dfae','hex'),port,'127.0.0.1')
+    const page = fetch(base+'/')
+    ws.send('hello λ')
+    assert.equal((await once(ws,'message'))[0].data,'hello λ')
+    ws.send(Uint8Array.of(0,1,2,255))
+    assert.equal(Buffer.from((await once(ws,'message'))[0].data).toString('hex'),'000102ff')
+    const shell = await (await page).text()
+    assert.match(shell,/graphlang-wasm.mjs/)
+    assert.doesNotMatch(shell,/Your site is online|greeting/)
+    assert.equal((await stun)[0].toString('hex').slice(0,40),'0101000c2112a442b7e7a701bc34d686fa87dfae')
+    ws.close()
+    assert.equal((await once(ws,'close'))[0].code,1000)
+    assert.equal((await fetch(base+'/missing')).status,404)
+    const siteGet=async (path,method='GET',headers={})=>{
+      const req=request(base+path,{method,headers:{host:'page.test',...headers}})
+      const waiting=once(req,'response')
+      req.end()
+      const [res]=await waiting
+      return {status:res.statusCode,headers:res.headers,body:Buffer.concat(await Array.fromAsync(res))}
+    }
+    const parsed=await siteGet('/','GET',{host:'source.test'})
+    assert.equal(parsed.status,200)
+    assert.equal(parsed.body.toString(),readFileSync(cwd+'/parsed/index.html','utf8'))
+    const interactive=await siteGet('/interactive/')
+    const {createHash}=await import('node:crypto')
+    const hash=createHash('sha256').update(css).digest('base64')
+    assert.ok(interactive.headers['content-security-policy'].includes("'sha256-"+hash+"'"))
+    assert.ok(interactive.body.toString().includes('<style>'+css+'</style>'))
+    assert.ok(interactive.body.toString().includes('data-gl-dom='))
+    const pageReply=await siteGet('/')
+    assert.equal(pageReply.status,200)
+    assert.equal(pageReply.body.toString(),html)
+    const news=await siteGet('/news')
+    assert.equal(news.body.toString(),'Hello &lt;reader&gt; &amp; λ'.repeat(1000))
+    assert.deepEqual(news.body,readFileSync(cwd+'/built/news/index.html'))
+    assert.equal((await siteGet('/invalid')).status,500)
+    assert.equal(pageReply.headers['transfer-encoding'],'chunked')
+    assert.equal(pageReply.headers['cache-control'],'no-store')
+    for (const directive of ['style','img','font','script'])
+      assert.ok(pageReply.headers['content-security-policy'].includes(directive+"-src 'self'"))
+    assert.equal((await siteGet('/','HEAD')).body.length,0)
+    for (const [path,type] of [['style.css','text/css'],['font.woff2','font/woff2'],['image.png','image/png']]) {
+      const asset=await siteGet('/'+path)
+      assert.equal(asset.headers['content-type'],type)
+      assert.deepEqual(asset.body,readFileSync(cwd+'/built/'+path))
+      assert.equal((await siteGet('/'+path,'GET',{'if-none-match':asset.headers.etag})).status,304)
+    }
+    for (const path of ['/bad','/outside','/missing']) assert.equal((await siteGet(path)).status,404)
+    const wasm=await fetch(base+'/graphlang.wasm')
+    const bytes=await wasm.arrayBuffer()
+    assert.equal(wasm.headers.get('cache-control'),'private, no-cache')
+    const unchanged=await fetch(base+'/graphlang.wasm',{headers:{'if-none-match':wasm.headers.get('etag')}})
+    assert.equal(unchanged.status,304)
+    assert.equal((await unchanged.arrayBuffer()).byteLength,0)
+    assert.deepEqual(Buffer.from(bytes),readFileSync(new URL('../dist/graphlang.wasm',import.meta.url)))
+    assert.match(await (await fetch(base+'/graphlang-wasm.mjs')).text(),/export async function webPage/)
+    assert.match(await webPage(new URL(base+'/'),{bytes}),/Your site is online/)
+    assert.equal((await fetch(base+'/demo')).status,404)
+    const client=await load({bytes,name:cwd+'/client'})
+    const sent=[], replies=[], blocked=Promise.withResolvers(), release=Promise.withResolvers()
+    const errors=[]
+    const mux=graphSocket(client,new URL(base+'/_admin'),()=>{blocked.resolve(); return release.promise},{
+      onError:error=>errors.push(error),
+      Socket:class extends WebSocket {
+        constructor(url) {
+          super(url)
+          this.addEventListener('message',e=>replies.push(new Uint8Array(e.data)))
+        }
+        send(data) {
+          sent.push(data)
+          // Try to reuse the other stream's root 0 without a definition.
+          super.send(data[0]===3 && data[1]===1 ? Uint8Array.of(3,1,2,0,0) : data)
+        }
+      }
+    })
+    try {
+      const root=await client.call('webRequest',{q:await client.symbol('greeting')})
+      const slow=assert.rejects(mux.send(root),/cancelled/)
+      await blocked.promise
+      const models=[]
+      const fast=mux.open(model=>models.push(model))
+      await fast.send(root)
+      await fast.send(root)
+      assert.ok(models.length>=2)
+      const requests=sent.filter(f=>f[0]===2 && f[1]===1)
+      assert.equal(requests.length,2)
+      assert.ok(requests[1].length<requests[0].length)
+      assert.equal(requests[1][3],0)
+      const responses=replies.filter(f=>f[0]===2 && f[1]===2)
+      assert.ok(responses[1].length<responses[0].length)
+      assert.ok(!sent.some(f=>f[0]===1 && f[1]===4))
+      mux.cancel()
+      await slow
+      release.resolve()
+      const symbols=await Promise.all(Array.from({length:190},(_,i)=>client.symbol('pad'+i)))
+      const pad=await client.store.make(symbols.flatMap(v=>symbols.map(k=>[v,k])))
+      const rows=await Array.fromAsync(client.store.rows(root.cid ?? root))
+      await fast.send(await client.store.make([...rows,[pad,await client.symbol('padding')]]))
+      assert.ok(sent.filter(f=>f[1]===9).length>=4)
+      const invalid=mux.open(()=>assert.fail('accepted a foreign stream reference'))
+      await assert.rejects(invalid.send(root),/stream rejected/)
+      assert.equal(errors.length,1)
+      await fast.send(root)
+      fast.cancel()
+    } finally { release.resolve(); mux.close(); await client.close() }
+    const other = request(base+'/',{method:'POST',headers:{host:'Other.Test','content-length':4}})
+    const response = once(other,'response')
+    other.end('echo')
+    const [reply] = await response
+    assert.equal(reply.statusCode,200)
+    assert.equal(Buffer.concat(await Array.fromAsync(reply)).toString(),'echo')
+    const login = '/_admin/login'
+    const loginPage = await fetch(base+'/_admin')
+    assert.equal(loginPage.headers.get('referrer-policy'),'same-origin')
+    await loginPage.text()
+    assert.equal((await post(login,alice,'','null')).status,403)
+    assert.equal((await post(login,alice,'','http://other.test')).status,403)
+    assert.equal((await post(login,{...alice,password:'wrong'})).status,403)
+    assert.equal((await post(login,{username:'bob',password:'another-long-password'})).status,403)
+    // A domain registered after bootstrap has no directory app or memberships.
+    cli('domain set second.test index')
+    const body = new URLSearchParams(alice).toString()
+    const alternate = request(base+login,{method:'POST',headers:{
+      host:'second.test',origin:'http://second.test','content-length':Buffer.byteLength(body),
+      'content-type':'application/x-www-form-urlencoded'
+    }})
+    const alternateResponse = once(alternate,'response')
+    alternate.end(body)
+    const [otherLogin] = await alternateResponse
+    assert.equal(otherLogin.statusCode,303)
+    otherLogin.resume()
+    const signed = await post(login,alice)
+    assert.equal(signed.status,303)
+    const cookie = signed.headers.get('set-cookie').split(';')[0]
+    let wire
+    const admin = (q,ticket=cookie)=>webPage(new URL(base+'/_admin?q='+q),{bytes,
+      Socket:class extends WebSocket {
+        constructor(url) {
+          super(url,{headers:{cookie:ticket,origin:base}})
+          this.addEventListener('message',e=>{wire=new Uint8Array(e.data)})
+        }
+      }
+    })
+    const dashboard = await admin('')
+    assert.match(dashboard,/href="\/_admin\/graph"/)
+    const editorPath='/_admin/graph'
+    assert.equal((await fetch(base+editorPath)).status,403)
+    {
+      let version=''
+      const workspace=async fields=>{
+        const response=fields?await post(editorPath,{version,...fields},cookie):
+          await fetch(base+editorPath,{headers:{cookie}})
+        assert.equal(response.status,200)
+        const html=await response.text()
+        version=html.match(/name="version" value="([^"]+)"/)?.[1] ?? version
+        return html
+      }
+      await workspace()
+      const first=version
+      const create=(kind,key,args)=>workspace({op:'create',kind,key,...args})
+      const directory=(html,name)=>html.split('<strong>'+name+'</strong>')[1].match(/name="dir" value="([^"]+)"><button>Open/)[1]
+      await create('Data','42',{type:'Text',source:'A <b>'})
+      assert.match(await workspace({op:'save',key:'42',kind:'Data',type:'Text',source:'bad',version:first}),/workspace changed/)
+      await create('Data','Other',{type:'Integer',source:'42'})
+      const match=await workspace({q:'42'})
+      assert.match(match,/A &lt;b&gt;/)
+      assert.doesNotMatch(match,/<strong>Other<\/strong>/)
+      assert.match(await workspace({op:'settings',type:'Integer'}),/line muted/)
+      await workspace({op:'settings',type:''})
+      await create('Function','Shout',{operation:'Uppercase'})
+      assert.match(await workspace({op:'run',function:'Shout'}),/A &lt;B&gt;/)
+      await create('Type','Title',{base:'Text'})
+      await create('Data','Label',{type:'Title',source:'First'})
+      assert.match(await workspace({op:'save',kind:'Data',key:'Label',type:'Title',source:'Edited'}),/Edited/)
+      const configured=await create('Variable','IDs',{type:'Integer',capability:'clock.unixMs'})
+      assert.match(configured,/▶ Play/)
+      assert.doesNotMatch(configured,/>Attach<|id="pairing"/)
+      assert.match(await workspace({op:'attach',key:'IDs'}),/Select WebSocket/)
+      const dir=directory(configured,'IDs')
+      await workspace({op:'play'})
+      const materialized=await workspace({dir})
+      assert.match(materialized,/<strong>42<\/strong>/)
+      assert.match(materialized,/<small>\d{13}<\/small>/)
+      assert.doesNotMatch(materialized,/<strong>Other<\/strong>/)
+      const prior=version
+      await workspace({op:'play'})
+      assert.equal(version,prior)
+      const socketVar=await create('Variable','Inbox',{type:'Text',source:'Lab',capability:'WebSocket'})
+      const target=directory(socketVar,'Inbox')
+      assert.match(await workspace({op:'play'}),/No reply from a listener/)
+      const attach=()=>workspace({op:'attach',key:'Inbox'})
+      const granted=await attach()
+      await workspace()
+      assert.doesNotMatch(granted,/id="jwt"|name="publicKey"/)
+      const code=granted.match(/id="pairing">([^<]+)<\/textarea>/)[1]
+      const connect=token=>new WebSocket(base.replace('http:','ws:')+editorPath,{headers:{authorization:'Bearer '+token}})
+      await once(connect(code+'x'),'error')
+      const socket=connect(code)
+      const [welcome]=await once(socket,'message')
+      const {token:jwt,publicKey:pk}=JSON.parse(welcome.data)
+      const {createPublicKey,verify}=await import('node:crypto')
+      const publicKey=createPublicKey({key:{kty:'OKP',crv:'Ed25519',x:pk},format:'jwk'})
+      const unpack=token=>{
+        const [header,payload,signature]=token.split('.')
+        assert.equal(verify(null,Buffer.from(header+'.'+payload),publicKey,Buffer.from(signature,'base64url')),true)
+        return [header,payload].map(s=>JSON.parse(Buffer.from(s,'base64url')))
+      }
+      const [header,claims]=unpack(jwt)
+      assert.equal(header.typ,'graph-listener+jwt')
+      assert.equal(claims.aud,editorPath)
+      socket.close()
+      await once(socket,'close')
+      await once(connect(code),'error')
+      await once(connect(jwt+'x'),'error')
+      const listener=connect(jwt)
+      await once(listener,'open')
+      try {
+        const arriving=once(listener,'message')
+        let finished=false
+        const playing=workspace({op:'play'}).then(page=>{finished=true;return page})
+        const [message]=await arriving
+        const [kind,call]=unpack(message.data)
+        assert.equal(kind.typ,'graph-message+jwt')
+        assert.equal(call.sub,claims.sub)
+        assert.equal(call.right,'Label')
+        assert.equal(call.value,'Edited')
+        assert.equal(call.type,'Title')
+        assert.equal(finished,false)
+        listener.send(JSON.stringify({id:call.id,value:'Accepted <response>'}))
+        assert.match(await playing,/Saved/)
+        const created=await workspace({dir:target})
+        assert.match(created,/Accepted &lt;response&gt;/)
+        const beforeReplay=version
+        await workspace({op:'play'})
+        assert.equal(version,beforeReplay)
+      } finally {listener.close();await once(listener,'close')}
+      await attach()
+      await once(connect(jwt),'error')
+      const browser=await workspace({op:'new',kind:'Variable'})
+      assert.match(browser,/list="handlers"/)
+      for (const name of ['clock.unixMs','random.bytes32','crypto.sha256','WebSocket','Function / Shout'])
+        assert.ok(browser.includes('<option value="'+name+'">'),name)
+      assert.match(browser,/Text → Text/)
+      const capability='Function / Shout'
+      assert.match(await create('Variable','Bad',{capability:'head.compareExchange'}),/Unknown handler/)
+      await workspace({op:'settings',type:'Integer'})
+      assert.match(await create('Variable','Bad',{capability}),/does not match the directory type/)
+      await workspace({op:'settings',type:''})
+      const output=directory(await create('Variable','Output',{capability}),'Output')
+      assert.match(await workspace({op:'edit',key:'Output'}),/value="Function \/ Shout"/)
+      const hashDir=directory(await create('Variable','Hash',{capability:'crypto.sha256',source:'Label'}),'Hash')
+      const randomDir=directory(await create('Variable','Nonce',{capability:'random.bytes32',source:'Label'}),'Nonce')
+      assert.match(await workspace({op:'play'}),/Saved/)
+      const results=await workspace({dir:output})
+      assert.match(results,/<small>EDITED<\/small>/)
+      assert.doesNotMatch(results,/<strong>Other<\/strong>/)
+      assert.ok((await workspace({dir:hashDir})).includes(createHash('sha256').update('Edited').digest('hex')))
+      assert.match(await workspace({dir:randomDir}),/<small>[0-9a-f]{64}<\/small>/)
+      await workspace({op:'save',kind:'Function',key:'Shout',operation:'Prefix',source:'New: '})
+      await create('Data','Later',{type:'Text',source:'hello'})
+      await workspace({op:'play'})
+      const later=await workspace({dir:output})
+      assert.match(later,/<small>EDITED<\/small>/)
+      assert.match(later,/<small>New: hello<\/small>/)
+      await workspace({op:'save',kind:'Data',key:'Shout',type:'Text',source:'removed'})
+      const unchanged=version
+      assert.match(await workspace({op:'play'}),/handler is missing/)
+      assert.equal(version,unchanged)
+    }
+    assert.match(dashboard,/This session/)
+    assert.match(dashboard,/<form method="post" action="\/_admin\/users\/add">/)
+    assert.match(dashboard,/<label>Username<input name="username"/)
+    assert.match(dashboard,/<label>Password<input [^>]*autocomplete="new-password"/)
+    assert.match(dashboard,/formaction="\/_admin\/users\/revoke"/)
+    assert.match(dashboard,/Visible terms<\/h2><pre[^>]*>greeting<\/pre>/)
+    assert.doesNotMatch(dashboard,/hidden|PRIVATE/)
+    const id = createHash('sha256').update(cookie.split('=')[1]).digest('hex')
+    for (const label of ['Instance activity','Directory users','bob','directory.reset','other.test','Open WebSockets'])
+      assert.ok(dashboard.includes(label),label)
+    assert.ok(!dashboard.includes(alice.password))
+    const otherTicket = otherLogin.headers['set-cookie'][0].split(';')[0]
+    assert.ok(dashboard.includes(createHash('sha256').update(otherTicket.split('=')[1]).digest('hex')))
+    assert.match(await admin('',otherTicket),/Sign in/)
+    const refreshed=Promise.withResolvers()
+    let matches=0
+    const live=await webPage(new URL(base+'/_admin'),{bytes,
+      Socket:class extends WebSocket {
+        constructor(url) {super(url,{headers:{cookie,origin:base}})}
+      },
+      onError:refreshed.reject,
+      render(html) {
+        if (html.includes('&lt;A&amp;B&gt;') && ++matches===2) refreshed.resolve()
+      }
+    })
+    const timer=setTimeout(()=>refreshed.reject(Error('Admin refresh timed out')),30000)
+    try {
+      await live.request(new URLSearchParams({q:'greeting'}))
+      await refreshed.promise
+    } finally {clearTimeout(timer); await live.close()}
+    assert.doesNotMatch(await admin('hidden'),/PRIVATE/)
+    const second = (await post(login,alice)).headers.get('set-cookie').split(';')[0]
+    const secondId = createHash('sha256').update(second.split('=')[1]).digest('hex')
+    assert.ok((await admin('')).includes(secondId))
+    assert.equal((await post('/_admin/logout',{},cookie)).status,303)
+    assert.match(await admin(''),/Sign in/)
+    const remaining = await admin('',second)
+    assert.ok(remaining.includes(secondId) && !remaining.includes(id))
+    const manage = (op,fields,ticket)=>post('/_admin/users/'+op,fields,ticket)
+    const [branch] = cli('symbol graphlang.directory')
+    const before = cli('head '+branch)
+    assert.ok((await manage('grant',{username:'missing'},second)).status>=400)
+    assert.deepEqual(cli('head '+branch),before)
+    assert.equal((await manage('grant',{username:'bob'},second)).status,303)
+    const member = await post(login,{username:'bob',password:'another-long-password'})
+    assert.equal(member.status,303)
+    const headers = {cookie:member.headers.get('set-cookie').split(';')[0]}
+    const personal = await admin('',headers.cookie)
+    assert.equal((await post(editorPath,{op:'play'},headers.cookie)).status,403)
+    assert.match(personal,/This session/)
+    assert.doesNotMatch(personal,/Instance activity|Directory users|directory.reset/)
+    assert.ok([403,404].includes((await manage('grant',{username:'bob'},headers.cookie)).status))
+    // Inspect the actual transferred closure, independently of the rendered HTML.
+    let offset=0
+    const integer=()=>{
+      let n=0, scale=1
+      while (offset<wire.length) {
+        const b=wire[offset++]
+        n+=scale*(b%128)
+        if (b<128) return n
+        scale*=128
+      }
+      assert.fail('truncated frame')
+    }
+    assert.equal(integer(),1)
+    assert.equal(integer(),2)
+    assert.equal(integer(),wire.length-offset)
+    const count=integer()
+    const received=Array.from({length:count},()=>
+      Array.from({length:integer()},()=>integer()+':'+integer()).join(' ') || '-').join('\n')
+    assert.equal(integer(),count-1)
+    assert.equal(offset,wire.length)
+    const [model] = cli('put '+received.replaceAll('\n',';'))
+    const fields = cli('rows '+model)[0].split('\n').map(row=>row.split(' ')[1])
+    const allowed = cli(...['user','current','sessions','terms','domain','path','term','status'].map(k=>'symbol '+k))
+    assert.deepEqual(fields.sort(),allowed.toSorted())
+    assert.equal(cli('resolve '+model+' terms')[0],key)
+    const memberId = createHash('sha256').update(headers.cookie.split('=')[1]).digest('hex')
+    const [account,sid,hostName,path,status] = cli(...[bob,memberId,'127.0.0.1','/_admin','200'].map(v=>'symbol '+v))
+    const values = [account,sid,sid,key,hostName,path,z,status]
+    const [expected] = cli('make '+values.map((v,i)=>v+' '+allowed[i]).join(' '))
+    assert.equal(model,expected)
+    assert.equal(received,cli('get '+expected)[0].replaceAll(';','\n'))
+    const aliceAgain = (await post(login,alice)).headers.get('set-cookie').split(';')[0]
+    const aliceId = createHash('sha256').update(aliceAgain.split('=')[1]).digest('hex')
+    assert.ok(!(await admin('',headers.cookie)).includes(aliceId))
+    assert.ok((await admin('',aliceAgain)).includes(memberId))
+    const memberGraph=await load({bytes,name:cwd+'/member'})
+    let currentModel
+    const session=graphSocket(memberGraph,new URL(base+'/_admin'),root=>{currentModel=root},{
+      Socket:class extends WebSocket {
+        constructor(url) { super(url,{headers:{...headers,origin:base}}) }
+      }
+    })
+    try {
+      const query=await memberGraph.call('webRequest',{})
+      await session.send(query)
+      assert.equal(await memberGraph.lookup(currentModel,'user'),await memberGraph.symbol(bob))
+      assert.equal((await manage('revoke',{username:'bob'},aliceAgain)).status,303)
+      await session.send(query)
+      await assert.rejects(memberGraph.lookup(currentModel,'user'),/Missing binding/)
+    } finally { session.close(); await memberGraph.close() }
+    assert.match(await admin('',headers.cookie),/Sign in/)
+    const signIn = async ()=>(await post(login,alice)).headers.get('set-cookie').split(';')[0]
+    const carol = {username:'carol',password:'carol-password-1'}
+    assert.equal((await manage('add',carol,await signIn())).status,303)
+    carol.password = 'new-carol-password'
+    assert.equal((await manage('reset',carol,await signIn())).status,303)
+    assert.equal((await post(login,carol)).status,303)
+    cli('domain set 127.0.0.1 '+signupHandler)
+    {
+      const [inbox,pathKey,addr,url,pub,old,newer,lib]=cli(...['web.data','path','127.0.0.1','/signup','web.public','Hello','Updated'].map(k=>'symbol '+k),'stdlib')
+      const [log,head]=cli('make '+addr+' '+inbox+' '+url+' '+pathKey,'make '+addr+' '+pub)
+      assert.equal(cli('publish '+head+' - '+old)[0],'+')
+      const endpoint=base+'/signup'
+      const first=await fetch(endpoint)
+      assert.equal(await first.text(),'Hello')
+      assert.equal(first.headers.get('cache-control'),'public, no-cache')
+      const validate={headers:{'if-none-match':first.headers.get('etag')}}
+      assert.equal((await fetch(endpoint,validate)).status,304)
+      assert.equal((await fetch(endpoint,{headers:{cookie:'x=y'}})).headers.get('cache-control'),'no-store')
+      assert.equal(cli('publish '+head+' '+old+' '+newer)[0],'+')
+      assert.equal(await (await fetch(endpoint,validate)).text(),'Updated')
+      const send=async data=>fetch(endpoint,{method:'POST',headers:{Origin:base,'Content-Type':'application/x-www-form-urlencoded'},body:data,redirect:'manual'})
+      const raw='email=a%2Bb%40example.org&topic=art&topic=%CE%BB+%26+music&topic=art&blank='
+      assert.equal((await send('x=%GG')).status,400)
+      assert.equal((await send('x='+'x'.repeat(4095))).status,413)
+      assert.equal((await fetch(endpoint,{method:'POST',body:'x=test'})).status,415)
+      for(const invalid of ['topic=art','email=','email=a&email=b','email=a&unknown=b'])
+        assert.equal((await send(invalid)).status,422)
+      assert.equal(cli('head '+log)[0],undefined)
+      const result=await send(raw)
+      assert.equal(result.status,303)
+      assert.equal(result.headers.get('location'),'/thanks')
+      const [before]=cli('head '+log)
+      const graph=await load({bytes,name:cwd+'/form-check'})
+      const answers=[]
+      const socket=graphSocket(graph,new URL(endpoint),async root=>answers.push(await graph.readText(root)))
+      try {
+        const form=await graph.form(new TextEncoder().encode(raw))
+        const db=await load({bytes,name:cwd+'/.graphlang'})
+        try {
+          const [state]=cli('query '+lib+' state '+before)
+          const entry=await db.lookup(state,'signup'),fields=await db.lookup(entry,'fields')
+          assert.deepEqual(await db.decodeValue(await db.lookup(fields,'topic')),['art','λ & music','art'])
+          assert.equal(await db.decodeValue(await db.lookup(fields,'email')),'a+b@example.org')
+          assert.match(cli('get '+entry)[0],/error private graph/)
+        } finally {await db.close()}
+        const topics=await graph.lookup(form,'topic')
+        const values=await Promise.all([0,1,2].map(async i=>graph.readText(await graph.at(topics,i))))
+        assert.deepEqual(values,['art','λ & music','art'])
+        assert.equal(await graph.at(await graph.lookup(form,'blank'),0),graph.empty)
+        const second=await graph.text('email=second%40example.org')
+        await socket.send(second)
+        assert.deepEqual(answers,['200'])
+        const [after]=cli('head '+log)
+        assert.notEqual(after,before)
+        assert.equal(cli('query '+lib+' previous '+after)[0],before)
+        const [state,signup]=cli('query '+lib+' state '+after,'symbol signup')
+        assert.equal(cli('lookup '+state+' '+signup)[0].split('\n').length,2)
+        // Even dictionary entries must be checked again after a restriction.
+        await graph.confine(second,{session:true})
+        await assert.rejects(socket.send(second),/modality/)
+        assert.equal(cli('head '+log)[0],after)
+        assert.equal(await (await fetch(endpoint)).text(),'Updated')
+      } finally {socket.close();await graph.close()}
+      let limited=false
+      for(let i=0;i<21;i++) {
+        const res=await send('email=another%40example.org')
+        if (res.status===429) {limited=true;break}
+        assert.equal(res.status,303)
+      }
+      assert.ok(limited)
+      const cached=await fetch(endpoint)
+      assert.equal(await cached.text(),'Updated')
+      const [parent]=cli('make '+newer+' '+pathKey)
+      const [grandparent]=cli('make '+parent+' '+pathKey)
+      cli('modality mark '+grandparent)
+      assert.equal((await fetch(endpoint,{headers:{'if-none-match':cached.headers.get('etag')}})).status,403)
+      assert.match(cli('get '+parent)[0],/error private graph/)
+      assert.equal(cli('lookup '+parent+' '+pathKey)[0],newer)
+      assert.equal(cli('publish '+head+' '+newer+' '+old)[0],'+')
+      assert.equal(await (await fetch(endpoint)).text(),'Hello')
+    }
+    cli('domain set 127.0.0.1 webEcho')
+    assert.match(await (await fetch(base+'/')).text(),/Graphlang echo/)
+    cli('domain remove 127.0.0.1')
+    assert.equal((await fetch(base+'/')).status,421)
+    console.log('Concurrent HTTP, WebSocket, STUN, domain routing and admin access passed')
+  } finally {
+    clearTimeout(timeout)
+    ws?.close()
+    udp.close()
+    if (server?.kill()) await once(server,'exit')
+    rmSync(cwd,{recursive:true,force:true})
+  }
+  process.exit(0)
+}
 
 // These tests compare graph identities, including distinct proof CIDs.
 async function callId(g,...args) { return (await g.call(...args))?.cid }
@@ -46,7 +977,99 @@ async function parallelReads(g) {
   }
 }
 
+async function relayDatagrams(g) {
+  const {createHash,createHmac} = await import('node:crypto')
+  const material = createHash('md5').update('user:turn:test-credential').digest()
+  const key = await crypto.subtle.importKey('raw',material,{name:'HMAC',hash:'SHA-1'},false,['sign','verify'])
+  const outputs = [], peer = []
+  function socket(packets) {
+    const input = new TransformStream()
+    return {readable:input.readable,inject:input.writable.getWriter(),
+      writable:new WritableStream({write:m=>packets.push(m)})}
+  }
+  const front=socket(outputs)
+  const link={...socket(peer),key,localAddress:'192.0.2.1',localPort:32853,
+    remoteAddress:'192.0.2.2',remotePort:32854}
+  const run=g.udp(await g.lookup(g.stdlib,'turn'),front,link)
+  const tx='2112a442b7e7a701bc34d686fa87dfae'
+  const attrs='000d0004000002580019000411000000'
+  const sign=hex=>hex+'00080014'+createHmac('sha1',material).update(Buffer.from(hex,'hex')).digest('hex')
+  const request=async (hex,port=12345)=>{
+    await front.inject.write({remoteAddress:'192.0.2.3',remotePort:port,data:Uint8Array.fromHex(hex)})
+  }
+  const next=async (packets=outputs)=>{
+    const end=Date.now()+10000
+    while (!packets.length) {
+      if (Date.now()>end) throw Error('Missing graph UDP response')
+      await Promise.race([run,new Promise(r=>setTimeout(r,5))])
+    }
+    return packets.shift()
+  }
+  const response=async ()=> (await next()).data.toHex()
+  try {
+    await request('00030010'+tx+attrs)
+    const challenge=await response()
+    assert.equal(challenge.slice(0,80),'0113003c'+tx+'0009000400000401001400047475726e00150028')
+    assert.equal(challenge.length,160)
+    const auth='000600047573657200150028'+challenge.slice(80)+'001400047475726e'
+    const allocate=sign('00030064'+tx+attrs+auth)
+    await request(allocate.slice(0,-40)+'00'.repeat(20))
+    await request(allocate)
+    const ok=sign('01030038'+tx+'001600080001a147e112a643002000080001112be112a641000d000400000258')
+    assert.equal(await response(),ok)
+    await request(allocate)
+    assert.equal(await response(),ok)
+    const bind='00090068'+tx+'000c000440010000001200080001'
+    await request(sign(bind+'a147e112a643'+auth))
+    await request('40010003616263')
+    await request(sign(bind+'a144e112a640'+auth))
+    assert.equal(await response(),sign('01090018'+tx))
+    await request('40010003616263',12346)
+    await request('4001')
+    await request('400100')
+    await request('40010004616263')
+    await request('40010003010203')
+    assert.deepEqual(await next(peer),{remoteAddress:link.remoteAddress,remotePort:link.remotePort,
+      data:Uint8Array.of(1,2,3)})
+    // Byte position 140 used to shadow the graph's packet binding.
+    for (const n of [136,137,1200]) {
+      const body = Uint8Array.from({length:n},(_,i)=>i)
+      await request('4001'+n.toString(16).padStart(4,'0')+body.toHex())
+      assert.deepEqual((await next(peer)).data,body)
+    }
+    await link.inject.write({remoteAddress:link.remoteAddress,remotePort:link.remotePort,data:Uint8Array.of(4,5)})
+    assert.deepEqual(await next(),{remoteAddress:'192.0.2.3',remotePort:12345,data:Uint8Array.fromHex('400100020405')})
+    for (const seconds of ['0258','0000']) {
+      const lifetime='000d00040000'+seconds
+      await request(sign('0004005c'+tx+lifetime+auth))
+      assert.equal(await response(),sign('01040020'+tx+lifetime))
+    }
+    await request('40010003616263')
+    await request(allocate)
+    await request('00030010'+tx+attrs)
+    const later=await response()
+    assert.equal(later.slice(0,80),challenge.slice(0,80))
+    assert.notEqual(later,challenge)
+    assert.equal(peer.length,0)
+    assert.equal(outputs.length,0)
+  } finally {
+    await Promise.allSettled([front.inject.close(),link.inject.close()])
+    await run
+  }
+}
+
 async function boundRows(g) {
+  // A byte-for-byte graph response over the web UDPMessage binding.
+  const replies = []
+  const remoteAddress = '192.0.2.1', remotePort = 32853
+  const packet = '000100002112a442b7e7a701bc34d686fa87dfae'
+  await g.udp(await g.lookup(g.stdlib,'stun'),{
+    readable:ReadableStream.from([packet.slice(0,-2),packet+'00','0003'+packet.slice(4),
+      packet.replace('2112','0012'),packet].map(hex=>({
+        data:Uint8Array.fromHex(hex),remoteAddress,remotePort}))),
+    writable:new WritableStream({write:message=>replies.push(message)})})
+  assert.deepEqual(replies,[{remoteAddress,remotePort,
+    data:Uint8Array.fromHex('0101000c2112a442b7e7a701bc34d686fa87dfae002000080001a147e112a643')}])
   const zero=g.empty, one=await g.index(1)
   const scope=await g.lookup(g.stdlib,'taskOutline')
   const data=await g.lookup(g.stdlib,'data')
@@ -59,6 +1082,7 @@ async function boundRows(g) {
   const signed=await g.record(await g.record(zero),one)
   const minus=await g.call('int',{value:signed},{scope:data})
   assert.equal(await minus.asInt(),-2n)
+  assert.equal(await g.decodeValue(minus),-2n)
   assert.ok(await minus.gte('int',-2))
   assert.ok(!await minus.gte('int',-1))
   assert.ok(await minus.equals(minus.cid))
@@ -73,6 +1097,7 @@ async function boundRows(g) {
   const pages=await g.record(await g.text('x'.repeat(length)),title)
   const paged=await g.call('string',{value:await g.named({pages,height:one})},{scope:data})
   assert.equal(await paged.asString(),'x'.repeat(length)+'Δ task')
+  assert.equal(await g.decodeValue(paged),'x'.repeat(length)+'Δ task')
   const leaf=await g.named({title,children:zero})
   const {children}=await g.row(leaf).bind({children:'children'})
   assert.ok(await children.exists())
@@ -178,6 +1203,85 @@ async function boundRows(g) {
 
 if (process.argv[2]==='--parallel') {
   const {IDBFactory} = await import('fake-indexeddb')
+  {
+    const [a,b,c]=await Promise.all(['source','holder','recipient'].map(name=>
+      load({bytes:binary,indexedDB:new IDBFactory(),name})))
+    try {
+      const device=async g=>g.signatures(await crypto.subtle.generateKey('Ed25519',false,['sign','verify']))
+      const B=await device(b),C=await device(c)
+      const modes=await a.lookup(a.stdlib,'modality')
+      const linear=await a.lookup(modes,'linear'),shared=await a.lookup(modes,'shared')
+      const run=async(g,op,args,handlers)=>callId(g,op,args,{scope:await g.lookup(g.stdlib,'delegation'),handlers})
+      const verify=(await a.signatures()).verify
+      const source=async(branch,op,args)=>run(a,op,args,new Map([
+        ...await a.headGrant(branch,{write:true}),...await a.runtimeGrants(),...verify]))
+      const issue=async(branch,modality)=>source(branch,'issue',{modality,resource:await a.symbol(branch),
+        holder:await a.adopt(b,B.author),value:await a.symbol('original')})
+      const get=(state,name)=>a.lookup(state,name)
+      const revision=state=>get(state,'revision')
+      const delegate=async(state,modality)=>run(b,'delegate',{
+        grant:await b.adopt(a,await get(state,'root')),holder:await b.adopt(c,C.author),
+        revision:await b.adopt(a,await revision(state)),...modality && {modality}},B.sign)
+      const sign=async(g,device,grant,state,text)=>run(g,'authorize',{
+        grant,revision:await g.adopt(a,await revision(state)),value:await g.symbol(text)},device.sign)
+      const submit=async(branch,g,request,proof)=>source(branch,'redeem',await a.adopt(g,
+        proof ? await g.bind(request,'proof',proof) : request))
+      const initial=await issue('exclusive',linear)
+      assert.equal(await issue('exclusive',shared),a.empty)
+      const cert=await c.adopt(b,await delegate(initial))
+      const child=await c.lookup(cert,'grant')
+      assert.equal(await c.lookup(child,'modality'),linear)
+      const payment=await sign(c,C,child,initial,'from C')
+      assert.equal(await submit('exclusive',c,payment),a.empty)
+      const forged=await c.named({grant:child,signature:await c.lookup(payment,'signature')})
+      await assert.rejects(submit('exclusive',c,payment,forged))
+      const parent=await get(initial,'root')
+      const stolen=await sign(c,C,parent,initial,'forged')
+      await assert.rejects(submit('exclusive',c,stolen))
+      assert.equal(await a.store.head('exclusive'),initial)
+      const widened=await delegate(initial,shared)
+      assert.equal(await source('exclusive','register',await a.adopt(b,widened)),a.empty)
+      const accepted=await submit('exclusive',c,payment,cert)
+      assert.equal(await get(accepted,'active'),a.empty)
+      assert.equal(await a.readText(await get(accepted,'value')),'from C')
+      assert.equal(await submit('exclusive',c,payment,cert),a.empty)
+      assert.equal(await submit('exclusive',b,await sign(b,B,parent,accepted,'late')),a.empty)
+      assert.equal(await a.store.head('exclusive'),accepted)
+
+      const before=await issue('transfer',linear)
+      const handoff=await delegate(before)
+      const after=await source('transfer','register',await a.adopt(b,handoff))
+      const invalidated=await sign(b,B,await get(before,'root'),after,'parent')
+      assert.equal(await submit('transfer',b,invalidated),a.empty)
+      const transferred=await c.adopt(b,await b.lookup(handoff,'grant'))
+      const direct=await submit('transfer',c,await sign(c,C,transferred,after,'child'))
+      assert.equal(await a.readText(await get(direct,'value')),'child')
+
+      const split=await issue('shared',shared)
+      const narrowed=await delegate(split,linear)
+      const registered=await source('shared','register',await a.adopt(b,narrowed))
+      const single=await c.adopt(b,await b.lookup(narrowed,'grant'))
+      const reply=await sign(c,C,single,registered,'relayed')
+      const spent=await submit('shared',b,await b.adopt(c,reply))
+      assert.equal(await a.readText(await get(spent,'value')),'relayed')
+      assert.equal(await submit('shared',c,await sign(c,C,single,spent,'again')),a.empty)
+      const stillActive=await submit('shared',b,await sign(b,B,await get(split,'root'),spent,'parent'))
+      const revoked=await source('shared','revoke',{revision:await revision(stillActive)})
+      assert.equal(await get(revoked,'active'),a.empty)
+      const stale=await sign(b,B,await get(split,'root'),revoked,'post-revocation')
+      assert.equal(await submit('shared',b,stale),a.empty)
+
+      const race=await issue('race',linear)
+      const raceParent=await b.adopt(a,await get(race,'root'))
+      const transfer=await a.adopt(b,await delegate(race))
+      const local=await a.adopt(b,await sign(b,B,raceParent,race,'direct'))
+      const attempts=await Promise.allSettled([source('race','register',transfer),source('race','redeem',local)])
+      const winners=attempts.filter(x=>x.status==='fulfilled' && x.value!==a.empty)
+      assert.equal(winners.length,1)
+      assert.equal(await a.store.head('race'),winners[0].value)
+      console.log('Passed delegated direct and relayed redemption, narrowing, revocation and competing spends')
+    } finally {await Promise.all([a,b,c].map(g=>g.close()))}
+  }
   {
     const opts = {bytes:binary,indexedDB:new IDBFactory(),name:'journal'}
     const g = await load(opts)
@@ -681,9 +1785,13 @@ if (process.argv[2]==='--parallel') {
       const ptsLens = (await wg.call('field',{key:await wg.symbol('pts')},{scope:lensScope})).cid
       const getPtsProgram = await wg.lookup(ptsLens,'get')
       const txTopic = await wg.symbol('webrtc.tx')
+      // Require emit to finish while delivery is blocked. A fast worker
+      // may otherwise finish the first item before the second enqueue.
+      const delivery=Promise.withResolvers()
       const deliveredPts = []
       const origBufs = [new ArrayBuffer(8192),new ArrayBuffer(8192)]
       const stopTx = await wg.depend(txTopic,async (view,_prev,meta)=>{
+        await delivery.promise
         if (view) deliveredPts.push({pts:await wg.readText(view.root),sameBuf:meta.payload.data === origBufs[deliveredPts.length]})
       },{buffer:{capacity:4,overflow:'dropOldest'},transducer:getPtsProgram})
       const d1 = await wg.named({source:await wg.named({pts:await wg.text('2000')})})
@@ -691,6 +1799,7 @@ if (process.argv[2]==='--parallel') {
       await wg.emit(txTopic,await wg.clause({local:wg.empty},d1),{payload:{type:'key',timestamp:2000,data:origBufs[0]},keyframe:true})
       await wg.emit(txTopic,await wg.clause({local:wg.empty},d2),{payload:{type:'delta',timestamp:2033,data:origBufs[1]},keyframe:false})
       assert.equal(deliveredPts.length,0,'async on-graph transducer runs decoupled from emit')
+      delivery.resolve()
       await stopTx.flush()
       assert.deepEqual(deliveredPts,[{pts:'2000',sameBuf:true},{pts:'2033',sameBuf:true}])
       await stopTx()
@@ -750,6 +1859,43 @@ if (process.argv[2]==='--parallel') {
       await parallelReads(g)
       assert.equal(started,parallelism-1)
       await boundRows(g)
+      // Two independent graph continuations. The first one to enter
+      // cannot return until the other has produced its final answer.
+      {
+        const operation=await g.symbol('hold-first')
+        const input=await g.record(await g.symbol('a'),await g.symbol('b'))
+        const held=Promise.withResolvers(), entered=[], completed=[]
+        const handlers=new Map([[operation,async premise=>{
+          entered.push(premise)
+          if (entered.length===1) await held.promise
+          return premise
+        }]])
+        const continuation=await g.continuation(await g.capability(operation))
+        const options={continuation,handlers,concurrency:2,signal:AbortSignal.timeout(10000)}
+        const timer=setTimeout(()=>held.resolve(),5000)
+        try {
+          assert.equal(await g.query('rows',input,v=>{
+            completed.push(v.cid)
+            held.resolve()
+          },options),true)
+        } finally {clearTimeout(timer)}
+        assert.equal(entered.length,2)
+        assert.deepEqual(completed,entered.slice().reverse())
+        const rows=await Promise.all(completed.map(async proof=>[
+          await g.lookup(proof,'value'),await g.lookup(proof,'key')]))
+        assert.equal(await g.store.make(rows),input)
+        assert.equal(await g.query('rows',input,()=>false,options),false)
+        const error=Error('failed continuation')
+        await assert.rejects(g.query('rows',input,()=>{throw error},options),e=>e===error)
+        // The result constraint applies to the final answers only.
+        const type=await g.lookup(await g.lookup(g.stdlib,'string'),'type')
+        const typed=await callId(g,'string',{value:await g.symbol('same')},{scope:await g.lookup(g.stdlib,'data')})
+        const answers=[]
+        await g.query('rows',input,v=>answers.push(v.cid),{...options,type,
+          handlers:new Map([[operation,()=>typed]])})
+        assert.deepEqual(answers,[typed,typed])
+      }
+      await relayDatagrams(g)
       // Two simultaneous reads of the same application share a first
       // observation. Changing the input invalidates it. Handlers always run independently.
       const program = await g.lookup(g.stdlib,'eval')
@@ -832,6 +1978,165 @@ if (process.argv[2]==='--parallel') {
       await g.close()
     }
     assert.ok(closed)
+  }
+  {
+    // One kernel collection, no callback concurrency. A pair of independent
+    // program reads must overlap, and a repeated value retains both slots.
+    const store=memoryStore()
+    const g=await load({bytes:binary,store,parallelism:2})
+    try {
+      const scope=await g.lookup(g.stdlib,'template')
+      const literal=value=>callId(g,'literal',{value},{scope})
+      const x=await g.symbol('x'), y=await g.symbol('y')
+      const left=await literal(x), right=await literal(y)
+      const [[,collector]]=store.rows(left)
+      const keys=await Promise.all([0,1,2].map(async i=>literal(await g.index(i))))
+      const plan=store.make([[left,keys[0]],[right,keys[1]],[left,keys[2]]])
+      const collect=async plan=>store.make([[await g.record(plan),collector]])
+      const program=await collect(plan)
+      const [[,first],[,second]]=store.rows(plan)
+      const [[config]]=store.rows(program)
+      const wrappers=new Set(store.rows(plan).map(row=>store.make([row])))
+      const make=store.make
+      let configReads=0, wrapped=0
+      store.make=pairs=>{
+        const h=make(pairs)
+        if (wrappers.has(h)) wrapped++
+        return h
+      }
+      const rows=store.rows, entered=new Set(), ready=Promise.withResolvers()
+      let expired=false
+      const timer=setTimeout(()=>{expired=true;ready.resolve()},5000)
+      store.rows=h=>{
+        if (h===config) configReads++
+        if (h!==first && h!==second) return rows(h)
+        entered.add(h)
+        if (entered.size===2) ready.resolve()
+        return ready.promise.then(()=>rows(h))
+      }
+      const result=await callId(g,'collect',g.empty,{scope:await g.named({collect:program})})
+      clearTimeout(timer)
+      store.rows=rows
+      store.make=make
+      assert.equal(expired,false)
+      assert.equal(entered.size,2)
+      assert.equal(configReads,1)
+      assert.equal(wrapped,0)
+      assert.equal(result,await g.record(x,y,x))
+      // One graph call builds the same record program as repeated field
+      // insertion. Keys are data, including the empty node at position zero.
+      const fields=await g.record(left,right,left)
+      const build=args=>callId(g,'record',args,{scope})
+      let base=await g.lookup(scope,'empty')
+      for (const [value,key] of rows(fields))
+        base=await callId(g,'field',{base,key,value},{scope})
+      assert.equal(await build({fields}),base)
+      const closed=await build({fields,grants:g.empty})
+      const run=async fn=>callId(g,'collect',g.empty,{scope:await g.named({collect:fn})})
+      assert.equal(await run(closed),result)
+      assert.equal(await run(await build({fields:g.empty})),g.empty)
+      const formats=await g.lookup(g.stdlib,'formats')
+      const data=await g.lookup(g.stdlib,'data')
+      const sources={}, lenses={}, reads={}
+      for (const [name,text] of Object.entries({
+        markdown:'# Hello λ',html:"<p title='{{title}}'>Hello</p>",yaml:"title: 'Hello' # keep"
+      })) {
+        const source=await callId(g,'string',{value:await g.text(text)},{scope:data})
+        const lens=await g.lookup(formats,name)
+        sources[name]=source
+        lenses[name]=lens
+        reads[name]=await callId(g,'call',{
+          fn:await g.lookup(lens,'get'),args:await literal(await g.named({source}))
+        },{scope})
+      }
+      // Hold each typed source until another lens enters its parser.
+      const batch=await build({fields:await g.named(reads),grants:g.empty})
+      const pending=new Set(Object.values(sources)), gate=Promise.withResolvers()
+      let timedOut=false
+      const deadline=setTimeout(()=>{timedOut=true;gate.resolve()},10000)
+      store.rows=h=>{
+        if (!pending.delete(h)) return rows(h)
+        if (pending.size<=1) gate.resolve()
+        return gate.promise.then(()=>rows(h))
+      }
+      let trees
+      try { trees=await run(batch) }
+      finally { clearTimeout(deadline); store.rows=rows }
+      assert.equal(timedOut,false)
+      assert.equal(pending.size,0)
+      const tree=async name=>g.decodeValue(await g.lookup(trees,name))
+      assert.equal((await tree('markdown'))[0].name,'Pudding.Block.heading')
+      assert.equal((await tree('html')).fields.children[0].fields.attributes[0].fields.value.fields.val,'{{title}}')
+      assert.equal((await tree('yaml')).fields.title,'Hello')
+      assert.equal(await callId(g,'put',{source:sources.html,value:await g.lookup(trees,'markdown')},
+        {scope:lenses.html}),undefined)
+      const raw=await callId(g,'string',{value:await g.text('<!-- unfinished')},{scope:data})
+      const pair=await callId(g,'parse',raw,{scope:lenses.html})
+      assert.equal((await g.decodeValue(await g.at(pair,0))).name,'Html.raw')
+      assert.equal(await callId(g,'print',pair,{scope:lenses.html}),raw)
+      for (const [name,source] of Object.entries(sources)) {
+        const value=await g.lookup(trees,name)
+        assert.equal(await callId(g,'put',{source,value},{scope:lenses[name]}),source)
+      }
+      console.log('Passed overlapping standalone format lenses and exact round trips')
+      const badScope=await build({fields,grants:x})
+      await assert.rejects(run(badScope),/empty grant scope/)
+      // Beyond the short config scan, seek the full fibre, including
+      // ambiguous fields that were outside the scanned prefix.
+      const extra=await Promise.all(Array.from({length:12},async (_,i)=>[x,await g.index(i+20)]))
+      const wide=store.make([[store.make([...rows(config),...extra]),collector]])
+      assert.equal(await callId(g,'collect',g.empty,{scope:await g.named({collect:wide})}),result)
+      const invalid=store.make([[store.make([...rows(config),...extra,[x,g.empty]]),collector]])
+      await assert.rejects(callId(g,'collect',g.empty,{scope:await g.named({collect:invalid})}),/ambiguous plan/)
+      const controller=new AbortController()
+      const stopped=new Set(), waiting=new Set()
+      store.rows=h=>{
+        if (h!==first && h!==second) return rows(h)
+        return (async function*(){
+          waiting.add(h)
+          try {
+            if (waiting.size===2) controller.abort()
+            if (!controller.signal.aborted)
+              await new Promise(resolve=>controller.signal.addEventListener('abort',resolve,{once:true}))
+            yield* rows(h)
+          } finally {stopped.add(h)}
+        })()
+      }
+      const cancelTimer=setTimeout(()=>controller.abort(),5000)
+      await assert.rejects(callId(g,'collect',g.empty,{
+        scope:await g.named({collect:closed}),handlers:new Map(),signal:controller.signal
+      }),{name:'AbortError'})
+      clearTimeout(cancelTimer)
+      store.rows=rows
+      assert.equal(stopped.size,2)
+      // A failed batch reports the first missing field in plan order.
+      const need=async key=>callId(g,'input',{key},{scope})
+      const holes=store.make([[await need(x),keys[0]],[await need(y),keys[1]]])
+      const missing=await collect(holes)
+      const stub=await g.named({collect:missing})
+      const getMissing=async handlers=>{
+        const fields=[]
+        await g.query('collect',g.empty,assert.fail,{scope:stub,handlers,onMissing:k=>fields.push(k)})
+        return fields
+      }
+      const ordered=await getMissing(new Map())
+      assert.equal(ordered.length,1)
+      assert.deepEqual(await getMissing(),ordered)
+      // No implicit reordering of granted operations.
+      const cap=await g.symbol('operation')
+      const side=await g.capability(cap)
+      const actions=await collect(store.make([[side,keys[0]],[side,keys[1]]]))
+      let count=0
+      const handlers=new Map([[cap,async()=>++count===1 ? x : y]])
+      const target=await g.named({collect:actions})
+      const effect=await callId(g,'collect',g.empty,{scope:target,handlers})
+      assert.equal(count,2)
+      assert.deepEqual(new Set([await g.at(effect,0),await g.at(effect,1)]),new Set([x,y]))
+      const isolated=await build({fields:await g.record(side,side),grants:g.empty})
+      const restricted=await g.named({collect:isolated})
+      await assert.rejects(callId(g,'collect',g.empty,{scope:restricted,handlers}),/No handler/)
+      assert.equal(count,2)
+    } finally {await g.close()}
   }
   // Both suspended tokens must still be able to close on their original
   // heaps when a graph is closed during delivery.
@@ -920,6 +2225,96 @@ if (process.argv[2]==='--replica') {
     const writes = await host.store.make([[here,await device(1)],[await device(1),here],
       [here,await device(2)],[await device(2),here]])
     const config = async k=>host.named({keys,writes,decision:await callId(host,'quorum',{threshold:await host.index(k)},{scope})})
+    {
+      const roles=await host.lookup(await host.lookup(host.stdlib,'group'),'roles')
+      const roleCall=(op,args)=>callId(host,op,args,{scope:roles})
+      const group=await host.text('roles test')
+      const root=await host.named({keys,writes:host.empty,decision:await callId(host,'quorum',{threshold:await host.index(1)},{scope})})
+      const board=await host.mount(group,scope,{root,here},{handlers:creds[0].verify})
+      boards.push(board)
+      const current=async()=>{
+        let snapshot
+        await host.depend(group,v=>{snapshot=v.root},{live:false})
+        return snapshot
+      }
+      const approve=async change=>board.local('record',await callId(host,'endorse',
+        {group,root,change,snapshot:await current(),author:creds[0].author},{scope,handlers:creds[0].sign}))
+      const name=await host.symbol('editor'),author=creds[1].author
+      const resource=await host.symbol('publish'),thread=await host.symbol('role-thread')
+      const other=await host.symbol('other-thread')
+      const modality=await host.lookup(await host.lookup(host.stdlib,'modality'),'linear')
+      const key=await roleCall('key',{name,author})
+      const value=await roleCall('template',{resource,modality,thread})
+      const slot=await roleCall('term',{group,name,author})
+      assert.equal(await roleCall('resolve',{slot,snapshot:await current()}),host.empty)
+      await approve(await host.named({key,value}))
+      const binding=await roleCall('resolve',{slot,snapshot:await current()})
+      assert.equal(await host.lookup(binding,'member'),await device(1))
+      const lease=await host.mount(slot,await host.lookup(roles,'lease'),{})
+      boards.push(lease)
+      const claim=await host.subpeer(slot,await host.symbol('assume'))
+      const role=await roleCall('role',{group,name}),grant=await roleCall('grant',{group,name,resource})
+      const clause=await host.clause({role,grant,member:await device(1)},resource)
+      for (const term of [thread,other]) await host.rewrite(term,undefined,clause)
+      const [,client,stranger]=stores
+      const peer=await client.connected()
+      const denied=async (g,term)=>g.depend(term,()=>assert.fail('role leaked'),{peer:await g.connected(),live:false})
+      await denied(client,thread)
+      await assert.rejects(stranger.submit(await stranger.connected(),claim,await stranger.adopt(host,binding)))
+      assert.equal(await client.submit(peer,claim,client.empty),binding)
+      await denied(stranger,thread)
+      await denied(client,other)
+      // A second group uses the same role name, device and resource.
+      // Only complete bindings can match a clause, even on the same thread.
+      const group2=await host.text('second group')
+      const board2=await host.mount(group2,scope,{root,here},{handlers:creds[0].verify})
+      boards.push(board2)
+      const current2=async()=>{
+        let snapshot
+        await host.depend(group2,v=>{snapshot=v.root},{live:false})
+        return snapshot
+      }
+      const mode2=await host.lookup(await host.lookup(host.stdlib,'modality'),'shared')
+      const template2=await roleCall('template',{resource,modality:mode2})
+      await board2.local('record',await callId(host,'endorse',{group:group2,root,snapshot:await current2(),
+        change:await host.named({key,value:template2}),author:creds[0].author},{scope,handlers:creds[0].sign}))
+      const slot2=await roleCall('term',{group:group2,name,author})
+      const lease2=await host.mount(slot2,await host.lookup(roles,'lease'),{})
+      boards.push(lease2)
+      const claim2=await host.subpeer(slot2,await host.symbol('assume'))
+      const role2=await roleCall('role',{group:group2,name})
+      const grant2=await roleCall('grant',{group:group2,name,resource})
+      const access=await host.symbol('second-group-access')
+      await host.rewrite(access,undefined,await host.clause({role:role2,grant:grant2},resource))
+      await host.rewrite(thread,undefined,await host.clause({role,grant:grant2},group2))
+      const read=async term=>{
+        const answers=[]
+        await client.depend(term,v=>answers.push(v.root),{peer,live:false})
+        return answers
+      }
+      await denied(client,access)
+      assert.equal(await client.submit(peer,claim2,client.empty),
+        await roleCall('resolve',{slot:slot2,snapshot:await current2()}))
+      assert.deepEqual(await read(thread),[resource])
+      assert.deepEqual(await read(access),[resource])
+      await denied(client,other)
+      const visible=Promise.withResolvers(),lost=Promise.withResolvers()
+      const signal=AbortSignal.timeout(30000)
+      const stop=await client.depend(thread,(v,old)=>v ? visible.resolve(v.root) : lost.resolve(old),{peer,signal})
+      const wait=p=>Promise.race([p,new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))])
+      try {
+        assert.equal(await wait(visible.promise),resource)
+        const head=await host.lookup(await current(),'head')
+        await approve(await callId(host,'propose',{root,head,state:host.empty},{scope}))
+        await wait(lost.promise)
+        await denied(client,thread)
+        assert.deepEqual(await read(access),[resource])
+      } finally {
+        await stop()
+        for (const mount of boards.splice(boards.indexOf(board))) mount.close()
+      }
+      console.log('Passed group role resolution, device and thread isolation, and live withdrawal')
+    }
     {
       const term = await host.text('withdrawal')
       const root = await config(3)
@@ -4670,7 +6065,7 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
       assert.equal(results.filter(x=>x.status==='fulfilled' && x.value===pilot).length,1)
       assert.equal(results.filter(x=>x.status==='rejected').length,1)
       const [winner,other] = results[0].status==='fulfilled' ? [E,D] : [D,E]
-      await assert.rejects(shared.claim(winner),/unavailable/)
+      assert.equal(await shared.claim(winner),editor)
       assert.equal(await shared.claim(other),editor)
       const controls = await server.symbol('controls')
       await server.rewrite(controls,undefined,await server.clause({role:pilot,session:winner.slot},data))
@@ -4679,8 +6074,9 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
         for (const term of [controls,work])
           await who.client.depend(term,v=>{observed.push([who.peer,v.root])},{live:false,peer:who.peer})
       }
-      assert.equal(observed.length,3)
-      for (const [key,value] of observed) assert.equal(value,key===winner.peer ? data : info)
+      assert.equal(observed.length,4)
+      assert.deepEqual(observed.filter(([,v])=>v===data),[[winner.peer,data]])
+      assert.deepEqual(new Set(observed.filter(([,v])=>v===info).map(([p])=>p)),new Set([E.peer,C.peer,D.peer]))
       const binding = await server.clause({...aliceFields,session:C.slot},editor)
       await server.rewrite(await server.named({user:alice,client:phone,session:C.slot}),binding,undefined)
       assert.equal(await revoked.promise,info)
@@ -4696,7 +6092,8 @@ console.log('Passed WASM graph witnesses, modalities, stdlib, grants and infinit
       assert.equal(editorAgain.sid,other.sid)
       const access = []
       await resumed.client.depend(controls,v=>{access.push(v.root)},{live:false,peer:resumed.peer})
-      assert.deepEqual(access,[data])
+      await resumed.client.depend(work,v=>{access.push(v.root)},{live:false,peer:resumed.peer})
+      assert.deepEqual(access,[data,info])
       await assert.rejects(linear.claim(A),/unavailable/)
       await resumed.client.adopt(server,base)
       const resource = await server.symbol('write-once')

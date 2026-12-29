@@ -329,12 +329,15 @@ structure Access (m : Type → Type) (α σ : Type) where
   next : σ → m (Option ((Nat × α × α) × σ))
   make : List (α × α) → m α
   hit : List (α × α) → α → List α
+  loaded : Option (α → Option α → m (Option (List (α × α)))) := none
 
 variable {m : Type → Type} [Monad m] {α σ : Type} [DecidableEq α]
 
 namespace Access
 
 def rows (s : Access m α σ) (h : α) : m (List (α × α)) := do
+  if let some cached := s.loaded then
+    if let some rs ← cached h none then return rs
   let mut cur ← s.openRows h none
   let mut rs := []
   while let some ((_,l,r),tail) ← s.next cur do
@@ -343,6 +346,8 @@ def rows (s : Access m α σ) (h : α) : m (List (α × α)) := do
   return rs.reverse
 
 def fibre (s : Access m α σ) (h key : α) : m (List α) := do
+  if let some cached := s.loaded then
+    if let some rs ← cached h (some key) then return rs.map Prod.fst
   let mut cur ← s.openRows h (some key)
   let mut vs := []
   while let some ((_,l,r),tail) ← s.next cur do
@@ -605,15 +610,22 @@ def search {β : Type} [Nonempty β] [Ord α] (s : Access m α σ) (embed : FNod
       else next ()) rest) (fun _ => .end)
   drain start [] [] yield done fail
 
-abbrev Projection (m : Type → Type) (α : Type) :=
-  (α → m (List α)) → StateT (List (α × List (α × α))) m (Option (List (α × α)))
+abbrev Projection (m : Type → Type) (α : Type) [Ord α] :=
+  (α → m (List α)) → StateT (Std.TreeMap α (List (α × α))) m (Option (List (α × α)))
 
 /-- Guard before observing a mapping. Cache only the program rows demanded
     by this traversal, never the data that flowed through them. -/
-def projection (s : Access m α σ) (relation : α) : m (Projection m α) := do
-  let graph ← s.rows relation
-  let clauses ← ((graph.map Prod.snd).eraseDups).mapM fun guard => do
-    return (s.hit graph guard, ← s.rows guard)
+def projection [Ord α] (s : Access m α σ) (relation : α) : m (Projection m α) := do
+  -- Partition by exact guard identity. Preserve first appearance and the
+  -- order of each fibre even when a provider interleaves its rows.
+  let mut groups : Std.TreeMap α (List α) := ∅
+  let mut order := []
+  for (mapping,guard) in ← s.rows relation do
+    let maps := groups.getD guard []
+    if maps.isEmpty then order := guard :: order
+    groups := groups.insert guard (mapping :: maps)
+  let clauses ← order.reverse.mapM fun guard => do
+    return ((groups.getD guard []).reverse, ← s.rows guard)
   return fun input => do
     let mut result := none
     for (maps,deps) in clauses do
@@ -622,11 +634,11 @@ def projection (s : Access m α σ) (relation : α) : m (Projection m α) := do
         let y ← input b
         return x.all y.contains && y.all x.contains) then
         for h in maps do
-          let mapping ← match (← get).lookup h with
+          let mapping ← match (← get).get? h with
             | some rs => pure rs
             | none => do
               let rs ← liftM (s.rows h)
-              modify ((h,rs) :: ·)
+              modify (·.insert h rs)
               pure rs
           let rows ← liftM (mapping.flatMapM fun (a,b) => do return (← input a).map (·,b))
           result := some (rows ++ result.getD [])
@@ -648,7 +660,7 @@ def each (s : Access m α σ) (projectRows : Projection m α)
     (resolve : α → List (α × α) → m (Option (List α)))
     (only : Option α := none) : m (GroupResult α) := do
   if let (some keys, some send) := (only,emit) then
-    let mut cache := []
+    let mut cache := ∅
     let mut cur ← s.openRows keys none
     let mut prev := none
     while let some ((_,_,k),tail) ← s.next cur do
@@ -668,7 +680,7 @@ def each (s : Access m α σ) (projectRows : Projection m α)
   let mut runs ← family.mapM fun (source,column) => do
     return (column,← s.next (← s.openRows source none))
   let mut rows := []
-  let mut cache := []
+  let mut cache := ∅
   let mut missing := []
   repeat
     let mut key : Option (α × α) := none
@@ -706,7 +718,7 @@ def each (s : Access m α σ) (projectRows : Projection m α)
 
 partial def walk (s : Access m α σ) (projectRows : Projection m α)
     (tip base : α) (path : Option (α × (α → m Bool)) := none) : m (Option Bool) := do
-  let mut cache := []
+  let mut cache := ∅
   let mut todo := [(tip,([] : List α))]
   let mut seen : Std.TreeMap α Unit := ∅
   while let (h,steps) :: rest := todo do
@@ -737,7 +749,9 @@ private def encode (rows : List (Nat × Nat)) : ByteArray := Id.run do
   let mut bytes := ByteArray.emptyWithCapacity (64 * rows.length)
   for (l, r) in rows do
     for h in [l, r] do
-      for i in [:32] do bytes := bytes.push (h >>> (8 * (31-i))).toUInt8
+      for i in [:4] do
+        let chunk := (h >>> (64 * (3-i))).toUInt64
+        for j in [:8] do bytes := bytes.push (chunk >>> (8 * (7-j)).toUInt64).toUInt8
   return bytes
 
 variable {m : Type → Type} [Monad m]
@@ -865,7 +879,7 @@ def canonicalPairs (rows : List (Nat × Nat)) :=
 def treeOfPairs (digest : ByteArray → m ByteArray) (pairs : Array (Nat × Nat))
     (lookup : Nat → m Alphabet) (keep := true) : m (Nat × ByteArray) := do
   let empty ← digest ByteArray.empty
-  if keep && pairs.size > 1 then
+  if pairs.size > 1 then
     let small ← lookup 8
     if small.codes.contains pairs[0]!.2 then
       let dict ← lookup pairs.size

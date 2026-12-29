@@ -61,9 +61,42 @@ __wasi_errno_t __wasi_fd_seek(__wasi_fd_t fd, __wasi_filedelta_t off, __wasi_whe
 #include <unistd.h>
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
+#include <CommonCrypto/CommonHMAC.h>
 #else
 #include <openssl/sha.h>
+#include <openssl/hmac.h>
 #endif
+
+/* SHA-1 is required by the WebSocket opening handshake. */
+LEAN_EXPORT lean_obj_res graphlang_sha1(b_lean_obj_arg data) {
+  lean_object *out = lean_alloc_sarray(1, 20, 20);
+#ifdef __APPLE__
+  CC_SHA1(lean_sarray_cptr(data), (CC_LONG)lean_sarray_size(data), lean_sarray_cptr(out));
+#else
+  if (!SHA1(lean_sarray_cptr(data), lean_sarray_size(data), lean_sarray_cptr(out))) {
+    lean_dec(out);
+    return lean_io_result_mk_error(lean_decode_io_error(EIO, NULL));
+  }
+#endif
+  return lean_io_result_mk_ok(out);
+}
+
+/* The key stays in the caller's native capability. */
+LEAN_EXPORT lean_obj_res graphlang_hmac_sha1(b_lean_obj_arg key, b_lean_obj_arg data) {
+  lean_object *out = lean_alloc_sarray(1, 20, 20);
+#ifdef __APPLE__
+  CCHmac(kCCHmacAlgSHA1, lean_sarray_cptr(key), lean_sarray_size(key),
+         lean_sarray_cptr(data), lean_sarray_size(data), lean_sarray_cptr(out));
+#else
+  if (lean_sarray_size(key) > INT_MAX ||
+      !HMAC(EVP_sha1(), lean_sarray_cptr(key), (int)lean_sarray_size(key),
+            lean_sarray_cptr(data), lean_sarray_size(data), lean_sarray_cptr(out), NULL)) {
+    lean_dec(out);
+    return lean_io_result_mk_error(lean_decode_io_error(EIO, NULL));
+  }
+#endif
+  return lean_io_result_mk_ok(out);
+}
 
 LEAN_EXPORT lean_obj_res graphlang_sha256(b_lean_obj_arg data) {
   size_t n = lean_sarray_size(data);

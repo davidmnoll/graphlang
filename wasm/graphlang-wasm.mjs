@@ -297,6 +297,8 @@ const provider = Symbol('storage')
 const workspace = Symbol('account')
 const connections = new WeakMap()
 const storage = new WeakMap()
+// The source instance supplies the kernel and local policy for a transfer.
+const transferChecks = new WeakMap()
 const reactors = new WeakMap()
 
 function versionOf(h) {
@@ -383,6 +385,7 @@ async function* pages(copy,h) {
 
 async function adopt(target,from,root,migrate=false,options) {
   const remote = upstream.get(from.store)
+  if (target!==from.store && !remote) await transferChecks.get(from.store)?.(root)
   if (remote && !remote.routes.has(root) && !storage.get(from.store).staged.has(root))
     throw Error('Object unavailable in this modality')
   if (remote && remote.routes.has(root)) {
@@ -547,6 +550,8 @@ function persistent(io,exchange,symbol,address,reader,library) {
     } finally { await file.close?.() }
   }
   async function write(roots,ref,incoming) {
+    const checkSession=storage.get(store).checkSession
+    if (checkSession) for (const root of roots) await checkSession(root,incoming)
     const remote = upstream.get(incoming?.store)
     const batch = new Map(), seen = new Set(), stack = roots.map(h=>[h,false])
     while (stack.length) {
@@ -776,7 +781,7 @@ async function reactorPool(core,parallelism=globalThis.navigator?.hardwareConcur
     }
     return lane
   }
-  return {...core,reserve() {
+  return {...core,parallelism,reserve() {
     if (draining) return null
     let lane = lanes.reduce((a,b)=>a.active<=b.active?a:b)
     if (lane.active && Worker && lanes.length<parallelism) lane = spawn()
@@ -795,6 +800,541 @@ export async function load(options={}) {
   const bytes = options.bytes ?? await read(new URL('./graphlang.wasm', import.meta.url))
   const runtime = await reactorPool(instantiate(await WebAssembly.compile(bytes)),options.parallelism)
   return openGraph(runtime,{...options,bytes},true)
+}
+
+// Binary postorder deltas. A reference names an earlier definition in one
+// direction of one stream. No remote store handles cross this boundary.
+function check(ok) { if (!ok) throw Error('Invalid graph frame or graph limit exceeded') }
+function frameReader(data) {
+  let i=0
+  function get() {
+    let n=0
+    for (let scale=1;scale<=2**28;scale*=128) {
+      check(i<data.length)
+      const b=data[i++]
+      n+=(b%128)*scale
+      if (b<128) {
+        check((b || scale===1) && n<=2147483647)
+        return n
+      }
+    }
+    check(false)
+  }
+  return {get,rest:()=>data.subarray(i)}
+}
+async function readGraph(store,s,data,active=()=>true) {
+  const {get,rest}=frameReader(data)
+  const count=get()
+  check(s.nodes.length+count<=65536)
+  for (let i=0;i<count;i++) {
+    if (!active()) return
+    const pairs=[], size=get()
+    s.edges+=size
+    check(s.edges<=131072)
+    for (let j=0;j<size;j++) {
+      const v=get(), k=get()
+      check(v<s.nodes.length && k<s.nodes.length)
+      pairs.push([s.nodes[v],s.nodes[k]])
+    }
+    s.nodes.push(await store.make(pairs))
+  }
+  const root=get()
+  check(root<s.nodes.length && !rest().length)
+  return s.nodes[root]
+}
+
+export function graphSocket(graph,url,receive,{Socket=WebSocket,onError=console.error}={}) {
+  const {store} = graph
+  const endpoint = new URL(url.pathname,url.origin)
+  endpoint.protocol = url.protocol==='https:' ? 'wss:' : 'ws:'
+  const socket = new Socket(endpoint)
+  socket.binaryType = 'arraybuffer'
+  const streams = new Set(), ready = Promise.withResolvers()
+  let closed = false, next = 1
+  const chunk = 16384, limit = 1048576
+  function put(out,n) {
+    while (n>=128) { out.push(128+n%128); n=Math.floor(n/128) }
+    out.push(n)
+  }
+  function write(s,flags,data=new Uint8Array()) {
+    if (!s.id) { check(next<=2147483647); s.id=next++ }
+    const header=[]
+    put(header,s.id)
+    header.push(flags)
+    put(header,data.length)
+    const frame=new Uint8Array(header.length+data.length)
+    frame.set(header)
+    frame.set(data,header.length)
+    socket.send(frame)
+  }
+  function drop(s,error) {
+    if (!streams.delete(s)) return
+    s.request?.reject(error)
+    s.ids.clear()
+    s.nodes=[]
+    s.parts=[]
+  }
+  function close(error=Object.assign(Error('Graph connection closed'),{closed:true})) {
+    if (closed) return
+    closed=true
+    ready.resolve()
+    for (const s of streams) drop(s,error)
+    socket.close()
+  }
+  function fail(error) {
+    if (closed) return
+    close(error)
+    onError(error)
+  }
+  socket.onopen=()=>ready.resolve()
+  socket.onerror=socket.onclose=()=>fail(Object.assign(Error('Graph connection closed'),{closed:true}))
+  async function deliver(s,kind,data) {
+    const root=await readGraph(store,s,data,()=>streams.has(s))
+    if (!streams.has(s)) return
+    await s.receive(root)
+    if (!streams.has(s)) return
+    write(s,4)
+    s.busy=false
+    if (kind===2) {
+      s.request.resolve()
+      s.request=null
+    }
+  }
+  socket.onmessage=({data})=>{
+    try {
+      check(data instanceof ArrayBuffer)
+      const {get,rest}=frameReader(new Uint8Array(data))
+      const id=get(), flags=get(), size=get(), bytes=rest()
+      check(id && id<next && size===bytes.length && size<=chunk)
+      const s=Array.from(streams).find(s=>s.id===id)
+      if (!s) return // cancelled while bytes were in flight
+      if (flags===6 && !size) {
+        const error=Error('Graph stream rejected')
+        drop(s,error)
+        onError(error)
+        return
+      }
+      const kind=flags%8
+      check(!s.busy && size && flags<32 && (kind===3 || (kind===2 && s.request)))
+      check(!s.parts.length || (flags<16 && kind===s.kind))
+      if (flags&16) { s.nodes=[]; s.edges=0 }
+      s.kind=kind
+      s.parts.push(bytes)
+      s.size+=size
+      check(s.size<=limit)
+      if (flags&8) return
+      const body=new Uint8Array(s.size)
+      let at=0
+      for (const part of s.parts) { body.set(part,at); at+=part.length }
+      s.parts=[]
+      s.size=0
+      s.busy=true
+      deliver(s,kind,body).catch(error=>{
+        if (!streams.has(s)) return
+        drop(s,error)
+        write(s,5)
+        onError(error)
+      })
+    } catch (error) { fail(error) }
+  }
+  async function transmit(s,root) {
+    await ready.promise
+    await transferChecks.get(store)?.(root)
+    const reset=s.ids.size>32768 || s.sent>65536
+    if (reset) { s.ids.clear(); s.sent=0 }
+    const ids=s.ids, before=ids.size, rows=[], stack=[[root]]
+    while (stack.length) {
+      if (!streams.has(s)) return
+      const [h,pairs]=stack.pop()
+      if (ids.has(h)) continue
+      if (!pairs) {
+        const children=[]
+        stack.push([h,children])
+        for await (const [v,k] of store.rows(h)) {
+          check(++s.sent<=131072)
+          children.push([v,k])
+        }
+        for (let i=children.length-1;i>=0;i--) {
+          const [v,k]=children[i]
+          if (!ids.has(k)) stack.push([k])
+          if (!ids.has(v)) stack.push([v])
+        }
+      } else {
+        check(ids.size<65536)
+        put(rows,pairs.length)
+        for (const [v,k] of pairs) { put(rows,ids.get(v)); put(rows,ids.get(k)) }
+        ids.set(h,ids.size)
+      }
+    }
+    const header=[]
+    put(header,ids.size-before)
+    put(rows,ids.get(root))
+    check(header.length+rows.length<=limit)
+    const body=Uint8Array.from(header.concat(rows))
+    for (let i=0;i<body.length;i+=chunk) {
+      while (streams.has(s) && socket.bufferedAmount>=65536)
+        await new Promise(resolve=>setTimeout(resolve,4))
+      if (!streams.has(s)) return
+      const more=i+chunk<body.length
+      write(s,1+(more?8:0)+(reset && !i?16:0),body.subarray(i,i+chunk))
+      if (more) await new Promise(resolve=>setTimeout(resolve,0))
+    }
+  }
+  function open(receive) {
+    check(!closed && streams.size<8)
+    const s={receive,ids:new Map(),sent:0,nodes:[],edges:0,parts:[],size:0}
+    streams.add(s)
+    function cancel(error=Error('Graph stream cancelled')) {
+      if (!streams.has(s)) return
+      drop(s,error)
+      if (s.id && socket.readyState===1) write(s,5)
+    }
+    let tail=Promise.resolve(), queued=0
+    async function send(root) {
+      if (queued>=8) throw Error('Graph stream queue full')
+      queued++
+      const done=Promise.withResolvers()
+      const previous=tail
+      tail=done.promise.catch(()=>{})
+      await previous
+      if (!streams.has(s)) done.reject(Error('Graph stream closed'))
+      else {
+        s.request=done
+        transmit(s,root.cid ?? root).catch(cancel)
+      }
+      try { await done.promise } finally { queued-- }
+    }
+    return {send,cancel}
+  }
+  return {...open(receive),open,close}
+}
+
+// Same typed DOM values as HTTP bodies. Only the local view program supplies
+// element and attribute names. Model strings always pass through text nodes.
+async function renderView(graph,model) {
+  const nodes = await graph.decodeValue(await graph.call('webView',model))
+  const escape = s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;')
+    .replaceAll('>','&gt;').replaceAll('"','&quot;')
+  const single = new Set('area base br col embed hr img input link meta param source track wbr'.split(' '))
+  const emit = ({name,fields})=>{
+    if (name==='Html.Node.doctype') return '<!DOCTYPE html>'
+    if (name==='Html.Node.text') return escape(fields.value)
+    const {name:tag,attributes,children}=fields
+    if (name!=='Html.Node.element' || !/^[a-zA-Z][\w-]*$/.test(tag)) throw Error('Invalid DOM element')
+    let start='<'+tag
+    for (const {fields:{name,value}} of attributes) {
+      if (!/^[\w:-]+$/.test(name)) throw Error('Invalid DOM attribute')
+      start+=' '+name
+      if (value.name==='Option.some') start+='="'+escape(value.fields.val)+'"'
+    }
+    start+='>'
+    if (single.has(tag)) return start
+    if (tag==='style') {
+      const css=children.map(child=>child.fields.value).join('')
+      if (/<\/style/i.test(css)) throw Error('Unexpected closing tag in CSS')
+      return start+css+'</style>'
+    }
+    return start+children.map(emit).join('')+'</'+tag+'>'
+  }
+  return nodes.map(emit).join('')
+}
+
+// One isolated heap for the lifetime of the mounted document.
+function pageGraph(bytes,parallelism=1) {
+  return load({bytes,parallelism,[provider]:{
+    head:()=>undefined,
+    open:()=>{throw Error('Outside the received graph')}
+  }})
+}
+
+export async function webPage(url,{bytes,Socket,render,onError=console.error}={}) {
+  const graph = await pageGraph(bytes,2)
+  const first = Promise.withResolvers()
+  let channel, loaded = false, pending = false
+  const close = ()=>{channel?.close(); return graph.close()}
+  const request = async fields=>{
+    const params = Object.create(null)
+    for (const [name,value] of fields)
+      if (name && !name.includes('\0') && typeof value==='string')
+        params[name] = await graph.bytes(encoder.encode(value))
+    const root = await graph.call('webRequest',params)
+    channel ??= graphSocket(graph,url,async model=>{
+      const html = await renderView(graph,model)
+      render?.(html)
+      loaded = true
+      pending = false
+      first.resolve(html)
+    },{Socket,onError:error=>{
+      channel?.close()
+      channel = undefined
+      if (!loaded) first.reject(error)
+      else onError(error,{pending})
+    }})
+    pending = true
+    await channel.send(root)
+  }
+  const timeout = setTimeout(()=>first.reject(Error('Graph request timed out')),30000)
+  try {
+    request(url.searchParams).catch(first.reject)
+    const html = await first.promise
+    if (render) return {request,close}
+    return html
+  } finally {
+    clearTimeout(timeout)
+    if (!render || !loaded) await close()
+  }
+}
+
+// A document grants only its explicitly named DOM nodes. Event continuations
+// and state observers use the same graph subscription protocol as other inputs.
+export async function mountDOM(root,pack,{bytes,onError=console.error}={}) {
+  const g=await pageGraph(bytes)
+  const refs=new Map(), stops=[], signals=new Map()
+  const lifetime=new AbortController(), {signal}=lifetime
+  let observer, socket, state=g.empty, pending=Promise.resolve(), frame
+  const fields=h=>g.row(h).asObject()
+  const get=key=>{
+    const node=refs.get(key)
+    if (!node || !root.contains(node)) throw Error('Unavailable DOM reference '+key)
+    return node
+  }
+  // The module uses the ordinary imports.live / imports.resolve protocol.
+  // Only the named references in this mount can be read through its grant.
+  let dom, catalog, imports
+  const handlers=new Map()
+  async function read(ref) {
+    const node=get(ref)
+    const attrs=Object.create(null)
+    for (const {name,value} of node.attributes) if (!name.startsWith('data-gl-')) attrs[name]=await g.text(value)
+    const children=[]
+    for (const child of node.children ?? []) {
+      const key=child.dataset.glRef
+      if (refs.get(key)===child) children.push(await g.symbol(key))
+    }
+    return g.named({
+      name:await g.text(node.localName),attributes:await g.named(attrs),children:await g.record(...children),
+      text:node.childElementCount ? undefined : await g.text(node.textContent),
+      value:typeof node.value==='string' ? await g.text(node.value) : undefined,
+      checked:'checked' in node ? await g.text(String(node.checked)) : undefined
+    })
+  }
+  async function apply(patch) {
+    const writes=[]
+    for (const [ref,row] of Object.entries(await patch.asObject())) {
+      const node=get(ref)
+      const {text,value,checked,disabled,attributes,remove,focus,reset,showModal,close}=await row.asObject()
+      if (disabled && 'disabled' in node) {
+        const next=await disabled.asString()==='true'
+        writes.push(()=>{if (node.disabled!==next) node.disabled=next})
+      }
+      if (reset && node.localName==='form') writes.push(()=>HTMLFormElement.prototype.reset.call(node))
+      if (showModal && node.localName==='dialog') writes.push(()=>{if (!node.open) node.showModal()})
+      if (close && node.localName==='dialog') writes.push(()=>{if (node.open) node.close()})
+      if (focus) writes.push(()=>node.focus())
+      if (text) {
+        if (node.childElementCount || ['script','style'].includes(node.localName)) throw Error('Expected a text leaf')
+        const next=await text.asString()
+        writes.push(()=>{if (node.textContent!==next) node.textContent=next})
+      }
+      if (value && 'value' in node) {
+        const next=await value.asString()
+        writes.push(()=>{if (node.value!==next) node.value=next})
+      }
+      if (checked && 'checked' in node) {
+        const next=await checked.asString()==='true'
+        writes.push(()=>{if (node.checked!==next) node.checked=next})
+      }
+      for (const entries of [attributes,remove]) if (entries) {
+        for (const [name,field] of Object.entries(await entries.asObject())) {
+          if (!/^(?:class|title|hidden|disabled|readonly|placeholder|tabindex|aria-[\w-]+|data-(?!gl-)[\w-]+)$/.test(name))
+            throw Error('Unavailable DOM attribute '+name)
+          const next=entries===remove ? null : await field.asString()
+          writes.push(()=>{
+            if (next===null) node.removeAttribute(name)
+            else if (node.getAttribute(name)!==next) node.setAttribute(name,next)
+          })
+        }
+      }
+    }
+    if (!signal.aborted) for (const write of writes) write()
+  }
+  function enqueue(job) {
+    pending=pending.then(()=>{if (!signal.aborted) return job()}).catch(error=>{
+      if (!signal.aborted) onError(error)
+    })
+    return pending
+  }
+  async function dispatch(binding,detail={}) {
+    const {term,ref,type,stop}=binding
+    const input=await g.named({dom,catalog,imports,state,target:await g.symbol(ref),event:await g.symbol(type),...detail})
+    await g.emit(term,await g.clause({local:g.empty},input))
+    await stop.flush()
+  }
+  function notify(name,detail) {
+    for (const binding of signals.get(name) ?? []) enqueue(()=>dispatch(binding,detail))
+  }
+  async function receive(view) {
+    if (!view || signal.aborted) return
+    const result=await fields(view.root)
+    if (result.patch) await apply(result.patch)
+    if (result.state && result.state.cid!==state) {
+      state=result.state.cid
+      notify('state')
+    }
+    if (result.frame && frame===undefined) frame=requestAnimationFrame(time=>{
+      frame=undefined
+      enqueue(async()=>notify('frame',{time:await g.text(String(time))}))
+    })
+    if (result.request && signals.has('response')) {
+      socket ??= graphSocket(g,new URL(location.href),response=>notify('response',{response}),{onError})
+      socket.send(result.request).catch(onError)
+    }
+  }
+  async function close() {
+    if (signal.aborted) return
+    lifetime.abort()
+    observer?.disconnect()
+    socket?.close()
+    if (frame!==undefined) cancelAnimationFrame(frame)
+    await Promise.all(stops.map(stop=>stop()))
+    await pending
+    await g.close()
+  }
+  try {
+    const manifest=await readGraph(g.store,{nodes:[],edges:0},pack)
+    for (const el of root.querySelectorAll('[data-gl-ref]')) {
+      const ref=el.dataset.glRef
+      if (refs.has(ref)) throw Error('Ambiguous DOM reference '+ref)
+      refs.set(ref,el)
+    }
+    imports=await g.lookup(g.stdlib,'imports')
+    const location=await g.symbol(crypto.randomUUID()), alias=await g.symbol('dom')
+    catalog=await g.named({dom:location})
+    const targets=new Map(), module=Object.create(null)
+    for (const ref of refs.keys()) {
+      const target=await g.symbol(ref)
+      targets.set(target,ref)
+      module[ref]=await g.call('live',{store:alias,target},{scope:imports})
+    }
+    dom=await g.named(module)
+    handlers.set(await g.lookup(imports,'readHead'),async request=>{
+      if (signal.aborted || await g.lookup(request,'location')!==location) return
+      const ref=targets.get(await g.lookup(request,'target'))
+      if (ref!==undefined) return read(ref)
+    })
+    const entries=[]
+    for (let i=0;;i++) {
+      const binding=await g.at(manifest,i)
+      if (binding===undefined) break
+      const ref=await g.readText(await g.at(binding,0)), type=await g.readText(await g.at(binding,1))
+      const node=get(ref), program=await g.at(binding,2), prevent=await g.at(binding,3)!==g.empty
+      const term=await g.record(manifest,await g.index(i))
+      const stop=await g.depend(term,receive,{signal,handlers,continuation:await g.continuation(program)})
+      stops.push(stop)
+      entries.push({ref,type,term,stop,node,prevent})
+    }
+    for (const binding of entries) {
+      const {node,type,prevent}=binding
+      if (['state','mount','frame','response','mutation'].includes(type)) {
+        if (!signals.has(type)) signals.set(type,[])
+        signals.get(type).push(binding)
+        continue
+      }
+      node.addEventListener(type,event=>{
+        if (prevent) event.preventDefault()
+        const key=event.key, value=typeof node.value==='string' ? node.value : undefined
+        // Capture successful controls synchronously, before another listener
+        // can reset the form. URL encoding keeps duplicate names in order.
+        const data=type==='submit' && node.localName==='form'
+          ? new FormData(node,event.submitter ?? undefined) : undefined
+        enqueue(async()=>{
+          const detail={}
+          if (key!==undefined) detail.key=await g.text(key)
+          if (value!==undefined) detail.value=await g.text(value)
+          if (data) {
+            const params=new URLSearchParams()
+            for (const [name,entry] of data) {
+              const normalize=text=>text.replace(/\r\n|\r|\n/g,'\r\n')
+              params.append(normalize(name),normalize(typeof entry==='string' ? entry : entry.name))
+            }
+            const raw=encoder.encode(params.toString())
+            detail.encoded=await g.bytes(raw)
+            detail.form=await g.form(raw)
+          }
+          return dispatch(binding,detail)
+        })
+      },{signal})
+    }
+    if (signals.has('mutation')) {
+      observer=new MutationObserver(records=>{
+        for (const b of signals.get('mutation'))
+          if (records.some(r=>r.target===b.node || b.node.contains(r.target))) enqueue(()=>dispatch(b))
+      })
+      for (const {node} of signals.get('mutation'))
+        observer.observe(node,{attributes:true,characterData:true,childList:true,subtree:true})
+    }
+    notify('mount')
+    return {dom,catalog,imports,handlers,graph:g,close,async flush(){
+      for (;;) { const current=pending; await current; if (current===pending) return }
+    }}
+  } catch (error) { await close(); throw error }
+}
+
+if (typeof document!=='undefined') {
+  const script=[...document.querySelectorAll('script[data-gl-dom]')].find(el=>el.src===import.meta.url)
+  if (script) {
+    const mounted=mountDOM(document,Uint8Array.fromBase64(script.dataset.glDom))
+    mounted.then(()=>document.dispatchEvent(new Event('graphlang-ready')),console.error)
+    addEventListener('pagehide',e=>{if (!e.persisted) mounted.then(client=>client.close(),()=>{})},{once:true})
+  }
+}
+
+if (typeof document!=='undefined' &&
+    [...document.querySelectorAll('script[data-graphlang]')].some(script=>script.src===import.meta.url)) {
+  function render(html) {
+    document.querySelector('[data-offline]')?.remove()
+    const page = new DOMParser().parseFromString(html,'text/html')
+    const updates = [...page.querySelectorAll('[data-region]')]
+    const current = new Map([...document.querySelectorAll('[data-region]')].map(el=>[el.dataset.region,el]))
+    if (!updates.length || current.size!==updates.length || updates.some(el=>!current.has(el.dataset.region))) {
+      document.documentElement.replaceWith(page.documentElement)
+      return
+    }
+    for (const next of updates) {
+      const old = current.get(next.dataset.region)
+      if (!old.isEqualNode(next)) old.replaceChildren(...next.childNodes)
+    }
+  }
+  const error = reason=>{
+    console.error(reason)
+    let message = document.querySelector('[data-offline]')
+    if (!message) {
+      message = document.createElement('p')
+      message.dataset.offline = ''
+      message.setAttribute('role','alert')
+      document.body.append(message)
+    }
+    message.textContent = 'Connection lost. Submit again to reconnect.'
+  }
+  const page = webPage(new URL(location.href),{render,onError:(reason,{pending})=>{
+    // Ordinary idle connections reopen on the next submission.
+    if (!reason.closed || pending || document.querySelector('[data-region][aria-live]')) error(reason)
+  }})
+  page.catch(error)
+  const submit = fields=>page.then(client=>client.request(fields)).catch(error)
+  document.addEventListener('submit',event=>{
+    const form = event.target
+    if (!form.matches('form[data-live]')) return
+    event.preventDefault()
+    submit(new FormData(form,event.submitter))
+  })
+  document.addEventListener('click',event=>{
+    const link = event.target.closest('a[data-live]')
+    if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+    event.preventDefault()
+    submit(new URL(link.href).searchParams)
+  })
+  addEventListener('pagehide',()=>page.then(client=>client.close(),()=>{}),{once:true})
 }
 
 async function callId(g,...args) { return (await g.call(...args))?.cid }
@@ -818,12 +1358,14 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     for await (const [l,r] of await source.rows(h)) yield [i++,l,r]
   }
   const emptyDigest = crypto.subtle.digest('SHA-256',new Uint8Array()).then(b=>hex(new Uint8Array(b)))
-  async function* exchange(request, {handlers, signal, file, sql, incoming, scratch} = {}, scheduled=false) {
+  async function* exchange(request, {handlers, signal, file, sql, incoming, scratch, transient, opaqueMissing} = {}, scheduled=false, imports=new Map()) {
     check()
     const token = crypto.randomUUID()
     const lane = scheduled ? runtime.reserve() : null
     const step = lane?.call ?? call
-    const cursors = new Map(), imports = new Map()
+    const cursors = new Map()
+    const child = request.startsWith('job ')
+    let batch
     let data = request, tick = Date.now(), sequence = 0
     try {
       for (;;) {
@@ -854,7 +1396,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
           }
           // An unbounded chain of already-resolved reads can starve worker
           // replies and abort events. Yield a turn without advancing a cursor.
-          if (lane && Date.now() !== tick) {
+          if ((lane || child) && Date.now() !== tick) {
             if (globalThis.scheduler?.yield) await globalThis.scheduler.yield()
             else await new Promise(globalThis.setImmediate ?? setTimeout)
             tick = Date.now()
@@ -862,7 +1404,12 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
             signal?.throwIfAborted()
           }
           const {cursor,origin,h,key,local} = cursors.get(id)
-          const {value,done} = await cursor.next()
+          let value, done
+          try { ({value,done} = await cursor.next()) }
+          catch (e) {
+            if (opaqueMissing && (e.code==='ENOENT' || /^(unknown node|missing node|read-only import)/i.test(e.message))) done = true
+            else throw e
+          }
           if (local) scratch.observed(h)
           if (done) {
             cursors.delete(id)
@@ -874,10 +1421,33 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
             if (last) { cursors.delete(id); await cursor.return() }
             data = [last ? '-' : id,i,handle(v),handle(k)].join(' ')
           }
+          // A worker may reuse a complete scratch read within this job.
+          // Never replay a live cursor, imported row or external store read.
+          if (child && local && op==='open' && !cursors.has(id) && scratch.block(h))
+            data='!'+data
         } else if (op === 'make' || op === 'constant') {
           const rows = []
           for (let i=0; i<args.length; i+=2) rows.push([args[i],args[i+1]])
           data = handle(await (op==='constant' ? store : scratch ?? store).make(rows))
+        } else if (op === 'fork') {
+          // The kernel partitions the plan. Each child has a private
+          // reactor token and cursors, with the parent's immutable handles.
+          if (!batch) {
+            const controller=new AbortController()
+            batch=nested(controller.signal,{signal,controller,jobs:new Map()})
+          }
+          const id=String(sequence++)
+          // Local scratch reads can overlap on one reactor without paying
+          // a worker message per lookup. Explicit worker counts opt in.
+          const useWorker=batch.jobs.size>0 && (!scratch || parallelism!==undefined)
+          const work=exchange('job '+args.join(' '),{scratch,signal:batch.signal},useWorker,imports)
+          batch.jobs.set(id,firstOf(work).then(value=>({value}),error=>({error})))
+          data=id
+        } else if (op === 'join') {
+          const job=await batch.jobs.get(args[0])
+          batch.jobs.delete(args[0])
+          if ('error' in job) throw job.error
+          data=job.value
         } else if (op === 'derive') {
           // Lean has established that this application is itself a first
           // observation. Re-enter the same kernel only for retained links.
@@ -895,17 +1465,26 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
           const [cap,config,input] = args
           const handler = handlers?.get(cap)
           if (typeof handler !== 'function') throw new Error('No handler in scope for capability ' + cap)
-          scratch?.retain(cap,config,input)
+          if (!transient) scratch?.retain(cap,config,input)
           const reply = await handler(input, config, incoming)
-          if (reply?.store) imports.set(handle(reply.root),reply.store)
+          if (reply?.store) {
+            if (reply.store!==store) await transferChecks.get(reply.store)?.(reply.root)
+            imports.set(handle(reply.root),reply.store)
+          }
           data = reply === undefined ? '-' : handle(reply?.root ?? reply)
         } else if (op === 'result') {
-          yield request.startsWith('store ') ? args : args[0]
+          yield request.startsWith('store ') ? args : child ? args.join(' ') : args[0]
           data = '+'
         } else throw new Error(args.join(' '))
       }
     } finally {
-      try { await step(token + ' ') }
+      try {
+        if (batch?.jobs.size) {
+          batch.controller.abort()
+          await Promise.all(batch.jobs.values())
+        }
+        await step(token + ' ')
+      }
       finally {
         if (lane) runtime.release(lane)
         for (const {cursor} of cursors.values()) await cursor.return()
@@ -967,9 +1546,129 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   }
   // External stores assign their own node identities.
   const stdlib = custom ? await firstOf(exchange('stdlib')) : dataVersion+'-'+library.root.toString().padStart(78,'0')
-  const byteRecord = async raw=>(await firstOf(exchange('store bytes '+hex(raw))))[0]
-  const octets = async (h,layout)=>unhex((await firstOf(exchange(
-    (custom ? 'store structuralBytes ' : 'store octets ')+handle(h)+(layout ? ' '+handle(layout) : ''))))[0])
+  const byteRecord = async (raw,scratch)=>(await firstOf(exchange('store bytes '+hex(raw),{scratch})))[0]
+  const form = async raw=>(await firstOf(exchange('store form '+hex(raw))))[0]
+  let sessionScope, sessionEdits=Promise.resolve()
+  async function confine(node,{session=false}={}) {
+    const value=handle(node), scope=await lookup(stdlib,'modality')
+    if (!session) {
+      const handlers=await headGrant('graphlang.private',{write:true})
+      const next=await invoke('mark',{value},{scope,handlers})
+      if (!next) return denied()
+      return next
+    }
+    if (!storage.has(store)) throw Error('Session confinement requires a managed store')
+    const edit=sessionEdits.then(async()=>{
+      const next=await invoke('restrict',{current:sessionScope ?? empty,value,mode:await lookup(scope,'session')},{scope})
+      if (!next) return denied()
+      sessionScope=next
+      return next
+    })
+    sessionEdits=edit.catch(()=>{})
+    return edit
+  }
+  async function checkTransfer(root,scratch,copy,localWrite=false,incoming=undefined) {
+    const policy=localWrite || upstream.has(store) ? undefined : await store.head?.('graphlang.private')
+    const ownerPolicy=access?.shared && !localWrite ? await durable.head('graphlang.private') : undefined
+    const session=sessionScope
+    if (copy?.checked && copy.policy===policy && copy.ownerPolicy===ownerPolicy && copy.session===session) return
+    const request=['store transferable',localWrite ? 'persist' : 'transfer',handle(root),policy,ownerPolicy,session].filter(Boolean).join(' ')
+    if ((await firstOf(exchange(request,{scratch,incoming,opaqueMissing:true})))[0]!=='+') return denied()
+    if (copy) Object.assign(copy,{policy,ownerPolicy,session,checked:true})
+  }
+  transferChecks.set(store,checkTransfer)
+  if (storage.has(store)) storage.get(store).checkSession=(root,incoming)=>checkTransfer(root,undefined,undefined,true,incoming)
+  const octets = async (h,layout,scratch)=>unhex((await firstOf(exchange(
+    (custom ? 'store structuralBytes ' : 'store octets ')+handle(h)+(layout ? ' '+handle(layout) : ''),{scratch})))[0])
+  // Bound UDPMessage streams. A second endpoint grants one fixed destination
+  // and expiring return paths. Both ports share a serialized graph invocation.
+  async function udp(program,listener,link) {
+    const ip = host=>{
+      const parts = host?.split('.')
+      if (parts?.length!==4 || parts.some(x=>!/^\d{1,3}$/.test(x) || +x>255))
+        throw new TypeError('Expected IPv4 address')
+      return Uint8Array.from(parts)
+    }
+    const word = n=>Uint8Array.of(n>>>8,n)
+    const port = n=>Number.isInteger(n) && n>0 && n<=65535
+    const hmac = raw=>crypto.subtle.importKey('raw',raw,{name:'HMAC',hash:'SHA-1'},false,['sign','verify'])
+    const sign = async (key,bytes)=>new Uint8Array(await crypto.subtle.sign('HMAC',key,bytes))
+    const routes = new Map(), controller = new AbortController()
+    let salt,active=false,queue=Promise.resolve()
+    const writers = []
+    async function receive({data,remoteAddress,remotePort},side) {
+      if (!port(remotePort) || (side && (remoteAddress!==link.remoteAddress || remotePort!==link.remotePort))) return
+      const scratch = storage.get(store)?.frame(), dest = scratch ?? store
+      const encode = data=>byteRecord(data,scratch)
+      const decode = h=>octets(h,undefined,scratch)
+      const raw = async (h,i)=>decode(await at(h,i,dest))
+      const number = async (h,i)=>{
+        const b = await raw(h,i)
+        if (b.length!==2) throw Error('Expected network-order uint16')
+        return b[0]*256+b[1]
+      }
+      const fields = [await encode(data),await encode(ip(remoteAddress)),await encode(word(remotePort))]
+      const handlers = new Map()
+      if (link) {
+        const now = performance.now(), owners=[], values=[]
+        for (const [slot,r] of routes) {
+          if (now>=r.expires) { routes.delete(slot); continue }
+          owners.push([await encode(r.origin),slot])
+          values.push([await encode(r.value),slot])
+        }
+        if (!salt || (active && !routes.size)) salt=await hmac(crypto.getRandomValues(new Uint8Array(32)))
+        active=routes.size>0
+        const origin = Uint8Array.of(...ip(remoteAddress),...word(remotePort))
+        fields.push(await index(side),await encode(ip(link.localAddress)),await encode(word(link.localPort)),
+          await encode(ip(link.remoteAddress)),await encode(word(link.remotePort)),
+          await encode(encoder.encode(hex(await sign(salt,origin)))),await encode(origin),
+          await dest.make(owners),await dest.make(values),await encode(word(data.length)))
+        handlers.set(await symbol('hmac-sha1'),async h=>encode(await sign(link.key,await decode(h))))
+        handlers.set(await symbol('verify-sha1'),async h=>
+          await crypto.subtle.verify('HMAC',link.key,await raw(h,1),await raw(h,0)) ? empty : undefined)
+        handlers.set(await symbol('lease'),async h=>{
+          const slot=await at(h,0,dest), ttl=await number(h,1)
+          if (side || slot===empty) return
+          if (ttl) routes.set(slot,{origin,remoteAddress,remotePort,value:await raw(h,2),expires:performance.now()+ttl*1000})
+          else routes.delete(slot)
+          return empty
+        })
+        handlers.set(await symbol('send'),async h=>{
+          await checkTransfer(h,scratch)
+          const slot=await at(h,0,dest), header=await raw(h,1), body=await raw(h,2)
+          const start=await number(h,3), size=await number(h,4)
+          if (start+size!==body.length || header.length+size>65507) return
+          const target=slot===empty ? link : routes.get(slot)
+          if (!target || (slot!==empty && performance.now()>=target.expires)) return
+          const data=new Uint8Array(header.length+size)
+          data.set(header)
+          data.set(body.subarray(start),header.length)
+          await writers[slot===empty ? 1 : 0].write({data,remoteAddress:target.remoteAddress,remotePort:target.remotePort})
+        })
+      }
+      const input = await dest.make(await Promise.all(fields.map(async (v,i)=>[v,await index(i)])))
+      for await (const event of stream(await apply(program,input,dest),{scratch,handlers,transient:true})) {
+        const result = await at(event,0,dest)
+        if (!side && result!==undefined) {
+          await checkTransfer(result,scratch)
+          await writers[0].write({data:await decode(result),remoteAddress,remotePort})
+        }
+      }
+      if (routes.size) active=true
+    }
+    try {
+      if (link && (!port(link.remotePort) || !port(link.localPort) || link.key?.algorithm?.hash?.name!=='SHA-1' ||
+          link.key.algorithm.name!=='HMAC' || link.key.algorithm.length<128)) throw Error('Invalid UDP link grant')
+      const sockets = link ? [listener,link] : [listener]
+      for (const socket of sockets) writers.push(socket.writable.getWriter())
+      await Promise.all(sockets.map(({readable},side)=>readable.pipeTo(new WritableStream({
+        write(message) { return queue=queue.then(()=>receive(message,side)) }
+      }),{signal:controller.signal,preventCancel:true})))
+    } finally {
+      controller.abort()
+      for (const writer of writers) writer.releaseLock()
+    }
+  }
   const readText = async (h,layout)=>new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(await octets(h,layout))
   const symbols = new Map(), labels = new Map()
   function text(value) {
@@ -1134,7 +1833,13 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     if (finalArr) remember(finalArr[0],finalArr,true,true)
   }
   async function* answers(request,scratch,options,valueOnly,retain=true) {
-    for await (const event of exchange(valueOnly ? 'value '+request : request,{...options,scratch},!valueOnly)) {
+    let command=valueOnly ? 'value '+request : request
+    if (runtime.parallelism>1 && !valueOnly && !options?.incoming) {
+      // Avoid starting every hardware lane for a single small collection.
+      const width=parallelism ?? Math.min(2,runtime.parallelism)
+      command='parallel '+width+(options?.handlers ? ' granted ' : ' ')+command
+    }
+    for await (const event of exchange(command,{...options,scratch},!valueOnly)) {
       const result = await at(event,0,scratch)
       if (result === undefined) {
         scratch?.retain(event)
@@ -1180,6 +1885,32 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   function type(name) {
     if (!types.has(name)) types.set(name,lookup(stdlib,name).then(scope=>lookup(scope,'type')))
     return types.get(name)
+  }
+  // WASM checks the typed rows and page layout. Link the returned DAG once,
+  // retaining sharing even when many elements use the same attribute or text.
+  async function decodeValue(root) {
+    const h=handle(root), data=await lookup(stdlib,'data')
+    const spec=await Promise.all([type('string'),type('list'),type('int'),
+      lookup(data,'namedType'),lookup(data,'layout')])
+    const values=new Map(), links=[]
+    const utf8=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true})
+    const string=raw=>utf8.decode(unhex(raw))
+    for await (const [id,kind,...args] of exchange(['store value',custom ? 'structural' : 'cid',h,...spec].join(' '))) {
+      if (kind==='s') values.set(id,string(args[0]))
+      else if (kind==='i') values.set(id,BigInt(args[0]))
+      else if (kind==='l') {
+        values.set(id,args)
+        links.push(args)
+      } else if (kind==='c') {
+        const fields=Object.create(null)
+        for (let i=1;i<args.length;i+=2) fields[string(args[i])]=args[i+1]
+        values.set(id,{name:string(args[0]),fields})
+        links.push(fields)
+      } else throw Error('Unexpected value frame')
+    }
+    for (const fields of links)
+      for (const key of Object.keys(fields)) fields[key]=values.get(fields[key])
+    return values.get(h)
   }
   async function payload(h,kind) {
     // Raw field encodings carry their type in the surrounding record.
@@ -1296,11 +2027,18 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   }
   // Only demanded observations are decoded. Each concurrent callback
   // occupies a slot until it settles, including on early exit or failure.
-  async function deliverRows(source,emit,{concurrency=1}={}) {
+  async function deliverRows(source,emit,{concurrency=1}={},control) {
     if (typeof emit!=='function') throw TypeError('Expected a result callback')
     if (!Number.isSafeInteger(concurrency) || concurrency<1) throw RangeError('Expected positive concurrency')
     const pending = new Set()
     let stopped = false, failure, wake
+    const stop = reason=>{
+      // Preserve the first failure when cancelling sibling reactors.
+      if (control?.signal.aborted) return
+      if (reason) failure ??= reason
+      stopped=true
+      control?.abort()
+    }
     try {
       for await (const answer of source) {
         if (stopped) break
@@ -1309,12 +2047,14 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
           continue
         }
         const job = Promise.resolve(emit(answer)).then(ok=>{
-          if (ok===false) stopped=true
-        },e=>{failure ??= {error:e}; stopped=true}).finally(()=>{pending.delete(job); wake?.()})
+          if (ok===false) stop()
+        },error=>stop({error})).finally(()=>{pending.delete(job); wake?.()})
         pending.add(job)
         if (pending.size>=concurrency) await new Promise(resolve=>{wake=resolve})
         if (stopped) break
       }
+    } catch (error) {
+      stop({error})
     } finally { await Promise.all(pending) }
     if (failure) throw failure.error
     return !stopped
@@ -1353,6 +2093,22 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
           for await (const answer of presentAnswer(view?.root ?? old,fields,options))
             if (await emit(view ? answer : undefined,view ? undefined : answer,meta)===false) return false
         },{...options,pattern:fields?.plan,continuation:await continuation(program,options.continuation)})
+      }
+      if (options.concurrency>1 && options.continuation && !options.stream) {
+        // Schedule each independent premise as soon as it arrives. Re-enter
+        // the ordinary graph stream with that one answer. Custom streams
+        // may inspect the original request and must receive it intact.
+        const project = await invoke('input',{key:await symbol('payload')},
+          {scope:await lookup(stdlib,'template'),signal:options.signal})
+        const control = new AbortController()
+        const branch = nested(control.signal,options)
+        const source = results.evaluate(program,input,{...branch,continuation:undefined,pattern:undefined,type:undefined})
+        return deliverRows(source,async payload=>{
+          for await (const answer of results.evaluate(project,{payload},branch)) {
+            branch.signal.throwIfAborted()
+            if (await emit(answer)===false) return false
+          }
+        },options,control)
       }
       return deliverRows(results.evaluate(program,input,options),emit,options)
     },
@@ -1395,6 +2151,33 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   }
   const empty = await index(0)
   const capability = async (key,plan = empty) => store.make([[await record(plan),handle(key)]])
+  async function runtimeGrants() {
+    return new Map([
+      [await symbol('url.form'),async input=>form(await octets(input))],
+      [await symbol('clock.unixMs'),()=>symbol(String(Date.now()))],
+      [await symbol('random.bytes32'),()=>byteRecord(crypto.getRandomValues(new Uint8Array(32)))],
+      [await symbol('crypto.sha256'),async input=>
+        byteRecord(new Uint8Array(await crypto.subtle.digest('SHA-256',await octets(input))))],
+    ])
+  }
+  // A grant observes one raw head and can publish against that observation once.
+  // Create a fresh grant per invocation so concurrent snapshots stay independent.
+  async function headGrant(branch,{write=false}={}) {
+    let observed
+    const handlers = new Map([[await symbol('head.read'),async ()=>{
+      const prior = await store.head(branch)
+      observed = {prior}
+      return named({current:prior ?? empty})
+    }]])
+    if (write) handlers.set(await symbol('head.compareExchange'),async next=>{
+      if (!observed) throw Error('Unobserved head')
+      const {prior} = observed
+      observed = undefined
+      if (!await store.publish(branch,prior,next)) throw Error('Head changed')
+      return next
+    })
+    return handlers
+  }
   // Authorize exactly one mutable head. The graph constructs the version
   // and selects its predecessor. A failed compare-exchange yields no answer.
   async function reference(branch) {
@@ -1569,16 +2352,28 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   async function runIn(scope,term,context,emit) {
     return query('instantiate',{scope,term,context},async proof=>emit(await invoke('value',proof),proof))
   }
-  // Resolve the session binding against the same scope as the demand or write.
-  async function contextFor(scope,ch,base=ch.principal ?? empty) {
+  // Resolve session bindings against the same scope as the demand or write.
+  async function contextFor(scope,ch,term,base=ch.principal ?? empty,sub) {
     if (!ch.actor) return base
-    let role
-    await runIn(scope,ch.actor,base,value=>{
-      if (role !== undefined) return denied()
-      role = value
-    })
-    if (role === undefined) return base
-    return frame({...ch.fields,role})
+    const result = await invoke('context',{scope,term,base,actor:ch.actor,fields:await named(ch.fields)},
+      {scope:await lookup(stdlib,'session')})
+    if (!result) return denied()
+    // The context program describes which additional terms can invalidate
+    // this subscription. Keep the same continuation across rebindings.
+    if (sub?.token) {
+      const dependencies = await lookup(result,'dependencies')
+      if (dependencies !== (sub.dependencies ?? empty)) {
+        const links = [[sub.token,term],[sub.token,ch.actor]]
+        for await (const [,key] of store.rows(dependencies)) links.push([sub.token,key])
+        const after = await store.make(links)
+        if (!sub.active) return base
+        const before = sub.row
+        sub.row = after
+        sub.dependencies = dependencies
+        await editListener({before,after})
+      }
+    }
+    return lookup(result,'context')
   }
   // A subscription belongs to the authenticated channel. Only transport
   // continuations are ephemeral. Definitions survive reopening the store.
@@ -1587,14 +2382,14 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   async function authorized(sub) {
     if (!sub.active) return false
     const scope = await contextScope(sub.term)
-    if (sub.eventContext) return sub.active && sub.eventContext===await contextFor(scope,sub.ch,sub.context)
+    if (sub.eventContext) return sub.active && sub.eventContext===await contextFor(scope,sub.ch,sub.term,sub.context)
     if (scope===sub.scope) return sub.active
     // A delivery can span many nodes while another version is queued.
     // Check the current head every time, share its proof only for this
     // subscription and its original bound context.
     const bound = sub.bound
     if (sub.replay?.scope===scope && sub.replay.bound===bound) return sub.active
-    const context = await contextFor(scope,sub.ch,sub.context)
+    const context = await contextFor(scope,sub.ch,sub.term,sub.context)
     const proof = await invoke('replay',{scope,term:sub.term,context,bound})
     if (!proof || !sub.active || sub.bound!==bound) return false
     sub.replay = {scope,bound,proof}
@@ -1607,7 +2402,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   async function observe(sub,scope,version,baseline=false,transient=false,proofVersions=undefined) {
     if (!sub.active) return
     const {eventContext} = sub
-    const context = eventContext ?? await contextFor(scope,sub.ch,sub.context)
+    const context = eventContext ?? await contextFor(scope,sub.ch,sub.term,sub.context,sub)
     if (!eventContext) {
       sub.scope = scope
       sub.bound = context
@@ -1877,7 +2672,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     sub.pending = sub.pending.then(async()=>{
       if (!sub.active) return
       if (event) {
-        sub.eventContext = await contextFor(await contextScope(sub.term),sub.ch,sub.context)
+        sub.eventContext = await contextFor(await contextScope(sub.term),sub.ch,sub.term,sub.context)
         sub.eventAttachment = attachment
         try { return await observe(sub,event) }
         finally { delete sub.eventContext; delete sub.eventAttachment }
@@ -2091,6 +2886,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
           finally { delivering = false }
         })
         handler(term)
+        await checkTransfer(term)
         await ch.send([live?'listen':'query',id,term].join(' '))
       }
       signal?.throwIfAborted()
@@ -2109,7 +2905,8 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   }
   // Only this delivery authorizes pulling the submitted graph. Neither the
   // destination program nor an arbitrary store operation comes from the wire.
-  function openCopy(ch,root,sub,from,observation) {
+  async function openCopy(ch,root,sub,from,observation) {
+    await transferChecks.get(from)?.(root)
     if (!senders.has(ch.send)) senders.set(ch.send,new WeakMap())
     const stores = senders.get(ch.send)
     if (!stores.has(from)) stores.set(from,crypto.randomUUID())
@@ -2125,7 +2922,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     for (const stream of copy.streams.values()) await stream.return()
   }
   async function offer(ch,root,send,sub,from=store) {
-    const token = openCopy(ch,root,sub,from)
+    const token = await openCopy(ch,root,sub,from)
     const copy = ch.copies.get(token)
     try { return await send(token) }
     finally {
@@ -2135,6 +2932,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   }
   async function permitsCopy(ch,copy) {
     if (!copy || ch.lifetime.signal.aborted) return false
+    if (copy.from) await transferChecks.get(copy.from)?.(copy.root,undefined,copy)
     const observation = copy.observation
     if (!observation) return !copy.sub || authorized(copy.sub)
     const pinned = ch.copies?.get(observation.delivery)
@@ -2148,6 +2946,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     if (!ch) throw Error('Peer is not connected')
     address(root)
     handler(term)
+    await checkTransfer(term)
     const basis = upstream.get(from)?.basis(ch.send,root) ?? []
     return offer(ch,root,token=>ch.send(['submit',term,root,token,...basis].join(' ')),undefined,from)
   }
@@ -2177,6 +2976,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
   async function exchangeCall(ch,op,destination,term,input,receive,from=store) {
     const id = crypto.randomUUID()
     if (typeof receive!=='function') throw TypeError('Expected a remote result callback')
+    await checkTransfer(term)
     let answer, received = false
     ch.sinks.set(id,async (root,_,token)=>{
       if (!root || received) return denied()
@@ -2277,7 +3077,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       if (entry.authority) scope = entry.authority
       else if (scope===undefined || references.has(entry.grant)) scope = await contextScope(entry.grant)
       let grant
-      await runIn(scope,entry.grant,await contextFor(scope,ch),value=>{
+      await runIn(scope,entry.grant,await contextFor(scope,ch,term),value=>{
         if (grant !== undefined) return denied()
         grant = value
       })
@@ -3000,7 +3800,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     if (observation && observation.scope===scope && observation.proof)
       return !ch.lifetime.signal.aborted && observation.proof
     let found
-    await runIn(scope,term,await contextFor(scope,ch),(value,proof)=>{
+    await runIn(scope,term,await contextFor(scope,ch,term),(value,proof)=>{
       if (value===root) { found=proof; return false }
     })
     if (found && observation) Object.assign(observation,{scope,proof:found})
@@ -3013,6 +3813,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     address(term); address(root)
     const proof = await visible(ch,term,root)
     if (!proof) return
+    await checkTransfer(root)
     const scratch = storage.get(store).frame()
     const edges = [[proof,root]]
     for (const route of paths.join(' ').split(',')) {
@@ -3121,6 +3922,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
       if (!term) return denied()
       address(term)
       if (!await visible(ch,term,root)) return denied()
+      await checkTransfer(root)
     }
     // One authenticated root per batch. Each positional read still
     // proves its own path. A failed sibling has a separate status.
@@ -4411,7 +5213,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     const stop = async ()=>{
       if (routes.get(id)!==control) return
       control.abort()
-      try { await pending.catch(()=>{}); await apply({}) } finally { routes.delete(id) }
+      try { await pending.catch(()=>{}); if (last) await apply({}) } finally { routes.delete(id) }
     }
     try {
       await observePaths(id,await paths(id),selection=>pending=apply(selection),control.signal,
@@ -5092,11 +5894,11 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
     ranked.sort((a,b)=>(b.score - a.score) || (a.hamming - b.hamming) || (b.lcp - a.lcp))
     return ranked.slice(0,k)
   }
-  const graph = {store,stdlib,remoteProject,callPeer,bytes:byteRecord,octets,readText,dataVersion,versionOf,handler,authClient,...(!access && !source && !endpoint ? {sso} : {}),
+  const graph = {store,stdlib,confine,udp,remoteProject,callPeer,bytes:byteRecord,octets,form,readText,decodeValue,dataVersion,versionOf,handler,authClient,...(!access && !source && !endpoint ? {sso} : {}),
     migrate:(root,from=handler(root))=>adopt(store,from,root,true),
     identity:peer=>channels.get(peer)?.identity,detachSession:()=>leave('detach'),closeSession:()=>leave('close'),
     adopt:(from,root,options)=>adopt(store,from,handle(root),false,options),
-    empty,subpeer,accept,submit,remoteHandler,mount,group,effect,signatures,reference,fromAlias,intern,register,onPeer,connected,reconnect,frame,clause,rewrite,emit,depend,observeDelta,frontier,embed,near,close,peers:async()=>{await updates;return peers},text,symbol,lookup,bind,named,...results,capability,
+    empty,subpeer,accept,submit,remoteHandler,mount,group,effect,signatures,reference,headGrant,runtimeGrants,fromAlias,intern,register,onPeer,connected,reconnect,frame,clause,rewrite,emit,depend,observeDelta,frontier,embed,near,close,peers:async()=>{await updates;return peers},text,symbol,lookup,bind,named,...results,capability,
     index,record,at,apply,stream,first,resolve}
   if (access && !access.shared && (!access.send || (access.ownerSession && access.side==='client'))) {
     graph.review = async (fn,input)=>{
@@ -5314,11 +6116,17 @@ export async function importStore(location,{credentials,signal,bytes,versions,tr
     if (head) {
       if (remote || live) throw Error('Only local snapshots expose file heads')
       const root = await g.store.head(alias)
-      if (root) await receive({...g,root})
+      if (root) {
+        await transferChecks.get(g.store)(root)
+        await receive({...g,root})
+      }
       return ()=>{}
     }
     const peer = remote ? await g.connected() : undefined
-    return g.depend(await g.symbol(alias),receive,{peer,live,signal})
+    return g.depend(await g.symbol(alias),async (view,...args)=>{
+      if (view) await transferChecks.get(view.store)?.(view.root)
+      return receive(view,...args)
+    },{peer,live,signal})
   }
   if (remote) route?.(g,lifetime.signal,path)
   return {depend,close}
@@ -5364,6 +6172,7 @@ export async function openProject(path,{bytes,create,identity,endpoint,credentia
   const g = await load({bytes,name,endpoint,credentials,transferConcurrency,parallelism,[hosting]:true})
   const program = await g.lookup(g.stdlib,'project')
   const publish = async (previous,next)=>{
+    await transferChecks.get(g.store)(next)
     await g.store.save(next)
     return await snapshot(previous ?? '-',next)==='+'
   }
@@ -5667,6 +6476,7 @@ export async function subprocess(g,command,{cwd,reverse}={}) {
   const offers = new Set()
   const handlers = new Map([[key,async input=>{
     if (input!==command || child) throw Error('Subprocess outside grant')
+    await transferChecks.get(g.store)?.(command)
     child = spawn(program,args,{cwd,shell:false,stdio:'inherit'})
     for (const revoke of offers) revoke()
     await new Promise((resolve,reject)=>{
@@ -5817,6 +6627,7 @@ export async function serveMcp(source,alias,{head=false,transport,edit,submit,gr
         const content = []
         const read = async view=>{
           let node = view.root
+          await transferChecks.get(view.store ?? source.store)?.(node)
           for (const key of args.path) node = await view.lookup(node,key)
           const result = await run(view,node,args,signal)
           content.push({type:'text',text:JSON.stringify(result)})

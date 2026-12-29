@@ -117,10 +117,29 @@ def squash : List α → List α :=
     | y :: _ => if x = y then acc else x :: acc
     | [] => [x]
 
-/-- The stored form by a merge sort and one pass. It is `canon` (`canon_eq_canonFast`), and
-it is what runs. -/
+private def increasing : List α → Bool
+  | x :: y :: xs => if o.lt x y then increasing (y :: xs) else false
+  | _ => true
+
+omit [DecidableEq α] in
+private theorem increasing_sorted : ∀ l : List α, increasing o l = true → l.Pairwise o.lt
+  | [], _ => .nil
+  | [_], _ => by simp
+  | x :: y :: xs, h => by
+    simp only [increasing] at h
+    split at h
+    · rename_i hxy
+      have tail := increasing_sorted (y :: xs) h
+      refine List.pairwise_cons.mpr ⟨?_,tail⟩
+      intro z hz
+      rcases List.mem_cons.mp hz with rfl | hz
+      · exact hxy
+      · exact o.trans hxy ((List.pairwise_cons.mp tail).1 z hz)
+    · contradiction
+
+/-- A canonical input needs only an adjacent-pair scan. -/
 def canonFast (l : List α) : List α :=
-  squash (l.mergeSort fun a b => decide (¬ o.lt b a))
+  if increasing o l then l else squash (l.mergeSort fun a b => decide (¬ o.lt b a))
 
 omit [DecidableRel o.lt] in
 theorem squash_spec : ∀ {l : List α}, l.Pairwise (fun a b => ¬ o.lt b a) →
@@ -165,6 +184,10 @@ theorem squash_spec : ∀ {l : List α}, l.Pairwise (fun a b => ¬ o.lt b a) →
 
 /-- The fast form is the stored form. -/
 theorem canonFast_eq (l : List α) : canonFast o l = canon o l := by
+  unfold canonFast
+  split
+  · rename_i h
+    exact sorted_ext o (increasing_sorted o l h) (sorted_canon o l) (fun z => (mem_canon o).symm)
   have sorted : (l.mergeSort fun a b => decide (¬ o.lt b a)).Pairwise (fun a b => ¬ o.lt b a) := by
     have := List.pairwise_mergeSort (le := fun a b => decide (¬ o.lt b a))
       (fun a b c hab hbc => by

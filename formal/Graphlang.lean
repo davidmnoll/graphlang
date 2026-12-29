@@ -1,11 +1,18 @@
 import GraphlangWasm
 import Std.Data.HashMap
 import Std.Sync.Mutex
+import Std.Time.DateTime.Timestamp
 
 namespace Graphlang
 open Fos.Core.Finite Mesh
 
 abbrev Cursor := IO (Option (Nat × Nat × Nat))
+
+/-- Immutable read-only snapshot of a staged store for lock-free parallel workers. -/
+structure FrozenRead where
+  loaded : Option (Nat → Option Nat → IO (Option (List (Nat × Nat))))
+  range : Nat → Nat → Nat → IO Cursor
+  interned : List (Nat × Nat) → IO (Option Nat)
 
 /-- A handle is local to the store. Looking at a node never reads its children. -/
 structure Store where
@@ -14,10 +21,18 @@ structure Store where
   putRows : List (Nat × Nat) → IO Nat
   head : Nat → IO (Option Nat)
   compareExchange : Nat → Option Nat → Nat → IO Bool
+  /-- In-memory rows in the same order as the corresponding range cursor. -/
+  loaded : Option (Nat → Option Nat → IO (Option (List (Nat × Nat)))) := none
+  /-- Scratch views can reuse an already interned row set in their own ancestry. -/
+  interned : List (Nat × Nat) → IO (Option Nat) := fun _ => pure none
   /-- Raw stores are immutable. A read view can follow a binding to its observed CID. -/
   resolveNode : Nat → IO Nat := pure
   /-- An explicitly mounted format may supply a local handle for a foreign CID. -/
   importAddress : String → Nat → IO Nat := fun v _ => throw (IO.userError (Store.missingVersion v))
+  /-- Additional restrictions for this session, inherited by scratch views. -/
+  restrictions : List Nat := []
+  /-- Produce a lock-free immutable read snapshot for parallel worker tasks. -/
+  freeze : Option (IO FrozenRead) := none
 
 namespace Store
 
@@ -30,17 +45,66 @@ def resolveAddress (s : Store) (text : String) : IO Nat :=
 @[extern "graphlang_read_record"] private opaque readRecord
     (file : @& IO.FS.Handle) (index : UInt64) : IO ByteArray
 
+def digestHex (bytes : ByteArray) : IO String := do return hex (← digest bytes)
+
 private def letters := dictionary digest (fun x => do x)
 
 private def findBlock (fd : IO.FS.Handle) (size root : Nat) :=
   locate digest (fun i => readRecord fd i.toUInt64) (size/128) root
     (throw (IO.userError "damaged pack index"))
 
-def blockSpan (path : System.FilePath) (root : Nat) : IO (Nat × Nat) := do
-  let file := path / "graph.pack"
-  let fd ← IO.FS.Handle.mk file .read
-  let some (start,count) ← findBlock fd (← file.metadata).byteSize.toNat root
+private structure PackHandle where
+  fd : IO.FS.Handle
+  size : Nat
+  modified : IO.FS.SystemTime
+  footer : ByteArray
+  offsets : Std.HashMap Nat (Nat × Nat) := ∅
+
+private initialize packHandles : Std.Mutex (Std.HashMap System.FilePath PackHandle) ← Std.Mutex.new ∅
+
+/-- Reuse an open read-only pack descriptor and cached (start, count) offsets.
+    Detects appends via the last-record footer and reopens cleanly if replaced. -/
+private def locateInPack (file : System.FilePath) (root : Nat) : IO (IO.FS.Handle × Nat × Nat) := do
+  let info ← file.metadata
+  let size := info.byteSize.toNat
+  let mtime := info.modified
+  let (fd, hit) ← packHandles.atomically do
+    let map ← get
+    if let some h := map[file]? then
+      if h.size == size && h.modified == mtime then
+        return (some h.fd, h.offsets[root]?)
+      if size > h.size && h.size ≥ 128 && h.size % 128 == 0 && size % 128 == 0 then
+        let stillSame ← try
+          pure ((← readRecord h.fd (h.size / 128 - 1).toUInt64) == h.footer)
+        catch _ => pure false
+        if stillSame then
+          let footer ← readRecord h.fd (size / 128 - 1).toUInt64
+          let updated := { h with size, modified := mtime, footer }
+          set (map.insert file updated)
+          return (some h.fd, h.offsets[root]?)
+    return (none, none)
+  if let (some handle, some (start, count)) := (fd, hit) then
+    return (handle, start, count)
+  let handle ← match fd with
+    | some h => pure h
+    | none => IO.FS.Handle.mk file .read
+  let some (start, count) ← findBlock handle size root
     | throw (IO.userError s!"unknown node {root}")
+  let footer ← if size ≥ 128 && size % 128 == 0 then
+      readRecord handle (size / 128 - 1).toUInt64
+    else pure ByteArray.empty
+  packHandles.atomically do
+    let mut map ← get
+    let cur := match map[file]? with
+      | some h => if h.size == size && h.modified == mtime then h else ⟨handle, size, mtime, footer, ∅⟩
+      | none => ⟨handle, size, mtime, footer, ∅⟩
+    let offsets := if cur.offsets.size ≥ 4096 then ∅ else cur.offsets
+    if map.size ≥ 16 && !map.contains file then map := ∅
+    set (map.insert file { cur with offsets := offsets.insert root (start, count) })
+  return (handle, start, count)
+
+def blockSpan (path : System.FilePath) (root : Nat) : IO (Nat × Nat) := do
+  let (_, start, count) ← locateInPack (path / "graph.pack") root
   return (start*128,count*128)
 
 private def cursor (root count lower upper : Nat) (read : Nat → IO ByteArray) : IO Cursor := do
@@ -53,15 +117,14 @@ private def cursor (root count lower upper : Nat) (read : Nat → IO ByteArray) 
     return step.map Prod.fst
 
 private def openTree (file : System.FilePath) (root lower upper : Nat) : IO Cursor := do
-  let fd ← IO.FS.Handle.mk file .read
-  let some (start,count) ← findBlock fd (← file.metadata).byteSize.toNat root
-    | throw (IO.userError s!"unknown node {root}")
+  let (fd, start, count) ← locateInPack file root
   cursor root count lower upper (fun i => readRecord fd (start+i).toUInt64)
 
 def access (s : Store) : Stdlib.Access IO Nat Cursor where
   openRows h key := s.range h (key.getD 0) (key.map (·+1) |>.getD (2^256))
   next cur := do return (← cur).map (·,cur)
   make := s.putRows
+  loaded := s.loaded
   hit := Stdlib.Access.lookup
 
 def getRows (s : Store) := s.access.rows
@@ -104,7 +167,7 @@ def directory (path : System.FilePath) (syncOnPublish : Bool := false) : Store :
   let readHead := fun (key : Nat) => do
     let some bytes ← read? (ref key) | return none
     let some root ← decodeHead digest key bytes | throw (IO.userError "damaged root or wrong reference namespace")
-    discard (← openTree pack root 0 (2^256))
+    discard (locateInPack pack root)
     return some root
   { addressRows := fun rows => Prod.fst <$> tree digest rows letters false
     range := openTree pack
@@ -116,8 +179,9 @@ def directory (path : System.FilePath) (syncOnPublish : Bool := false) : Store :
           let size := (← pack.metadata).byteSize.toNat
           let fd ← IO.FS.Handle.mk pack .read
           let find := findBlock fd size
-          if (← find h).isSome then
-            verify h
+          if let some (start,count) ← find h then
+            let cur ← cursor h count 0 (2^256) (fun i => readRecord fd (start+i).toUInt64)
+            while (← cur).isSome do pure ()
           else
             let packed := rows.length > 1 && bytes.size < rows.length * 128
             let mut known : Std.HashSet Nat := ∅
@@ -154,21 +218,82 @@ def flushPack (path : System.FilePath) : IO Unit := do
   let pack := path / "graph.pack"
   if ← pack.pathExists then sync pack.toString true
 
-partial def exportRows (s : Store) (root : Nat) : IO String := do
-  let table ← IO.mkRef (∅ : Std.HashMap Nat Nat)
-  let lines ← IO.mkRef (#[] : Array String)
-  let rec visit (h : Nat) : IO Nat := do
-    if let some i := (← table.get)[h]? then return i
-    let mut pairs := #[]
-    let next ← s.range h 0 (2^256)
-    while let some (_,l,r) ← next do
-      pairs := pairs.push s!"{← visit l}:{← visit r}"
-    let i := (← lines.get).size
-    lines.modify (·.push (if pairs.isEmpty then "-" else String.intercalate " " pairs.toList))
-    table.modify (·.insert h i)
-    return i
-  discard (visit root)
-  return String.intercalate "\n" (← lines.get).toList
+mutual
+  def put (s : Store) : FNode → IO Nat
+    | .mk rs => do s.putRows (← putChildren s rs)
+  private def putChildren (s : Store) : FRowList → IO (List (Nat × Nat))
+    | .nil => pure []
+    | .cons l r rest => do return (← s.put l, ← s.put r) :: (← putChildren s rest)
+end
+
+/-- Follow the same bottom-up traversal without acquiring write authority. -/
+def address (s : Store) (node : FNode) : IO Nat :=
+  put { s with putRows := s.addressRows } node
+
+private initialize modalityKeys : Nat × Nat × Nat × Nat ← do
+  let s := directory ".graphlang"
+  let key := Wasm.symbol {s.access with make := s.addressRows} s.address
+  return (← key "graphlang.private",← key "modality",← key "transfer",← s.address fOne)
+
+private initialize forbiddenCache : Std.Mutex (Std.HashMap (List Nat) (Option (Std.HashSet Nat)))
+  ← Std.Mutex.new ∅
+
+def modalityHead (s : Store) : IO (Option Nat) := s.head modalityKeys.1
+
+def transferable (s : Store) (root : Nat) : IO Bool := do
+  let (_,key,operation,one) := modalityKeys
+  let scopes := (← s.modalityHead).toList ++ s.restrictions
+  if scopes.isEmpty then
+    return ← Wasm.transferableWithForbidden s.access key operation one ∅ root
+  let cached ← forbiddenCache.atomically do return (← get)[scopes]?
+  let forbidden? ← match cached with
+    | some entry => pure entry
+    | none => do
+      let computed ← Wasm.forbiddenSet s.access key operation one (Wasm.encodingAtom (← letters 8)) scopes
+      forbiddenCache.atomically do
+        let mut m ← get
+        if m.size ≥ 64 then m := ∅
+        set (m.insert scopes computed)
+      pure computed
+  let some forbidden := forbidden? | return false
+  Wasm.transferableWithForbidden s.access key operation one forbidden root
+
+def checkTransfer (s : Store) (root : Nat) : IO Unit := do
+  unless ← s.transferable root do throw (IO.userError "private graph")
+
+/-- Visit only unknown descendants. Both wire encodings use the same child
+    order. The explicit stack also handles long structural index chains. -/
+def postorder (s : Store) (root : Nat) (known : Std.HashMap Nat Nat := ∅)
+    (limit : Option (Nat × Nat) := none) :
+    IO (Std.HashMap Nat Nat × Array (Array (Nat × Nat)) × Nat) := do
+  s.checkTransfer root
+  let mut ids := known
+  let mut records : Array (Array (Nat × Nat)) := #[]
+  let mut edges := 0
+  let mut stack : List (Nat × Option (List (Nat × Nat))) := [(root,none)]
+  while let (h,ready) :: rest := stack do
+    stack := rest
+    if ids.contains h then continue
+    if ← IO.checkCanceled then throw (IO.userError "cancelled graph export")
+    match ready with
+    | none =>
+      let rows ← s.getRows h
+      edges := edges + rows.length
+      if limit.any (fun bounds => edges > bounds.2) then throw (IO.userError "too many edges")
+      stack := (h,some rows) :: stack
+      for (v,k) in rows.reverse do
+        if !ids.contains k then stack := (k,none) :: stack
+        if !ids.contains v then stack := (v,none) :: stack
+    | some rows =>
+      if limit.any (fun bounds => records.size ≥ bounds.1) then throw (IO.userError "too many nodes")
+      records := records.push (rows.toArray.map fun (v,k) => (ids[v]!,ids[k]!))
+      ids := ids.insert h ids.size
+  return (ids,records,edges)
+
+def exportRows (s : Store) (root : Nat) : IO String := do
+  let (_,records,_) ← s.postorder root
+  return String.intercalate "\n" (records.toList.map fun pairs =>
+    if pairs.isEmpty then "-" else String.intercalate " " (pairs.toList.map fun (v,k) => s!"{v}:{k}"))
 
 private def snapshot? (file : System.FilePath) (make : List (Nat × Nat) → IO Nat) :
     IO (Option Nat) := do
@@ -263,18 +388,6 @@ def withPostgres (run : Store → IO α) : IO α := do
 
 def default : Store := directory ".graphlang"
 
-mutual
-  def put (s : Store) : FNode → IO Nat
-    | .mk rs => do s.putRows (← putChildren s rs)
-  private def putChildren (s : Store) : FRowList → IO (List (Nat × Nat))
-    | .nil => pure []
-    | .cons l r rest => do return (← s.put l, ← s.put r) :: (← putChildren s rest)
-end
-
-/-- Follow the same bottom-up traversal without acquiring write authority. -/
-def address (s : Store) (node : FNode) : IO Nat :=
-  put { s with putRows := s.addressRows } node
-
 /-- Only the requested root is expanded. Reuse shared children within a read. -/
 partial def get (s : Store) (root : Nat) : IO FNode := do
   let cache ← IO.mkRef (∅ : Std.HashMap Nat (Option FNode))
@@ -296,12 +409,7 @@ def publisher (s : Store) (grant : Nat) (expected : Option Nat) : IO (Nat → Na
     s.compareExchange branch expected root
 
 /-- A shallow native view. Children stay in the store until requested. -/
-inductive Value where
-  | str (text : String)
-  | int (number : Int)
-  | seq (items : Array Nat)
-  | ctor (name : String) (fields : Array (String × Nat))
-  deriving Inhabited
+abbrev Value := Wasm.ValueView Nat
 
 private def invalid {α : Type} (why : String) : IO α :=
   throw (IO.userError s!"damaged graph value: {why}")
@@ -314,35 +422,206 @@ private def octets (items : Array Nat) : IO ByteArray := do
   let some bytes := (← letters 8).octets? items | invalid "expected a byte"
   return bytes
 
+def readByteRecord (s : Store) (h : Nat) : IO ByteArray := do
+  octets (← orderedItems (← s.getRows h))
+
 def readSymbol (s : Store) (h : Nat) : IO String := do
-  let some text := String.fromUTF8? (← octets (← orderedItems (← s.getRows h))) | invalid "invalid UTF-8"
+  let some text := String.fromUTF8? (← s.readByteRecord h) | invalid "invalid UTF-8"
   return text
 
+/-- Reuse small immutable constructors for the lifetime of a batch or evaluation.
+    A miss always goes through the underlying store. Keep no process-wide table. -/
+def interning (s : Store) : IO Store := do
+  -- Workers share this table. Updating a shared flat bucket array can
+  -- copy the entire array on every new constructor. Share unchanged paths.
+  let _ : Ord (Nat × Nat) := lexOrd
+  let made ← IO.mkRef (∅ : Std.TreeMap (List (Nat × Nat)) Nat)
+  let interned : List (Nat × Nat) → IO (Option Nat) := fun rows => do
+    if let some h := (← made.get)[rows]? then return some h
+    s.interned rows
+  let freeze := some do
+    let base ← match s.freeze with
+      | some f => f
+      | none => pure ⟨s.loaded, s.range, s.interned⟩
+    let snap ← made.get
+    return { base with
+      interned := fun rows => do
+        if let some h := snap[rows]? then return some h
+        base.interned rows }
+  return {s with interned, freeze, putRows := fun rows => do
+    if rows.length > 8 then return ← s.putRows rows
+    -- Use the same set key across permutations, duplicate rows and the
+    -- canonical order in which worker results are retained by the parent.
+    let rows : List (Nat × Nat) := match rows with
+      | [] | [_] => rows
+      | _ => (canonicalPairs rows).toList.map Prod.swap
+    if let some h ← interned rows then return h
+    let h ← s.putRows rows
+    made.modify fun m => if m.size < 65536 then m.insert rows h else m
+    return h }
+
+-- A compressed radix level over immutable sorted rows. Only the differing
+-- bits matter. Equal prefixes retain the full ordered run, including ties.
+private structure PrefixIndex where
+  shift : Nat
+  first : Nat
+  offsets : Array Nat
+
+private def prefixIndex (rows : Array (Nat × Nat)) : PrefixIndex := Id.run do
+  let low := rows[0]!.2
+  let high := rows.back!.2
+  let bits := min 16 (rows.size.log2 - 2)
+  let shift := (low ^^^ high).log2 + 1 - bits
+  let first := low >>> shift
+  let mut offsets := #[]
+  for i in [:rows.size] do
+    let bucket := (rows[i]!.2 >>> shift) - first
+    while offsets.size ≤ bucket do offsets := offsets.push i
+  return ⟨shift,first,offsets.push rows.size⟩
+
+private structure StagedRows where
+  rows : Array (Nat × Nat)
+  probes : Option (IO.Ref (Nat × Option PrefixIndex))
+
+private def StagedRows.lowerAt (entry : StagedRows) (lo : Nat) (mutate : Bool) : IO Nat := do
+  let rows := entry.rows
+  let mut start := 0
+  let mut stop := rows.size
+  if let some ref := entry.probes then
+    let (count,index) ← ref.get
+    match index with
+    | none =>
+      if mutate then
+        if count > 1 then ref.set (count-1,none)
+        else ref.set (0,some (prefixIndex rows))
+    | some p =>
+      let radix := lo >>> p.shift
+      if radix < p.first then return 0
+      let b := radix - p.first
+      if b+1 ≥ p.offsets.size then return stop
+      start := p.offsets[b]!
+      stop := p.offsets[b+1]!
+  while start < stop do
+    let mid := (start + stop) / 2
+    if rows[mid]!.2 < lo then start := mid + 1 else stop := mid
+  return start
+
+private def StagedRows.lower (entry : StagedRows) (lo : Nat) : IO Nat := entry.lowerAt lo true
+private def StagedRows.lowerReadOnly (entry : StagedRows) (lo : Nat) : IO Nat := entry.lowerAt lo false
+
+-- The same sorted CID table and relocated edges as graphlang.stdlib in WASM.
+-- Binary search only needs the high byte except when prefixes coincide.
+private def libraryIndex := (bytesOf? (include_str ".lake/stdlib.hex")).get!
+
+private def libraryWord (i : Nat) : Nat :=
+  let b := libraryIndex
+  b[i]!.toNat + (b[i+1]!.toNat <<< 8) + (b[i+2]!.toNat <<< 16) + (b[i+3]!.toNat <<< 24)
+
+private def libraryCid (i : Nat) : Nat := Id.run do
+  let mut h := 0
+  for j in [8+36*i:40+36*i] do h := (h <<< 8) + libraryIndex[j]!.toNat
+  return h
+
+def libraryRoot : Nat := libraryCid (libraryWord 4)
+
+private def libraryRows? (h : Nat) : Option (Array (Nat × Nat)) := do
+  let count := libraryWord 0
+  let mut lo := 0
+  let mut hi := count
+  let high := h >>> 248
+  while lo < hi do
+    let i := (lo+hi)/2
+    let b := libraryIndex[8+36*i]!.toNat
+    if b < high || (b == high && libraryCid i < h) then lo := i+1 else hi := i
+  guard (lo < count && libraryCid lo == h)
+  let start := fun i => if i == count then libraryIndex.size else
+    8 + 36*count + libraryWord (40+36*i)
+  let mut rows := #[]
+  for p in [start lo:start (lo+1):8] do
+    rows := rows.push (libraryCid (libraryWord p),libraryCid (libraryWord (p+4)))
+  return rows
+
 /-- A query may construct intermediate rows without writing to any source. -/
-private partial def staging (s : Store) : IO (Store × (Nat → IO Unit)) := do
-  let cache ← IO.mkRef (∅ : Std.HashMap Nat (Array (Nat × Nat)))
-  let rec retain (h : Nat) : IO Unit := do
-    let some rows := (← cache.get)[h]? | return
+private partial def staging (s : Store) (library := false) : IO (Store × (Nat → Store → IO Unit)) := do
+  let cache ← IO.mkRef (∅ : Std.TreeMap Nat StagedRows)
+  let entry? : Nat → IO (Option StagedRows) := fun h => do
+    if let some e := (← cache.get)[h]? then return some e
+    unless library do return none
+    let some rows := libraryRows? h | return none
+    unless (← s.addressRows rows.toList) == h do invalid "invalid embedded library address"
+    let e : StagedRows := ⟨rows,none⟩
+    cache.modify (·.insert h e)
+    return some e
+  let rec retain (h : Nat) (dest : Store) : IO Unit := do
+    let some entry := (← cache.get)[h]? | return
+    let rows := entry.rows
     cache.modify (·.erase h)
     for (l,r) in rows do
-      retain l
-      retain r
-    unless (← s.putRows rows.toList) == h do invalid "staged address mismatch"
+      retain l dest
+      retain r dest
+    unless (← dest.putRows rows.toList) == h do invalid "staged address mismatch"
+  let freeze := some do
+    let base ← match s.freeze with
+      | some f => f
+      | none => pure ⟨s.loaded, s.range, s.interned⟩
+    let snap ← cache.get
+    let lookup := fun h => do
+      if let some e := snap[h]? then return some e
+      unless library do return none
+      let some rows := libraryRows? h | return none
+      unless (← s.addressRows rows.toList) == h do invalid "invalid embedded library address"
+      return some ⟨rows, none⟩
+    return { base with
+      loaded := some fun h key => do
+        let some entry ← lookup h | do
+          if let some read := base.loaded then return ← read h key
+          return none
+        let rows := entry.rows
+        let some k := key | return some rows.toList
+        let mut found := []
+        for i in [(← entry.lowerReadOnly k):rows.size] do
+          let row := rows[i]!
+          if row.2 != k then break
+          found := row :: found
+        return some found.reverse
+      range := fun h lo hi => do
+        let some entry ← lookup h | base.range h lo hi
+        let rows := entry.rows
+        let pos ← IO.mkRef (← entry.lowerReadOnly lo)
+        return do
+          repeat
+            let i ← pos.get
+            let some (l,r) := rows[i]? | return none
+            if r ≥ hi then return none
+            pos.set (i+1)
+            if r ≥ lo then return some (i,l,r)
+          return none }
   let view := { s with
+    freeze,
+    loaded := some fun h key => do
+      let some entry ← entry? h | do
+        if let some read := s.loaded then return ← read h key
+        return none
+      let rows := entry.rows
+      let some k := key | return some rows.toList
+      let mut found := []
+      for i in [(← entry.lower k):rows.size] do
+        let row := rows[i]!
+        if row.2 != k then break
+        found := row :: found
+      return some found.reverse
     compareExchange := fun _ _ _ => throw (IO.userError "read-only graph")
     putRows := fun rows => do
-      let h ← s.addressRows rows
-      let sorted := (rows.mergeSort fun a b => a.2 < b.2 || (a.2 == b.2 && a.1 ≤ b.1)).eraseDups
-      cache.modify (·.insert h sorted.toArray)
+      let ordered := (canonicalPairs rows).map Prod.swap
+      let h ← s.addressRows ordered.toList
+      if !(← cache.get).contains h then
+        let probes ← if ordered.size ≥ 256 then some <$> IO.mkRef (ordered.size / 4,none) else pure none
+        cache.modify (·.insert h ⟨ordered,probes⟩)
       return h
     range := fun h lo hi => do
-      let some rows := (← cache.get)[h]? | s.range h lo hi
-      let mut start := 0
-      let mut stop := rows.size
-      while start < stop do
-        let mid := (start + stop) / 2
-        if rows[mid]!.2 < lo then start := mid + 1 else stop := mid
-      let pos ← IO.mkRef start
+      let some entry ← entry? h | s.range h lo hi
+      let rows := entry.rows
+      let pos ← IO.mkRef (← entry.lower lo)
       return do
         repeat
           let i ← pos.get
@@ -351,9 +630,80 @@ private partial def staging (s : Store) : IO (Store × (Nat → IO Unit)) := do
           pos.set (i+1)
           if r ≥ lo then return some (i,l,r)
         return none }
-  return (view,retain)
+  return (← view.interning,retain)
 
 def scratch (s : Store) : IO Store := do return (← s.staging).1
+
+/-- Load the library in a local build view. Use copyFrom on the published
+    root to persist just its reachable nodes, including any library parts. -/
+def withLibrary (s : Store) : IO (Store × Nat) := do
+  return ((← s.staging true).1,libraryRoot)
+
+/-- A durable store writes children before parents. Reopening an installed
+    library only needs its root. Scratch views should use withLibrary. -/
+def ensureLibrary (s : Store) : IO Nat := do
+  try
+    discard (s.getRows libraryRoot)
+    return libraryRoot
+  catch e =>
+    unless (match e with | .noFileOrDirectory .. => true | _ => false) ||
+        e.toString.startsWith "unknown node " do throw e
+  unless (← installStdlib s.putRows) == some libraryRoot do invalid "invalid stdlib"
+  return libraryRoot
+
+/-- Each job has its own staging area and reads from an immutable lock-free
+    snapshot of the parent's staged/interned caches. Publish reachable results after join. -/
+def scheduler (s : Store) (width : Nat := 4) (cancelled : BaseIO Bool := pure false) :
+    Wasm.Scheduler IO Nat where
+  width := width
+  run args rows := do
+    -- Snapshot mutable parent caches once so pure staged stores run lock-free;
+    -- custom range wrappers (freeze = none, e.g. withImports) stay mutex-guarded.
+    let base ← match s.freeze with
+      | some f =>
+        let frozen ← f
+        pure {s with putRows := s.addressRows, loaded := frozen.loaded, range := frozen.range, interned := frozen.interned, freeze := none}
+      | none =>
+        let lock ← Std.Mutex.new ()
+        let parent := {s with putRows := s.addressRows}
+        pure {parent with
+          loaded := parent.loaded.map fun (readCached : Nat → Option Nat → IO (Option (List (Nat × Nat)))) h k => lock.atomically do readCached h k
+          range := fun h lo hi => lock.atomically do parent.range h lo hi
+          interned := fun rs => lock.atomically do parent.interned rs }
+    let check : IO Unit := do
+      if (← IO.checkCanceled) || (← cancelled) then throw (IO.userError "query cancelled")
+    let jobs ← rows.mapM fun (l,r) => IO.asTask do
+      check
+      let (view,retain) ← base.staging
+      let access := {view.access with
+        next := fun cur => do
+          check
+          view.access.next cur
+        loaded := view.loaded.map fun (readCached : Nat → Option Nat → IO (Option (List (Nat × Nat)))) h k => do
+          check
+          readCached h k }
+      let result ← IO.mkRef none
+      discard <| Wasm.collectJob access view.put args l r (fun tag v => do
+        result.set (some (tag,v))
+        return false) (fun msg => throw (IO.userError msg))
+      let some (tag,v) ← result.get | throw (IO.userError "missing job result")
+      return (tag,v,retain v)
+    let mut finished := []
+    try
+      for job in jobs do
+        check
+        -- Task.get releases the waiting worker's place in Lean's pool.
+        let answer ← IO.ofExcept (← IO.wait job)
+        check
+        finished := answer :: finished
+        if answer.1 != 0 then break
+    finally
+      for job in jobs do
+        unless ← IO.hasFinished job do IO.cancel job
+      for job in jobs do discard (IO.wait job)
+    finished.reverse.mapM fun (tag,v,retain) => do
+      retain s
+      return (tag,v)
 
 def symbol (s : Store) := Wasm.symbol s.access s.put
 
@@ -371,18 +721,89 @@ private def optionalAnswer (s : Store) (request : Nat)
   discard <| Wasm.invoke s.access put request (fun v => do
     if (← found.get).isSome then throw (IO.userError "expected a functional graph query")
     found.set (some v)
-    return true) handler onMissing
+    return true) handler onMissing (some s.scheduler)
   found.get
+
+/-- Share completed short scans inside one snapshot. A partial cursor never
+    populates the table, and each consumer retains its own position. -/
+private def memoRanges (s : Store) : IO Store := do
+  let _ : Ord (Nat × Nat) := lexOrd
+  let _ : Ord (Nat × Nat × Nat) := lexOrd
+  let answers ← Std.Mutex.new (∅ : Std.TreeMap (Nat × Nat × Nat) (List (Nat × Nat × Nat)))
+  return {s with freeze := none, range := fun h lo hi => do
+    let key := (h,lo,hi)
+    if let some rows ← answers.atomically (do pure ((← MonadState.get).get? key)) then
+      let pending ← IO.mkRef rows
+      return do
+        let row :: tail ← pending.get | return none
+        pending.set tail
+        return some row
+    let next ← s.range h lo hi
+    let seen ← IO.mkRef (some ([] : List (Nat × Nat × Nat)))
+    return do
+      let result ← next
+      if let some rows ← seen.get then
+        match result with
+        | some row => seen.set (if rows.length < 16 then some (row :: rows) else none)
+        | none =>
+          seen.set none
+          answers.atomically do
+            modify fun m => if m.size < 8192 then m.insert key rows.reverse else m
+      return result }
 
 /-- For partial functions such as lenses. Use Wasm.query to stream alternatives. -/
 def query? (s : Store) (scope : Nat) (name : String) (input : Nat)
     (handler : Option (Nat → Nat → Nat → IO (Option Nat)) := none)
     (onMissing : Option (Nat → IO Unit) := none) : IO (Option Nat) := do
-  let program ← Wasm.resolve s.access s.put scope name
-  optionalAnswer s (← s.putRows [(input,program)]) handler onMissing
+  let run := fun (view : Store) => do
+    let program ← Wasm.resolve view.access view.put scope name
+    optionalAnswer view (← view.putRows [(input,program)]) handler onMissing
+  -- External callbacks may need to read intermediate nodes immediately.
+  if handler.isSome || onMissing.isSome || s.loaded.isSome then return ← run s
+  let (view,retain) ← (← s.memoRanges).staging
+  let answer ← run view
+  if let some root := answer then retain root s
+  return answer
 
 def named (s : Store) (fields : List (String × Nat)) : IO Nat := do
   s.putRows (← fields.mapM fun (name,v) => do return (v,← s.symbol name))
+
+/-- Narrow a session without publishing its values or its restrictions.
+    Return a read-only scratch view so writes cannot outlive this scope. -/
+def confine (s : Store) (lib value : Nat) : IO Store := do
+  let view ← s.scratch
+  let modality ← Wasm.resolve view.access view.put lib "modality"
+  let current := view.restrictions.headD (← view.put fZero)
+  let input ← view.named [("current",current),("value",value),
+    ("mode",← Wasm.resolve view.access view.put modality "session")]
+  let some scope ← view.query? modality "restrict" input | invalid "missing modality scope"
+  return {view with restrictions := scope :: view.restrictions.drop 1}
+
+/-- One raw head per evaluation. Retain only the graph selected for publication. -/
+def headGrant (base : Store) (branch : Nat) (writable := false) :
+    IO (Store × (Nat → Nat → Nat → IO (Option Nat))) := do
+  let (s,retain) ← base.staging
+  let read ← s.symbol "head.read"
+  let write ← s.symbol "head.compareExchange"
+  let observed ← IO.mkRef (none : Option (Option Nat))
+  let effect := fun cap (_ : Nat) value => do
+    if cap == read then
+      let prior ← base.head branch
+      observed.set (some prior)
+      return some (← s.named [("current",prior.getD (← s.put fZero))])
+    if cap == write && writable then
+      let some expected ← observed.get | throw (IO.userError "unobserved head")
+      observed.set none
+      retain value base
+      unless ← base.compareExchange branch expected value do throw (IO.userError "head changed")
+      return some value
+    throw (IO.userError "ungranted capability")
+  return (s,effect)
+
+def runtimeGrants (s : Store) : List (String × (Nat → IO Nat)) := [
+  ("clock.unixMs", fun _ => do s.symbol (toString (← Std.Time.Timestamp.now).toMillisecondsSinceUnixEpoch.val)),
+  ("random.bytes32", fun _ => do Wasm.byteRecord s.access s.put (← IO.getRandomBytes 32)),
+  ("crypto.sha256", fun value => do Wasm.byteRecord s.access s.put (← digest (← s.readByteRecord value)))]
 
 /-- A replica handle pins its library and device capabilities, never a mutable snapshot. -/
 structure Group where
@@ -435,10 +856,10 @@ def Group.call (g : Group) (operation : String) (input : Nat) : IO Nat := do
       let state ← run "change" (← s.named fields)
       if state != scope then
         let version ← run "commit" (← s.named (("state",state)::(tip.toList.map ("previous",·))))
-        retain version
-        retain receipt
+        retain version store
+        retain receipt store
         unless ← store.compareExchange journal tip version do continue
-    retain receipt
+    retain receipt store
     return receipt
   throw (IO.userError "group publication interrupted")
 
@@ -480,7 +901,7 @@ def Group.prepare (g : Group) (snapshot id result types values : Nat) : IO Nat :
 
 /-- For two locally accessible stores. Each missing block is checked before
     insertion. A network provider must separately authenticate possession. -/
-partial def copyFrom (s source : Store) (h : Nat) : IO Nat := do
+private partial def copyRows (s source : Store) (h : Nat) : IO Nat := do
   try
     discard <| s.range h 0 0
     return h
@@ -489,9 +910,36 @@ partial def copyFrom (s source : Store) (h : Nat) : IO Nat := do
   let rows ← source.getRows h
   unless (← s.addressRows rows) == h do invalid "unverified source rows"
   for (v,k) in rows do
-    discard (s.copyFrom source v)
-    discard (s.copyFrom source k)
+    discard (s.copyRows source v)
+    discard (s.copyRows source k)
   s.putRows rows
+
+def copyFrom (s source : Store) (h : Nat) : IO Nat := do
+  source.checkTransfer h
+  s.copyRows source h
+
+/-- Apply the instance's pure edit to a fresh snapshot on each CAS attempt.
+    The caller gets no read grant or predecessor. Only the resulting version
+    leaves the local scratch view for its own durable store. -/
+def updateHead (dest view : Store) (lib branch delta : Nat) : IO Unit := do
+  let runtime ← Wasm.resolve view.access view.put lib "runtime"
+  let emptyRoot ← view.put fZero
+  discard (dest.copyFrom view branch)
+  repeat
+    if ← IO.checkCanceled then invalid "cancelled update"
+    let prior ← dest.head branch
+    let current ← match prior with
+      | none => pure emptyRoot
+      | some version => do
+        let some state ← view.query? lib "state" version | invalid "invalid state"
+        pure state
+    let args ← view.named [("node",current),("after",delta)]
+    let some next ← view.query? runtime "write" args | invalid "edit declined"
+    let input ← view.named (("state",next) :: prior.toList.map (fun h => ("previous",h)))
+    let publish := fun expected version => do
+      discard (dest.copyRows view version)
+      dest.compareExchange branch expected version
+    if (← Wasm.publishVersion view.access view.put lib input publish).isSome then return
 
 /-- A local transport can call this on a journal notification. Only signed
     records enter the destination. Retry causal gaps after a predecessor lands. -/
@@ -532,46 +980,73 @@ def Group.syncFrom (g peer : Group) : IO Nat := do
     pending := blocked
   g.read
 
-/-- The device owns the private key. Only public keys and signatures are graph values.
-    Applications can supply their own signing and verification handlers to Store.group. -/
-def deviceGroup (s : Store) (lib term : Nat) (key : Option System.FilePath := none) : IO Group := do
+private def openssl (args : Array String) : IO Unit := do
+  let result ← IO.Process.output { cmd := "openssl", args, stdin := .null }
+  unless result.exitCode == 0 do throw (IO.userError "Ed25519 operation failed")
+
+private def edHeader := (bytesOf? "302a300506032b6570032100").get!
+
+private def edPublic (path : System.FilePath) : IO ByteArray := IO.FS.withTempDir fun dir => do
+  let pub := dir / "public.der"
+  openssl #["pkey","-in",path.toString,"-pubout","-outform","DER","-out",pub.toString]
+  let data ← IO.FS.readBinFile pub
+  unless data.size == edHeader.size+32 && data.extract 0 edHeader.size == edHeader do invalid "expected an Ed25519 key"
+  return data.extract edHeader.size data.size
+
+private def edSign (path : System.FilePath) (message : ByteArray) : IO ByteArray :=
+  IO.FS.withTempDir fun dir => do
+    let file := dir / "message"
+    let sig := dir / "signature"
+    IO.FS.writeBinFile file message
+    openssl #["pkeyutl","-rawin","-in",file.toString,"-sign","-inkey",path.toString,"-out",sig.toString]
+    IO.FS.readBinFile sig
+
+/-- Keep the signing key in a local capability closure, outside the graph. -/
+def newSigner : IO (ByteArray × (ByteArray → IO ByteArray)) := IO.FS.withTempDir fun dir => do
+  let path := dir / "key"
+  openssl #["genpkey","-algorithm","ED25519","-out",path.toString]
+  let privateBytes ← IO.FS.readBinFile path
+  let publicKey ← edPublic path
+  return (publicKey,fun message => IO.FS.withTempDir fun tmp => do
+    IO.FS.writeBinFile (tmp / "key") privateBytes
+    edSign (tmp / "key") message)
+
+/-- Device-local signing and verification of graph nodes. Without a key the
+    handler can only verify. Private key material never enters the graph. -/
+def signatures (s : Store) (lib : Nat) (key : Option System.FilePath := none) :
+    IO (Nat × (Store → Nat → Nat → Nat → IO (Option Nat))) := do
   let resolve := Wasm.resolve s.access s.put
   let replica ← resolve (← resolve lib "group") "replica"
   let sign ← resolve replica "sign"
   let verify ← resolve replica "verify"
-  let openssl := fun args => do
-    let result ← IO.Process.output { cmd := "openssl", args, stdin := .null }
-    unless result.exitCode == 0 do throw (IO.userError "Ed25519 operation failed")
-  let some header := bytesOf? "302a300506032b6570032100" | invalid "Ed25519 header"
   let author ← match key with
     | none => s.putRows []
-    | some path => IO.FS.withTempDir fun dir => do
-      let pub := dir / "public.der"
-      openssl #["pkey","-in",path.toString,"-pubout","-outform","DER","-out",pub.toString]
-      let data ← IO.FS.readBinFile pub
-      unless data.size == header.size+32 && data.extract 0 header.size == header do invalid "expected an Ed25519 key"
-      Wasm.byteRecord s.access s.put (data.extract header.size data.size)
-  s.group lib term author fun view cap _ input => IO.FS.withTempDir fun dir => do
+    | some path => do Wasm.byteRecord s.access s.put (← edPublic path)
+  return (author, fun view cap _ input => IO.FS.withTempDir fun dir => do
     let field := Wasm.resolve view.access view.put input
     let message ← if cap == sign then pure input else field "message"
-    let file := dir / "message"
-    let sig := dir / "signature"
-    IO.FS.writeBinFile file ("graphlang signed node\x00" ++ cid message).toUTF8
-    let args := #["pkeyutl","-rawin","-in",file.toString]
+    let payload := ("graphlang signed node\x00" ++ cid message).toUTF8
     if cap == sign then
       let some path := key | throw (IO.userError "missing device signing key")
-      openssl (args ++ #["-sign","-inkey",path.toString,"-out",sig.toString])
-      return some (← Wasm.byteRecord view.access view.put (← IO.FS.readBinFile sig))
-    unless cap == verify do throw (IO.userError "missing group capability")
-    let bytes := fun fieldName => do octets (← orderedItems (← view.getRows (← field fieldName)))
+      return some (← Wasm.byteRecord view.access view.put (← edSign path payload))
+    unless cap == verify do throw (IO.userError "missing signature capability")
+    let file := dir / "message"
+    let sig := dir / "signature"
+    IO.FS.writeBinFile file payload
+    let args := #["pkeyutl","-rawin","-in",file.toString]
+    let bytes := fun fieldName => do view.readByteRecord (← field fieldName)
     let publicKey ← bytes "author"
     let signature ← bytes "signature"
-    unless publicKey.size == 32 && signature.size == 64 do invalid "invalid ballot"
+    unless publicKey.size == 32 && signature.size == 64 do invalid "invalid signature input"
     let pub := dir / "public.der"
-    IO.FS.writeBinFile pub (header ++ publicKey)
+    IO.FS.writeBinFile pub (edHeader ++ publicKey)
     IO.FS.writeBinFile sig signature
     openssl (args ++ #["-verify","-pubin","-keyform","DER","-inkey",pub.toString,"-sigfile",sig.toString])
-    return some message
+    return some message)
+
+def deviceGroup (s : Store) (lib term : Nat) (key : Option System.FilePath := none) : IO Group := do
+  let (author,handler) ← s.signatures lib key
+  s.group lib term author handler
 
 /-- Authenticated principal resolved by Graphlang's on-graph `stdlib.directory` programs. -/
 structure Identity where
@@ -600,8 +1075,8 @@ def directoryAuth (s : Store) (lib : Nat) (branch : String := "graphlang.directo
 
 namespace Directory
 
-private def sha256Hex (text : String) : IO String := do
-  return hex (← digest text.toUTF8)
+def sha256Hex (text : String) : IO String := do
+  digestHex text.toUTF8
 
 private def randomHex (nBytes : Nat) : IO String := do
   let h ← IO.FS.Handle.mk (System.FilePath.mk "/dev/urandom") .read
@@ -711,9 +1186,14 @@ private def edit (d : Directory) (fn : Store → IO Nat) (buildInput : Store →
     let some next ← s.query? d.lib "change" (← s.named changeArgs)
       | throw (IO.userError "Account request denied")
     if next == node then return node
-    retain next
+    retain next d.store
     if ← d.store.compareExchange branchKey prior next then return next
   return 0
+
+def bootstrapAdmin (d : Directory) (user : String) : IO Unit := do
+  discard <| d.edit
+    (fun s => do Wasm.resolve s.access s.put (← d.programs s) "bootstrapAdmin")
+    (fun s => do s.named [("user", ← s.symbol user)])
 
 /-- Register a new account on the graph (`stdlib.directory.register`). Returns the user id `gl_<sha256>`. -/
 def register (d : Directory) (username password : String) : IO String := do
@@ -852,6 +1332,11 @@ def grantApp (d : Directory) (ownerUser appId targetUser : String) : IO Unit := 
     (fun s => do s.named [("epoch", ← s.symbol epoch), ("app", ← s.symbol appId), ("user", ← s.symbol targetUser)])
     (some ownerUser)
 
+def grantSiteAccess (d : Directory) (owner app user : String) : IO Unit := do
+  if (← d.read "app" (fun s => do pure [("app", ← s.symbol app)])).isNone then
+    d.createApp owner app app
+  d.grantApp owner app user
+
 def revokeApp (d : Directory) (ownerUser appId targetUser : String) : IO Unit := do
   let epoch ← randomHex 16
   discard <| d.edit
@@ -861,6 +1346,26 @@ def revokeApp (d : Directory) (ownerUser appId targetUser : String) : IO Unit :=
 
 def hasMembership (d : Directory) (user appId : String) : IO Bool := do
   return (← d.read "membership" (fun s => do pure [("user", ← s.symbol user), ("app", ← s.symbol appId)])).isSome
+
+def userByName (d : Directory) (username : String) : IO String := do
+  let name ← normalizeUsername username
+  let s ← d.store.scratch
+  let publicUser ← s.query? (← d.programs s) "byName" (← s.named [
+    ("scope",← d.root),("input",← s.named [("username",← s.symbol name)])])
+  let some entry := publicUser | throw (IO.userError "Account request denied")
+  s.readSymbol (← Wasm.resolve s.access s.put entry "user")
+
+def resetPassword (d : Directory) (actor username password : String) : IO Unit := do
+  let user ← d.userByName username
+  let name ← normalizeUsername username
+  if user == actor || password.length < 15 then throw (IO.userError "Account request denied")
+  let some salt ← d.read "salt" (fun s => do pure [("username",← s.symbol name)])
+    | throw (IO.userError "Account request denied")
+  let verifier ← argon2idHex password (cid salt)
+  discard <| d.edit
+    (fun s => do Wasm.resolve s.access s.put (← Wasm.resolve s.access s.put (← d.programs s) "ports") "resetPassword")
+    (fun s => do s.named [("user",← s.symbol user),("verifier",← s.symbol verifier),
+      ("generation",← s.symbol (← randomHex 16))]) (some actor)
 
 end Directory
 
@@ -888,29 +1393,15 @@ def importNode (s : Store) (lib : Nat) (alias : String) (target : String ⊕ Nat
 def withImports (s : Store) (lib catalog : Nat)
     (mount : String → IO Store := fun path => pure (directory path)) : IO Store := do
   let owners ← IO.mkRef (∅ : Std.HashMap Nat Store)
-  -- Cache completed functional lookups for this snapshot only. Never pull
-  -- ahead of the caller or retain a multi-row stream.
-  let answers ← IO.mkRef (∅ : Std.HashMap (Nat × Nat × Nat) (Option (Nat × Nat × Nat)))
-  let routed := { s with range := fun h lo hi => do
-    let key := (h,lo,hi)
-    if let some answer := (← answers.get)[key]? then
-      let pending ← IO.mkRef answer
-      return pending.swap none
+  let routed := { s with loaded := none, freeze := none, range := fun h lo hi => do
     let owner := (← owners.get)[h]?
     let next ← (owner.getD s).range h lo hi
-    let first ← IO.mkRef (some (none : Option (Nat × Nat × Nat)))
     return do
-      let some row ← next | do
-        if let some answer ← first.get then answers.modify (·.insert key answer)
-        return none
+      let some row ← next | return none
       if let some source := owner then
         owners.modify fun m => (m.insert row.2.1 source).insert row.2.2 source
-      match ← first.get with
-      | some none => first.set (some (some row))
-      | some (some _) => first.set none
-      | none => pure ()
       return some row }
-  let q ← routed.scratch
+  let q ← (← routed.memoRanges).scratch
   let resolve := Wasm.resolve q.access q.put
   let imports ← resolve lib "imports"
   let program ← resolve imports "resolve"
@@ -947,6 +1438,7 @@ def withImports (s : Store) (lib catalog : Nat)
         let h ← source.resolveAddress (← q.readSymbol target)
         discard <| source.range h 0 1
         pure h
+    source.checkTransfer root
     owners.modify (·.insert root source)
     pure (some root)
   let follow := fun (h : Nat) => do
@@ -967,6 +1459,8 @@ def withImports (s : Store) (lib catalog : Nat)
     fixed.modify fun cache => seen.fold (fun m k => m.insert k here) cache
     return here
   return { q with
+    loaded := none
+    freeze := none
     resolveNode := follow
     range := fun h lo hi => do q.range (← follow h) lo hi }
 
@@ -1035,27 +1529,8 @@ def encodeBlob (c : Codec) (bytes : ByteArray) := c.blobCodec.encodeBytes c.type
 
 def encode (c : Codec) (value : Value) : IO Nat := do
   let t := c.types
-  let put := c.store.putRows
-  match value with
-  | .str text =>
-    c.encodeBytes t.string text.toUTF8
-  | .seq xs => put [(t.list, ← c.paged xs)]
-  | .int n =>
-    let neg := n < 0
-    let m := if neg then n.natAbs - 1 else n.natAbs
-    let z ← c.index 0
-    let u ← c.index 1
-    let bits := (Array.range (if m == 0 then 0 else m.log2+1)).map fun i =>
-      if m.testBit i != decide neg then u else z
-    put [(t.integer, ← c.record #[← c.record bits, if neg then u else z])]
-  | .ctor name fields =>
-    let mut rows := []
-    let mut seen : Std.HashSet String := ∅
-    for (key,v) in fields do
-      if seen.contains key then invalid "duplicate argument"
-      seen := seen.insert key
-      rows := (v, ← c.symbol key) :: rows
-    put [(← put [(t.named, ← c.symbol name)], ← put rows)]
+  Wasm.encodeValue c.store.putRows c.index c.record c.paged c.symbol
+    (fun text => c.encodeBytes t.string text.toUTF8) t.list t.integer t.named invalid value
 
 private def foldPages (c : Codec) (h : Nat) (init : α)
     (step : α → Array Nat → IO α) : IO α :=
@@ -1071,24 +1546,242 @@ def decodeBlob (c : Codec) (h : Nat) : IO ByteArray := do
 
 def decode (c : Codec) (h : Nat) : IO Value := do
   let t := c.types
-  let s := c.store
-  let some (kind,v) ← s.access.singleton? h | invalid "expected one typed row"
-  if kind == t.string then
-    let some text := String.fromUTF8? (← c.readBytes v) | invalid "invalid UTF-8"
-    return .str text
-  if kind == t.list then return .seq (← c.foldPages v #[] fun out items => pure (out ++ items))
-  if kind == t.integer then
-    let some n ← Wasm.integer? (fun h => do orderedItems (← s.getRows h)) (← c.index 0) (← c.index 1) v true
-      | invalid "invalid integer"
-    return .int n
-  let some (family,name) ← s.access.singleton? kind | invalid "unknown constructor"
-  unless family == t.named do invalid "unknown constructor"
-  let mut args := #[]
-  for (arg,key) in ← s.getRows v do args := args.push (← s.readSymbol key,arg)
-  args := args.qsort fun a b => a.1 < b.1
-  for i in [1:args.size] do
-    if args[i-1]!.1 == args[i]!.1 then invalid "duplicate argument"
-  return .ctor (← s.readSymbol name) args
+  let text := fun v paged => do
+    if !paged then return ← c.store.readSymbol v
+    let some value := String.fromUTF8? (← c.readBytes v) | invalid "invalid UTF-8"
+    pure value
+  match ← Wasm.decodeValue c.store.access c.index t.string t.list t.integer t.named t.layout
+      orderedItems text invalid h with
+  | .str value => return .str value
+  | .int value => return .int value
+  | .seq items => return .seq items
+  | .ctor name args => return .ctor name args
+
+/-- Presentation metadata for a typed document. Event declarations contain
+    names only. The reply supplies the corresponding public continuations. -/
+structure Presentation where
+  classes : Std.HashMap Nat String := ∅
+  refs : Std.HashMap Nat String := ∅
+  events : Array (String × String × String × Bool) := #[]
+  css : String := ""
+  values : Std.HashMap Nat Value := ∅
+
+private def localName (name : String) := (name.splitOn ".").getLast?.getD ""
+
+private def argument (fields : Array (String × Nat)) (key : String) : IO Nat := do
+  let some (_,v) := fields.find? (·.1 == key) | invalid s!"missing {key}"
+  pure v
+
+-- Keep declaration order (including repeated properties and fallbacks).
+-- A selector containing & is relative to the element's content-derived class.
+private partial def sheet (read : Nat → IO Value) (selector : String) (h : Nat) : IO String := do
+  let .seq rules ← read h | invalid "expected ordered style rules"
+  let mut out := ""
+  let mut declarations := ""
+  for rule in rules do
+    let v ← read rule
+    let .ctor kind fields := v | do
+      if !declarations.isEmpty then
+        out := out ++ selector ++ "{" ++ declarations ++ "}\n"
+        declarations := ""
+      let .str css := v | invalid "expected a CSS rule"
+      out := out ++ css ++ "\n"
+      continue
+    let get := argument fields
+    let text := fun key => do
+      let .str value ← read (← get key) | invalid "expected CSS text"
+      pure value
+    if localName kind == "declaration" then
+      let prop ← text "property"
+      let value ← text "value"
+      unless !selector.isEmpty && !prop.isEmpty && prop.toList.all (fun c => c.isAlphanum || c == '-') &&
+          !value.toList.any (fun c => "{};".contains c) do invalid "invalid CSS declaration"
+      declarations := declarations ++ prop ++ ":" ++ value ++ ";"
+      continue
+    if !declarations.isEmpty then
+      out := out ++ selector ++ "{" ++ declarations ++ "}\n"
+      declarations := ""
+    let children ← get "children"
+    match localName kind with
+    | "rule" =>
+      let target := (← text "selector").replace "&" selector
+      out := out ++ (← sheet read target children)
+    | "media" | "supports" =>
+      out := out ++ "@" ++ localName kind ++ " " ++ (← text "query") ++
+        "{" ++ (← sheet read selector children) ++ "}\n"
+    | "keyframes" =>
+      out := out ++ "@keyframes " ++ (← text "name") ++ "{" ++ (← sheet read "" children) ++ "}\n"
+    | _ => invalid "unknown CSS rule"
+  if !declarations.isEmpty then out := out ++ selector ++ "{" ++ declarations ++ "}\n"
+  return out
+
+def presentation (c : Codec) (root : Nat) : IO Presentation := do
+  let memo ← IO.mkRef (∅ : Std.HashMap Nat Value)
+  let read := fun h => do
+    if let some v := (← memo.get)[h]? then return v
+    let v ← c.decode h
+    memo.modify (·.insert h v)
+    return v
+  let text := fun h => do
+    let .str value ← read h | invalid "expected a name"
+    pure value
+  let mut page : Presentation := {}
+  let mut cssParts : Array String := #[]
+  let mut styles : Std.HashMap Nat String := ∅
+  let mut refs : Std.HashSet String := ∅
+  let mut todo := [root]
+  while let h :: tail := todo do
+    todo := tail
+    match ← read h with
+    | .seq items => for item in items.reverse do todo := item :: todo
+    | .ctor name fields =>
+      let opt := fun key => (fields.find? (·.1 == key)).map Prod.snd
+      if let some children := opt "children" then todo := children :: todo
+      if localName name != "element" then continue
+      if let some style := opt "style" then
+        unless styles.contains style do
+          let cls := "gl-" ++ ((String.ofList (Nat.toDigits 16 style)).take 24).toString
+          let css ← sheet read ("." ++ cls) style
+          if css.toLower.contains "</style" || css.contains '\x00' then invalid "invalid stylesheet"
+          styles := styles.insert style cls
+          cssParts := cssParts.push css
+        page := {page with classes := page.classes.insert h styles[style]!}
+      let some ref := opt "ref" | do
+        if (opt "events").isSome then invalid "events require a DOM reference"
+        continue
+      let key ← text ref
+      if key.isEmpty || refs.contains key || !key.toList.all (fun ch => ch.isAlphanum || "-_.".contains ch) then
+        invalid "invalid or duplicate DOM reference"
+      refs := refs.insert key
+      page := {page with refs := page.refs.insert h key}
+      if let some events := opt "events" then
+        let .seq items ← read events | invalid "expected event list"
+        for item in items do
+          let .ctor kind args ← read item | invalid "expected event binding"
+          unless ["on","prevent"].contains (localName kind) do invalid "unknown event binding"
+          let event ← text (← argument args "name")
+          let handler ← text (← argument args "handler")
+          page := {page with events := page.events.push (key,event,handler,localName kind == "prevent")}
+    | _ => pure ()
+  return {page with css := String.join cssParts.toList, values := ← memo.get}
+
+/-- Single-pass HTML text/attribute escaper (zero allocation when clean). -/
+private def escapeHtml (v : String) : String := Id.run do
+  let bytes := v.toUTF8
+  let mut needsEscape := false
+  for b in bytes do
+    if b == 38 || b == 60 || b == 62 || b == 34 then
+      needsEscape := true
+      break
+  if !needsEscape then return v
+  let mut out := ByteArray.emptyWithCapacity (bytes.size + 16)
+  for b in bytes do
+    match b with
+    | 38 => out := out ++ "&amp;".toUTF8
+    | 60 => out := out ++ "&lt;".toUTF8
+    | 62 => out := out ++ "&gt;".toUTF8
+    | 34 => out := out ++ "&quot;".toUTF8
+    | _ => out := out.push b
+  return String.fromUTF8! out
+
+/-- Serialize a typed value in document order. The sink can apply backpressure.
+    Constructor names may be qualified by the source document schema. -/
+def writeBody (c : Codec) (root : Nat) (html : Bool) (page : Presentation)
+    (resources : String) (emit : ByteArray → IO Unit) : IO Unit := do
+  let memo ← IO.mkRef page.values
+  let mut extra := resources.toUTF8
+  let read := fun h => do
+    if let some value := (← memo.get)[h]? then return value
+    let value ← c.decode h
+    memo.modify (·.insert h value)
+    return value
+  let text := fun h => do
+    let .str value ← read h | invalid "expected text"
+    pure value
+  let list := fun h => do
+    let .seq items ← read h | invalid "expected a list"
+    pure items
+  let short := localName
+  let arg := argument
+  let valid := fun (name : String) => !name.isEmpty && name.toList.all fun ch =>
+    ch.isAlphanum || "-_.:".contains ch
+  let escape := escapeHtml
+  let mut todo : List (Nat ⊕ String) := [.inl root]
+  let mut buffer := ByteArray.empty
+  while let item :: rest := todo do
+    todo := rest
+    match item with
+    | .inr closing => buffer := buffer ++ closing.toUTF8
+    | .inl h =>
+      match ← read h with
+      | .str v => buffer := buffer ++ (if html then escape v else v).toUTF8
+      | .int v => buffer := buffer ++ (toString v).toUTF8
+      | .seq children =>
+        for child in children.reverse do todo := .inl child :: todo
+      | .ctor name fields =>
+        unless html do invalid "expected a text body"
+        let get := arg fields
+        match short name with
+        | "Document" | "mk" => todo := .inl (← get "children") :: todo
+        | "text" => buffer := buffer ++ (escape (← text (← get "value"))).toUTF8
+        | "comment" =>
+          let v ← text (← get "value")
+          if v.contains "--" || v.endsWith "-" || v.startsWith ">" || v.startsWith "->" then invalid "invalid comment"
+          buffer := buffer ++ ("<!--" ++ v ++ "-->").toUTF8
+        | "doctype" =>
+          let v := (← text (← get "value")).trimAscii.toString
+          unless v.toLower == "html" do invalid "expected HTML doctype"
+          buffer := buffer ++ "<!DOCTYPE html>".toUTF8
+        | "element" =>
+          let tag ← text (← get "name")
+          unless valid tag && tag.toList.head?.any Char.isAlpha do invalid "invalid element"
+          let lower := tag.toLower
+          if lower != "html" && lower != "head" && !extra.isEmpty then
+            buffer := buffer ++ extra
+            extra := .empty
+          let mut start := "<" ++ tag
+          if let some key := page.refs[h]? then start := start ++ " data-gl-ref=\"" ++ key ++ "\""
+          let mut cls := page.classes[h]?
+          for attr in ← list (← get "attributes") do
+            let .ctor _ args ← read attr | invalid "expected attribute"
+            let key ← text (← arg args "name")
+            unless valid key && !key.toLower.startsWith "data-gl-" do invalid "invalid attribute"
+            start := start ++ " " ++ key
+            let .ctor opt values ← read (← arg args "value") | invalid "expected optional attribute"
+            let mut value ← match short opt with
+              | "none" => pure none
+              | "some" => do pure (some (← text (← arg values "val")))
+              | _ => invalid "invalid optional attribute"
+            if key.toLower == "class" then
+              if let some name := cls then
+                value := some ((value.map (· ++ " ")).getD "" ++ name)
+                cls := none
+            if let some v := value then start := start ++ "=\"" ++ escape v ++ "\""
+          if let some name := cls then start := start ++ " class=\"" ++ name ++ "\""
+          buffer := buffer ++ (start ++ ">").toUTF8
+          if lower == "head" then
+            buffer := buffer ++ extra
+            extra := .empty
+          let children ← list (← get "children")
+          if ["area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"].contains lower then
+            unless children.isEmpty do invalid "void element has children"
+          else
+            todo := .inr ("</" ++ tag ++ ">") :: todo
+            if ["style","script"].contains lower then
+              let mut raw := ""
+              for child in children do
+                let .ctor kind args ← read child | invalid "expected raw text"
+                unless short kind == "text" do invalid "expected raw text"
+                raw := raw ++ (← text (← arg args "value"))
+              if raw.toLower.contains ("</" ++ lower) then invalid "unexpected closing tag"
+              buffer := buffer ++ raw.toUTF8
+            else
+              for child in children.reverse do todo := .inl child :: todo
+        | _ => invalid "unknown HTML node"
+    if buffer.size ≥ 16384 then
+      emit buffer
+      buffer := .empty
+  unless buffer.isEmpty do emit buffer
 
 end Codec
 
