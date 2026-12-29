@@ -492,9 +492,39 @@ def formFields (s : Stdlib.Access m N σ) (put : FNode → m N) (raw : ByteArray
     rows := (← record s put items,← symbol s put name) :: rows
   return some (← s.make rows)
 
-/-- A grouped projection can delegate an unresolved key to another
-    projection in its scope. Only functional columns can be opened this way.
-    The scope maps names to modes, so recursive policies need no cyclic nodes. -/
+/-- Check whether any policy mode reachable from `start` specifies a merge rule
+    distinct from `current`. When true, parent short-circuiting must not bypass
+    the child policy (e.g. `serverOnly: {rule: local}` must still protect an
+    unchanged server scope against an incoming client overwrite or deletion). -/
+private partial def hasCustomRule (s : Stdlib.Access m N σ)
+    (env keys otherwiseKey rule current start : N) : m Bool := do
+  let mut todo := [start]
+  let mut seen : List N := []
+  while let mode :: rest := todo do
+    todo := rest
+    if seen.contains mode then continue
+    seen := mode :: seen
+    let [spec] ← s.fibre env mode | return true
+    match ← s.fibre spec rule with
+    | [] => pure ()
+    | [r] => if r != current then return true
+    | _ => return true
+    match ← s.fibre spec keys with
+    | [] => pure ()
+    | [fs] =>
+      for (next, _) in ← s.rows fs do
+        if !seen.contains next then todo := next :: todo
+    | _ => return true
+    match ← s.fibre spec otherwiseKey with
+    | [] => pure ()
+    | [fb] => if !seen.contains fb then todo := fb :: todo
+    | _ => return true
+  return false
+
+/-- A grouped projection can delegate a key to another projection in its scope.
+    Nested conflict paths are preserved in full rather than truncated to the
+    enclosing key. Modes reachable with a distinct rule bypass parent
+    short-circuiting so server-only scopes cannot be overwritten. -/
 private partial def grouped (s : Stdlib.Access m N σ)
     (family : List (N × N)) (plan output : N) (byPair : Bool)
     (send : Option (N → List (N × N) → Option (List N) → m Bool))
@@ -509,25 +539,45 @@ private partial def grouped (s : Stdlib.Access m N σ)
       | [] => return some none
       | [v] => return some (some v)
       | _ => return none
-    let [spec] ← s.fibre env mode | return .missing [mode]
-    let some f ← opt spec keys | return .missing [mode]
-    let some fb ← opt spec otherwiseKey | return .missing [mode]
-    let some p ← opt spec rule | return .missing [mode]
+    let [spec] ← s.fibre env mode | return .missing [[mode]]
+    let some f ← opt spec keys | return .missing [[mode]]
+    let some fb ← opt spec otherwiseKey | return .missing [[mode]]
+    let some p ← opt spec rule | return .missing [[mode]]
     fields := f
     fallback := fb
     if let some p := p then current := p
-  let resolve := fun k (input : List (N × N)) => do
-    let some (env,_,keys,otherwiseKey,rule) := policy | return none
+  let resolve := fun k (input : List (N × N)) (values : Option (List N)) => do
+    let fallbackVal := match values with | some vs => Except.ok vs | none => Except.error []
+    let some (env,_,keys,otherwiseKey,rule) := policy | return fallbackVal
     let targets ← match fields with
       | none => pure []
       | some fs => s.fibre fs k
-    let [next] := if targets.isEmpty then fallback.toList else targets | return none
+    let [next] := if targets.isEmpty then fallback.toList else targets | return fallbackVal
+    let force ← match values with
+      | none => pure true
+      | some _ => hasCustomRule s env keys otherwiseKey rule current next
+    unless force do return fallbackVal
     let cols := family.map Prod.snd
-    unless cols.length == cols.eraseDups.length && cols.all (fun c => (s.hit input c).length == 1) do
-      return none
-    let .built result ← grouped s input plan output byPair none none
-      (some (env,next,keys,otherwiseKey,rule)) | return none
-    return some [result]
+    let allSingle := cols.length == cols.eraseDups.length &&
+      cols.all (fun c => (s.hit input c).length == 1)
+    if allSingle then
+      match ← grouped s input plan output byPair none none
+          (some (env,next,keys,otherwiseKey,rule)) with
+      | .built result => return .ok [result]
+      | .missing subpaths => return .error subpaths
+      | .streamed _ => return .error []
+    else
+      -- A delegated key was added or removed on at least one side. If the
+      -- target mode defines an explicit rule (e.g. `local` for server-only
+      -- scopes), evaluate that rule directly on the column values at `k`.
+      if let [nextSpec] ← s.fibre env next then
+        if let [childRule] ← s.fibre nextSpec rule then
+          if childRule != current then
+            let (ans, _) ← (← s.projection childRule) (pure ∘ s.hit input) ∅
+            return match ans with
+              | some rs => .ok ((s.hit rs output).eraseDups)
+              | none => .error []
+      return fallbackVal
   s.each (← s.projection current) family output byPair send resolve only
 
 private abbrev Stack (N : Type) := List (Except (Nat × N) (List (N × N)))
@@ -3740,6 +3790,7 @@ private partial def dispatchCore [Hashable N] [MonadStateOf (Stack N) m]
     let mut family ← s.rows args
     let mut only := none
     let mut policy := none
+    let mut report : Option (N × N) := none
     -- A streaming program may project the groups for which its guards
     -- found no match. It can also select a relation and restrict its keys.
     let mut unmatched := none
@@ -3755,16 +3806,22 @@ private partial def dispatchCore [Hashable N] [MonadStateOf (Stack N) m]
       if let [selector] ← fieldOf config 4 then
         let some keysOpt ← optFibre s fail input selector "ambiguous selection" | return false
         only := keysOpt
-    else if let [spec] ← fieldOf config 4 then
-      let some selector ← reqOf? spec 0 "missing scope selector" | return false
-      let some mode ← reqOf? spec 1 "missing initial mode" | return false
-      let some fields ← reqOf? spec 2 "missing field selector" | return false
-      let some fallback ← reqOf? spec 3 "missing default selector" | return false
-      let some rule ← reqOf? spec 4 "missing rule selector" | return false
-      let env ← fieldOf spec 5
-      let [scope] ← (if env.isEmpty then s.fibre input selector else pure env)
-        | return ← fail "missing or ambiguous policy"
-      policy := some (scope,mode,fields,fallback,rule)
+    else
+      if let [spec] ← fieldOf config 4 then
+        let some selector ← reqOf? spec 0 "missing scope selector" | return false
+        let some mode ← reqOf? spec 1 "missing initial mode" | return false
+        let some fields ← reqOf? spec 2 "missing field selector" | return false
+        let some fallback ← reqOf? spec 3 "missing default selector" | return false
+        let some rule ← reqOf? spec 4 "missing rule selector" | return false
+        let env ← fieldOf spec 5
+        match ← (if env.isEmpty then s.fibre input selector else pure env) with
+        | [] => pure ()
+        | [scope] => policy := some (scope,mode,fields,fallback,rule)
+        | _ => return ← fail "ambiguous policy"
+      if let [layout] ← fieldOf config 6 then
+        let some mergedKey ← reqOf? layout 0 "missing merged field" | return false
+        let some conflictsKey ← reqOf? layout 1 "missing conflicts field" | return false
+        report := some (mergedKey, conflictsKey)
     let push := fun keyFound group (vs : Option (List N)) => do
       if let some project := unmatched then
         if vs.isSome then return true
@@ -3774,10 +3831,21 @@ private partial def dispatchCore [Hashable N] [MonadStateOf (Stack N) m]
       match vs with
       | none => emit 1 keyFound
       | some values => emit 0 (← record s put [keyFound,← record s put values])
+    let encodePaths := fun (paths : List (List N)) => do
+      record s put (← paths.mapM (record s put))
     match ← grouped s family plan k byPair (if collect then none else some push) only policy with
     | .streamed more => return more
-    | .built result => emit 0 result
-    | .missing keys => do emit 1 (← record s put keys)
+    | .built result =>
+      match report with
+      | none => emit 0 result
+      | some (mergedKey, conflictsKey) =>
+        emit 0 (← s.make [(result, mergedKey), (← key 0, conflictsKey)])
+    | .missing paths =>
+      let encoded ← encodePaths paths
+      match report with
+      | none => emit 1 encoded
+      | some (_, conflictsKey) =>
+        emit 0 (← s.make [(encoded, conflictsKey)])
   -- Core primitive 5: higher-order application, collection, and dependent bind streaming.
   let subRun : Run m N := fun req send =>
     dispatchCore s put table (.inl req) (fun tag v => do

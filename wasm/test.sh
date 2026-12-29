@@ -1127,7 +1127,7 @@ try {
     assert single('resolve',scope,'save')==commit
     assert result('bind',named(scope=scope,binding=named(save=commit)))==scope
     refused = single('run',app('bind',named(scope=scope,binding=named(save=u))))
-    assert at(refused,1)==record(symbol('save'))
+    assert at(refused,1)==record(record(symbol('save')))
     bad = make((u,symbol('save')),(z,symbol('save')))
     assert 'ambiguous' in raw('resolve',bad,'save')[0]
     current = result('commit',named(state=z))
@@ -1141,7 +1141,13 @@ try {
     stream = [at(h,0) for h in run('run',app('changes',family))]
     assert {at(h,0):at(at(h,1),0) for h in stream} == {z:u,u:z}
     conflict = named(base=z,local=a,incoming=u)
-    assert at(single('run',app('merge',conflict)),1)==record(z)
+    assert at(single('run',app('merge',conflict)),1)==record(record(z))
+    rep_ok = result('mergeReport',family)
+    assert single('lookup',rep_ok,symbol('merged'))==root
+    assert single('lookup',rep_ok,symbol('conflicts'))==z
+    rep_bad = result('mergeReport',conflict)
+    assert run('lookup',rep_bad,symbol('merged'))==[]
+    assert single('lookup',rep_bad,symbol('conflicts'))==record(record(z))
     assert result('merge',named(base=a,local=z,incoming=a))==z
     def projection(plan,arg):
         program=make((record(plan),z))

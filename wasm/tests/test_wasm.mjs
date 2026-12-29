@@ -4156,6 +4156,125 @@ await expand(tree)
     const policy = await named({root:await named({rule:await lookup(rules,choice)})})
     assert.equal(await call('mergeWith',{...collision,policy}),collision[choice])
   }
+  // Named conflicts via mergeReport (flat & arbitrary-depth per-scope policy)
+  // plus server-only (`local`) isolation against unchanged-server overwrites/deletions.
+  {
+    const threeWay = await lookup(rules,'threeWay')
+    const localRule = await lookup(rules,'local')
+    const decodePaths = async node => {
+      const out = []
+      for (let i = 0; ; i++) {
+        const p = await at(node,i)
+        if (p === undefined) break
+        const segs = []
+        for (let j = 0; ; j++) {
+          const s = await at(p,j)
+          if (s === undefined) break
+          segs.push(s)
+        }
+        out.push(segs)
+      }
+      return out
+    }
+    // 1. Flat mergeReport without policy: clean merge vs named conflict path.
+    const cleanFlat = await call('mergeReport',{base:await title(u),local:await title(left),incoming:await title(u)})
+    assert.equal(await lookup(cleanFlat,'merged'),await title(left))
+    assert.equal(await lookup(cleanFlat,'conflicts'),z)
+    const flatConflict = await call('mergeReport',collision)
+    await assert.rejects(lookup(flatConflict,'merged'),/Missing binding/)
+    const flatConflictCid = await lookup(flatConflict,'conflicts')
+    assert.deepEqual(await decodePaths(flatConflictCid),[[await symbol('title')]])
+    await assert.rejects(call('merge',collision),err => {
+      assert.match(err.message,/Unresolved/)
+      assert.equal(err.conflicts,flatConflictCid)
+      return true
+    })
+    // 2. Pudding-style multi-scope policy: posts (nested 2-level threeWay),
+    // sections (threeWay), secrets (server-only local rule).
+    const policy = await named({
+      root: await named({
+        fields: await named({
+          posts: await symbol('postMap'),
+          sections: await symbol('threeWayScope'),
+          secrets: await symbol('serverOnly')
+        })
+      }),
+      postMap: await named({default: await symbol('threeWayScope')}),
+      threeWayScope: await named({rule: threeWay}),
+      serverOnly: await named({rule: localRule})
+    })
+    const tok0 = await symbol('server-v0'), tokHack = await symbol('client-hack')
+    const sec0 = await named({token: tok0}), secHack = await named({token: tokHack})
+    const p1Base = await named({title: await symbol('T0'), body: await symbol('B0')})
+    const p2Base = await named({title: await symbol('P2'), body: await symbol('B2')})
+    // 2a. Server-only invariant: even when local.secrets == base.secrets,
+    // incoming cannot overwrite, delete, or inject secrets.
+    {
+      const base = await named({posts: await named({p1: p1Base}), secrets: sec0})
+      const local = base
+      const incomingOverwrite = await named({
+        posts: await named({p1: await named({title: await symbol('T0'), body: await symbol('B1')})}),
+        secrets: secHack
+      })
+      const r1 = await call('mergeReport',{base,local,incoming:incomingOverwrite,policy})
+      assert.equal(await lookup(r1,'conflicts'),z)
+      const m1 = await lookup(r1,'merged')
+      assert.equal(await lookup(m1,'secrets'),sec0)
+      assert.equal(await lookup(await lookup(await lookup(m1,'posts'),'p1'),'body'),await symbol('B1'))
+      assert.equal(await call('mergeWith',{base,local,incoming:incomingOverwrite,policy}),m1)
+      // Client deletes secrets completely: server keeps sec0.
+      const incomingDelete = await named({posts: await named({p1: p1Base})})
+      const r2 = await call('mergeReport',{base,local,incoming:incomingDelete,policy})
+      assert.equal(await lookup(r2,'conflicts'),z)
+      assert.equal(await lookup(await lookup(r2,'merged'),'secrets'),sec0)
+      // Client injects secrets when absent on server: server keeps it absent.
+      const emptyBase = await named({posts: await named({p1: p1Base})})
+      const r3 = await call('mergeReport',{base:emptyBase,local:emptyBase,incoming:incomingOverwrite,policy})
+      assert.equal(await lookup(r3,'conflicts'),z)
+      await assert.rejects(lookup(await lookup(r3,'merged'),'secrets'),/Missing binding/)
+    }
+    // 2b. Multiple deep nested conflicts reported as exact full paths, while
+    // non-conflicting siblings and server-only scopes do not appear in conflicts.
+    {
+      const base = await named({
+        posts: await named({p1: p1Base, p2: p2Base}),
+        sections: await named({s1: await symbol('S0'), s2: await symbol('S2')}),
+        secrets: sec0
+      })
+      const local = await named({
+        posts: await named({
+          p1: await named({title: await symbol('T-local'), body: await symbol('B0')}),
+          p2: await named({title: await symbol('P2'), body: await symbol('B2-local')})
+        }),
+        sections: await named({s2: await symbol('S2')}),
+        secrets: sec0
+      })
+      const incoming = await named({
+        posts: await named({
+          p1: await named({title: await symbol('T-in'), body: await symbol('B-in')}),
+          p2: await named({title: await symbol('P2'), body: await symbol('B2-in')})
+        }),
+        sections: await named({s1: await symbol('S1-in'), s2: await symbol('S2-in')}),
+        secrets: secHack
+      })
+      const rep = await call('mergeReport',{base,local,incoming,policy})
+      await assert.rejects(lookup(rep,'merged'),/Missing binding/)
+      const repConflictCid = await lookup(rep,'conflicts')
+      const got = await decodePaths(repConflictCid)
+      const expected = [
+        [await symbol('posts'), await symbol('p1'), await symbol('title')],
+        [await symbol('posts'), await symbol('p2'), await symbol('body')],
+        [await symbol('sections'), await symbol('s1')]
+      ]
+      const keyOf = xs => xs.join('/')
+      assert.deepEqual(got.map(keyOf).sort(), expected.map(keyOf).sort())
+      await assert.rejects(call('mergeWith',{base,local,incoming,policy}),err => {
+        assert.match(err.message,/Unresolved/)
+        assert.equal(err.conflicts,repConflictCid)
+        return true
+      })
+    }
+  }
 }
 console.log('Passed version projections, scoped publication, prefix paths, task proofs, level deltas and graph merge policies')
 assert.deepEqual(levels,[parent,leaf])

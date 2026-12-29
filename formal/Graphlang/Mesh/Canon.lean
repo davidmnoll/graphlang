@@ -649,7 +649,7 @@ variable [Ord α]
 inductive GroupResult (α : Type) where
   | streamed (more : Bool)
   | built (node : α)
-  | missing (keys : List α)
+  | missing (paths : List (List α))
   deriving Nonempty
 
 /-- Merge the sorted input runs one key at a time. When consuming a stream
@@ -657,7 +657,7 @@ inductive GroupResult (α : Type) where
 def each (s : Access m α σ) (projectRows : Projection m α)
     (family : List (α × α)) (output : α) (byPair : Bool)
     (emit : Option (α → List (α × α) → Option (List α) → m Bool))
-    (resolve : α → List (α × α) → m (Option (List α)))
+    (resolve : α → List (α × α) → Option (List α) → m (Except (List (List α)) (List α)))
     (only : Option α := none) : m (GroupResult α) := do
   if let (some keys, some send) := (only,emit) then
     let mut cache := ∅
@@ -681,7 +681,7 @@ def each (s : Access m α σ) (projectRows : Projection m α)
     return (column,← s.next (← s.openRows source none))
   let mut rows := []
   let mut cache := ∅
-  let mut missing := []
+  let mut missing : List (List α) := []
   repeat
     let mut key : Option (α × α) := none
     for (_,run) in runs do
@@ -706,12 +706,10 @@ def each (s : Access m α σ) (projectRows : Projection m α)
     if let some send := emit then
       unless ← send k input values do return .streamed false
     else
-      let selected ← match values with
-        | some vs => pure (some vs)
-        | none => resolve k input
-      match selected with
-      | none => missing := k :: missing
-      | some vs => rows := vs.map (·,k) ++ rows
+      match ← resolve k input values with
+      | .ok vs => rows := vs.map (·,k) ++ rows
+      | .error [] => missing := [k] :: missing
+      | .error subpaths => missing := (subpaths.map (k :: ·)).reverse ++ missing
   if emit.isSome then return .streamed true
   unless missing.isEmpty do return .missing missing.reverse
   return .built (← s.make rows)
@@ -1150,4 +1148,251 @@ def appendBlock (digest : ByteArray → m ByteArray) (read : Nat → m ByteArray
   return bytes ++ (← footer digest h start count pos)
 
 end Store
+
+/-! ### Formal Merge Semantics and Named Conflict Soundness/Completeness -/
+namespace Merge
+
+/-- Stated meaning of three-way merge at a single key:
+    - if local and incoming agree (including both deleting), keep that result;
+    - if only incoming changed from base, take incoming;
+    - if only local changed from base, take local;
+    - if all three differ, conflict (`none`). -/
+def threeWayVal {α : Type} [DecidableEq α] (base localVal incoming : Option α) :
+    Option (Option α) :=
+  if localVal = incoming then some localVal
+  else if base = localVal then some incoming
+  else if base = incoming then some localVal
+  else none
+
+theorem threeWayVal_idem {α : Type} [DecidableEq α] (x : Option α) :
+    threeWayVal x x x = some x := by
+  simp [threeWayVal]
+
+theorem threeWayVal_left_unchanged {α : Type} [DecidableEq α] (b i : Option α) :
+    threeWayVal b b i = some i := by
+  by_cases h : b = i <;> simp [threeWayVal, h]
+
+theorem threeWayVal_right_unchanged {α : Type} [DecidableEq α] (b l : Option α) :
+    threeWayVal b l b = some l := by
+  by_cases h : l = b <;> simp [threeWayVal, h]
+
+theorem threeWayVal_agree {α : Type} [DecidableEq α] (b x : Option α) :
+    threeWayVal b x x = some x := by
+  simp [threeWayVal]
+
+theorem threeWayVal_comm {α : Type} [DecidableEq α] (b l i : Option α) :
+    threeWayVal b l i = threeWayVal b i l := by
+  unfold threeWayVal
+  by_cases hli : l = i
+  · subst hli; simp
+  · have hil : i ≠ l := Ne.symm hli
+    by_cases hbl : b = l
+    · subst hbl; simp [hli, hil]
+    · by_cases hbi : b = i
+      · subst hbi; simp [hli, hil]
+      · simp [hli, hil, hbl, hbi]
+
+theorem threeWayVal_conflict_iff {α : Type} [DecidableEq α] (b l i : Option α) :
+    threeWayVal b l i = none ↔ l ≠ i ∧ b ≠ l ∧ b ≠ i := by
+  unfold threeWayVal
+  by_cases hli : l = i
+  · simp [hli]
+  · by_cases hbl : b = l
+    · simp [hli, hbl]
+    · by_cases hbi : b = i
+      · subst hbi; simp [hli, Ne.symm hli]
+      · simp [hli, hbl, hbi]
+
+inductive Rule where
+  | threeWay
+  | localOnly
+  | incomingOnly
+  deriving DecidableEq
+
+def applyRule {α : Type} [DecidableEq α] (r : Rule) (b l i : Option α) :
+    Option (Option α) :=
+  match r with
+  | .threeWay => threeWayVal b l i
+  | .localOnly => some l
+  | .incomingOnly => some i
+
+theorem applyRule_localOnly {α : Type} [DecidableEq α] (b l i : Option α) :
+    applyRule .localOnly b l i = some l := rfl
+
+theorem applyRule_incomingOnly {α : Type} [DecidableEq α] (b l i : Option α) :
+    applyRule .incomingOnly b l i = some i := rfl
+
+/-- Exact model of multi-scope conflict accumulation for a key list `ks`:
+    each key either resolves to `Except.ok v` or yields non-empty conflict paths
+    `Except.error ps` (`[]` means conflict at `[k]`; `ps` lifts to `k :: p`). -/
+def collectKeys {K V : Type} (step : K → Except (List (List K)) (Option V)) :
+    List K → List (K × V) × List (List K)
+  | [] => ([], [])
+  | k :: ks =>
+    let (rows, errs) := collectKeys step ks
+    match step k with
+    | .ok (some v) => ((k, v) :: rows, errs)
+    | .ok none => (rows, errs)
+    | .error [] => (rows, [k] :: errs)
+    | .error subpaths => (rows, subpaths.map (k :: ·) ++ errs)
+
+def finishKeys {K V : Type} (step : K → Except (List (List K)) (Option V)) (ks : List K) :
+    Except (List (List K)) (List (K × V)) :=
+  let (rows, errs) := collectKeys step ks
+  if errs.isEmpty then .ok rows else .error errs
+
+def conflictsOf {K V : Type} : Except (List (List K)) V → List (List K)
+  | .ok _ => []
+  | .error ps => ps
+
+theorem collectKeys_errs_mem_iff {K V : Type}
+    (step : K → Except (List (List K)) (Option V)) (ks : List K) (p : List K) :
+    p ∈ (collectKeys step ks).2 ↔
+      ∃ k ∈ ks,
+        (step k = .error [] ∧ p = [k]) ∨
+        (∃ subpaths, step k = .error subpaths ∧ subpaths ≠ [] ∧ ∃ sub ∈ subpaths, p = k :: sub) := by
+  induction ks with
+  | nil => simp [collectKeys]
+  | cons k ks ih =>
+    simp only [collectKeys]
+    cases h : step k with
+    | ok ov =>
+      cases ov <;> simp [ih, h]
+    | error sub =>
+      cases sub with
+      | nil =>
+        simp only [List.mem_cons, ih]
+        constructor
+        · rintro (rfl | ⟨k', hk', hcase⟩)
+          · exact ⟨k, Or.inl rfl, Or.inl ⟨h, rfl⟩⟩
+          · exact ⟨k', Or.inr hk', hcase⟩
+        · rintro ⟨k', (rfl | hk'), hcase⟩
+          · rcases hcase with ⟨_, rfl⟩ | ⟨sp, hsp, hne, _⟩
+            · exact Or.inl rfl
+            · rw [h] at hsp; cases hsp; exact absurd rfl hne
+          · exact Or.inr ⟨k', hk', hcase⟩
+      | cons s ss =>
+        simp only [List.mem_append, List.mem_map, ih]
+        constructor
+        · rintro (⟨sub, hsub, rfl⟩ | ⟨k', hk', hcase⟩)
+          · exact ⟨k, List.mem_cons_self, Or.inr ⟨s :: ss, h, List.cons_ne_nil _ _, sub, hsub, rfl⟩⟩
+          · exact ⟨k', List.mem_cons_of_mem _ hk', hcase⟩
+        · rintro ⟨k', hk', hcase⟩
+          rcases List.mem_cons.mp hk' with rfl | hk'
+          · rcases hcase with ⟨hnil, _⟩ | ⟨sp, hsp, _, sub, hsub, rfl⟩
+            · rw [h] at hnil; cases hnil
+            · rw [h] at hsp; cases hsp; exact Or.inl ⟨sub, hsub, rfl⟩
+          · exact Or.inr ⟨k', hk', hcase⟩
+
+theorem collectKeys_errs_nonempty {K V : Type}
+    (step : K → Except (List (List K)) (Option V)) (ks : List K) (p : List K)
+    (hp : p ∈ (collectKeys step ks).2) : p ≠ [] := by
+  rw [collectKeys_errs_mem_iff] at hp
+  rcases hp with ⟨k, _, ⟨_, rfl⟩ | ⟨_, _, _, _, _, rfl⟩⟩ <;> exact List.cons_ne_nil _ _
+
+theorem finishKeys_ok_iff_no_conflicts {K V : Type}
+    (step : K → Except (List (List K)) (Option V)) (ks : List K) :
+    (∃ rows, finishKeys step ks = .ok rows) ↔ (collectKeys step ks).2 = [] := by
+  unfold finishKeys
+  cases h : collectKeys step ks with
+  | mk rows errs =>
+    cases errs <;> simp
+
+theorem finishKeys_conflicts_eq {K V : Type}
+    (step : K → Except (List (List K)) (Option V)) (ks : List K) :
+    conflictsOf (finishKeys step ks) = (collectKeys step ks).2 := by
+  unfold finishKeys conflictsOf
+  cases h : collectKeys step ks with
+  | mk rows errs =>
+    cases errs <;> simp
+
+/-- Soundness of merged key values when `finishKeys` succeeds: every `(k, v)` in
+    the result satisfies `step k = .ok (some v)`. -/
+theorem collectKeys_rows_sound {K V : Type}
+    (step : K → Except (List (List K)) (Option V)) (ks : List K) (k : K) (v : V)
+    (hm : (k, v) ∈ (collectKeys step ks).1) : k ∈ ks ∧ step k = .ok (some v) := by
+  induction ks with
+  | nil => simp [collectKeys] at hm
+  | cons k' ks ih =>
+    simp only [collectKeys] at hm
+    cases h : step k' with
+    | ok ov =>
+      cases ov with
+      | none =>
+        simp only [h] at hm
+        obtain ⟨hk, hs⟩ := ih hm
+        exact ⟨List.mem_cons_of_mem _ hk, hs⟩
+      | some v' =>
+        simp only [h, List.mem_cons] at hm
+        rcases hm with hEq | hm'
+        · cases hEq; exact ⟨List.mem_cons_self, h⟩
+        · obtain ⟨hk, hs⟩ := ih hm'
+          exact ⟨List.mem_cons_of_mem _ hk, hs⟩
+    | error sub =>
+      cases sub <;> simp only [h] at hm
+      · obtain ⟨hk, hs⟩ := ih hm; exact ⟨List.mem_cons_of_mem _ hk, hs⟩
+      · obtain ⟨hk, hs⟩ := ih hm; exact ⟨List.mem_cons_of_mem _ hk, hs⟩
+
+/-- Local-only rule never produces conflicts and preserves every `local` entry
+    regardless of `base` or `incoming` mutations/deletions. -/
+theorem finishKeys_localOnly_no_conflicts {K V : Type} [DecidableEq V]
+    (base localMap incoming : K → Option V) (ks : List K) :
+    let step := fun k => match applyRule .localOnly (base k) (localMap k) (incoming k) with
+      | some v => Except.ok v
+      | none => Except.error []
+    conflictsOf (finishKeys step ks) = [] ∧
+    (∀ k v, (k, v) ∈ (collectKeys step ks).1 ↔ k ∈ ks ∧ localMap k = some v) := by
+  intro step
+  have hstep : ∀ k, step k = Except.ok (localMap k) := fun k => rfl
+  constructor
+  · rw [finishKeys_conflicts_eq]
+    induction ks with
+    | nil => rfl
+    | cons k ks ih =>
+      simp only [collectKeys, hstep]
+      cases localMap k <;> exact ih
+  · intro k v
+    induction ks with
+    | nil => simp [collectKeys]
+    | cons k' ks ih =>
+      simp only [collectKeys, hstep, List.mem_cons]
+      cases hlk : localMap k' with
+      | none =>
+        simp only [ih]
+        constructor
+        · rintro ⟨hk, hv⟩; exact ⟨Or.inr hk, hv⟩
+        · rintro ⟨rfl | hk, hv⟩
+          · rw [hlk] at hv; cases hv
+          · exact ⟨hk, hv⟩
+      | some v' =>
+        simp only [List.mem_cons, Prod.mk.injEq, ih]
+        constructor
+        · rintro (⟨rfl, rfl⟩ | ⟨hk, hv⟩)
+          · exact ⟨Or.inl rfl, hlk⟩
+          · exact ⟨Or.inr hk, hv⟩
+        · rintro ⟨rfl | hk, hv⟩
+          · rw [hlk] at hv; cases hv; exact Or.inl ⟨rfl, rfl⟩
+          · exact Or.inr ⟨hk, hv⟩
+
+/-- Exact correspondence between executable `GroupResult` strict mode (`mergeWith`)
+    and report mode (`mergeReport` via `config[6]`). -/
+def groupStrictOk {α : Type} : Stdlib.Access.GroupResult α → Option α
+  | .built v => some v
+  | _ => none
+
+def groupReport {α : Type} : Stdlib.Access.GroupResult α → Option (Option α × List (List α))
+  | .built v => some (some v, [])
+  | .missing ps => some (none, ps)
+  | .streamed _ => none
+
+theorem groupResult_report_built_iff {α : Type} (r : Stdlib.Access.GroupResult α) (v : α) :
+    groupReport r = some (some v, []) ↔ groupStrictOk r = some v := by
+  cases r <;> simp [groupReport, groupStrictOk]
+
+theorem groupResult_report_conflict_iff {α : Type} (r : Stdlib.Access.GroupResult α)
+    (ps : List (List α)) :
+    groupReport r = some (none, ps) ↔ r = .missing ps := by
+  cases r <;> simp [groupReport]
+
+end Merge
 end Graphlang

@@ -1850,6 +1850,7 @@ async function openGraph(runtime,{bytes,store,postgres,transferConcurrency=6,dev
         }
         const error = new Error('Unresolved graph request')
         error.event = event
+        error.conflicts = await at(event,1)
         error.missingKey = missingKey
         throw error
       }
