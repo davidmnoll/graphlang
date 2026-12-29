@@ -222,7 +222,7 @@ private def request (s : Store) (library : IO Nat) (line : String) (emit : Strin
 /-- A schedule is an ordinary guarded projection. The clock supplies UTC
     columns and literal keys denote themselves. Projecting a column onto
     a task yields (occurrence, task), shared by all polling processes. -/
-private def cron (s : Store) : IO Unit := do
+private def cron (s : Store) (onHead : Nat → IO Unit := fun _ => pure ()) : IO Unit := do
   let sym := symbol s.access s.put
   let key := symbol { s.access with make := s.addressRows } s.address
   let branch ← key "cron"
@@ -344,7 +344,8 @@ private def cron (s : Store) : IO Unit := do
         if let some job ← field origin "task" then
           if let some channel ← field job "output" then
             let head ← named [("cron.output",channel)]
-            discard <| s.compareExchange head (← s.head head) payload
+            if ← s.compareExchange head (← s.head head) payload then
+              onHead head
       cursor.set after
       return accepted && take.isNone
     -- Early call-stack grant check: if any required grant carried by this
@@ -560,6 +561,108 @@ private def serveStore (store : Store) (schedule : Bool) : IO Unit := do
     IO.ofExcept task.get
 
 @[extern "graphlang_hmac_sha1"] private opaque mac (key data : @& ByteArray) : IO ByteArray
+@[extern "graphlang_pread_slice"] private opaque preadSlice (file : @& IO.FS.Handle) (offset length : UInt64) : IO ByteArray
+
+-- Bounded non-persisted @ephemeral byte-slice pool shared by HTTP and UDP.
+-- Raw media/upload bytes stay out of graph.pack and avoid per-byte DAG hashing.
+private structure SlicePool where
+  ref : Std.Mutex (Std.HashMap String ByteArray × Nat × Nat)
+  maxBytes : Nat := 33554432
+
+private def SlicePool.new (maxBytes : Nat := 33554432) : IO SlicePool :=
+  return ⟨← Std.Mutex.new (∅, 0, 0), maxBytes⟩
+
+private def SlicePool.put (pool : SlicePool) (bytes : ByteArray) : IO (Option String) := do
+  let nonce := Store.hex (← IO.getRandomBytes 8)
+  pool.ref.atomically do
+    let (map, total, seq) ← get
+    if total + bytes.size > pool.maxBytes then return none
+    let id := s!"{seq + 1}-{nonce}"
+    set (map.insert id bytes, total + bytes.size, seq + 1)
+    return some id
+
+private def SlicePool.lookup (pool : SlicePool) (id : String) : IO (Option ByteArray) :=
+  pool.ref.atomically do return (← get).1[id]?
+
+private def SlicePool.release (pool : SlicePool) (id : String) : IO Unit :=
+  pool.ref.atomically do
+    let (map, total, seq) ← get
+    if let some b := map[id]? then
+      set (map.erase id, total - b.size, seq)
+
+private def fieldOpt (s : Store) (node : Nat) (name : String) : IO (Option Nat) := do
+  match ← s.access.fibre node (← s.symbol name) with
+  | [] => return none
+  | [v] => return some v
+  | _ => throw (IO.userError "invalid field")
+
+private def sliceNode (s : Store) (id : String) (size : Nat) (head : Option Nat := none) : IO Nat := do
+  let base := [("ephemeral", ← s.symbol id), ("size", ← s.symbol (toString size))]
+  s.named (match head with | some h => base ++ [("head", h)] | none => base)
+
+private def resolveSlice (pool : SlicePool) (s : Store) (node : Nat) : IO (Option ByteArray) := do
+  let some idNode ← fieldOpt s node "ephemeral" | return none
+  let id ← s.readSymbol idNode
+  let some raw ← pool.lookup id | throw (IO.userError "expired ephemeral slice")
+  let offset ← match ← fieldOpt s node "offset" with
+    | none => pure 0
+    | some o =>
+      let some n := (← s.readSymbol o).toNat? | throw (IO.userError "invalid slice offset")
+      pure n
+  let len ← match ← fieldOpt s node "length" with
+    | none => pure (raw.size - min offset raw.size)
+    | some l =>
+      let some n := (← s.readSymbol l).toNat? | throw (IO.userError "invalid slice length")
+      pure n
+  unless offset + len ≤ raw.size do throw (IO.userError "slice out of range")
+  let slice := if offset == 0 && len == raw.size then raw else raw.extract offset (offset + len)
+  match ← fieldOpt s node "prefix" with
+  | none => return some slice
+  | some pre => return some ((← s.readByteRecord pre) ++ slice)
+
+private def readSliceWindow (pool : SlicePool) (s : Store) (args : Nat) : IO (Option Nat) := do
+  let some sliceRef ← fieldOpt s args "slice" | return none
+  let some idNode ← fieldOpt s sliceRef "ephemeral" | return none
+  let id ← s.readSymbol idNode
+  let some raw ← pool.lookup id | return none
+  let offset ← match ← fieldOpt s args "offset" with
+    | none => pure 0
+    | some o =>
+      let some n := (← s.readSymbol o).toNat? | return none
+      pure n
+  let reqLen ← match ← fieldOpt s args "length" with
+    | none => pure (min 4096 (raw.size - min offset raw.size))
+    | some l =>
+      let some n := (← s.readSymbol l).toNat? | return none
+      pure n
+  unless reqLen ≤ 4096 && offset ≤ raw.size do return none
+  let stop := min raw.size (offset + reqLen)
+  return some (← Wasm.byteRecord s.access s.put (raw.extract offset stop))
+
+-- Lightweight in-process head-change broadcast hub for zero-poll watch wakeups.
+private structure WatchHub where
+  ref : Std.Mutex (Nat × Std.HashMap Nat (List (Nat × IO.Ref Bool × Std.Channel Unit)))
+
+private def WatchHub.new : IO WatchHub :=
+  return ⟨← Std.Mutex.new (0, ∅)⟩
+
+private def WatchHub.subscribe (hub : WatchHub) (key : Nat)
+    (dirty : IO.Ref Bool) (wake : Std.Channel Unit) : IO (IO Unit) := do
+  let id ← hub.ref.atomically do
+    let (seq, map) ← get
+    let id := seq + 1
+    set (id, map.insert key ((id, dirty, wake) :: map.getD key []))
+    return id
+  return hub.ref.atomically do
+    let (seq, map) ← get
+    let next := (map.getD key []).filter (·.1 != id)
+    set (seq, if next.isEmpty then map.erase key else map.insert key next)
+
+private def WatchHub.notify (hub : WatchHub) (key : Nat) : IO Unit := do
+  let targets ← hub.ref.atomically do return (← get).2.getD key []
+  for (_, dirty, wake) in targets do
+    dirty.set true
+    discard <| wake.trySend ()
 
 private def endpoint (host port : String) : IO Std.Net.SocketAddressV4 := do
   let some ip := Std.Net.IPv4Addr.ofString host | throw (IO.userError "expected IPv4 address")
@@ -581,9 +684,25 @@ private structure ReturnPath where
 private def udp (host port name : String) (link : Option Std.Net.SocketAddressV4 := none) : IO Unit := do
   let localAddr ← endpoint host port
   let (base,lib) ← Store.default.withLibrary
-  let program ← if (Store.parseCid? name).isSome then base.resolveAddress name
+  let resolved ← if (Store.parseCid? name).isSome then base.resolveAddress name
     else Wasm.resolve base.access base.put lib name
-  unless (← base.access.singleton? program).isSome do throw (IO.userError "expected a callable node")
+  -- A UDP target may be either a plain callable (receiving a full byteRecord)
+  -- or a graph descriptor {handler, ephemeral, peek?} opting into zero-copy
+  -- @ephemeral payload slices (keeping high-rate A/V payloads out of the DAG).
+  let (program, ephemeralMode, peekBytes) ←
+    if (← base.access.singleton? resolved).isSome then
+      pure (resolved, false, 0)
+    else
+      let some handler ← fieldOpt base resolved "handler"
+        | throw (IO.userError "expected a callable node")
+      unless (← base.access.singleton? handler).isSome do
+        throw (IO.userError "expected a callable node")
+      let eph := (← fieldOpt base resolved "ephemeral").isSome
+      let peek ← match ← fieldOpt base resolved "peek" with
+        | none => pure 64
+        | some p => pure ((← base.readSymbol p).toNat?.getD 64)
+      pure (handler, eph, min peek 4096)
+  let slices ← SlicePool.new
   let sock ← Std.Async.UDP.Socket.mk
   sock.bind (.v4 localAddr)
   let ready := fun (socket : Std.Async.UDP.Socket) side =>
@@ -607,6 +726,7 @@ private def udp (host port name : String) (link : Option Std.Net.SocketAddressV4
   let verify ← base.symbol "verify-sha1"
   let save ← base.symbol "lease"
   let send ← base.symbol "send"
+  let ephRead ← base.symbol "ephemeral.read"
   let emptyNode ← base.put fZero
   IO.println (← sock.getSockName)
   (← IO.getStdout).flush
@@ -622,73 +742,88 @@ private def udp (host port name : String) (link : Option Std.Net.SocketAddressV4
     if peer.port == 0 then continue
     let s ← base.scratch
     let bytes := Wasm.byteRecord s.access s.put
-    let packetBody ← bytes data
-    let mut fields := [packetBody, ← bytes ⟨peer.addr.octets.toArray⟩, ← bytes (net16 peer.port)]
-    if let some (_,bound,target,_) := grant then
-      let now ← IO.monoMsNow
-      routes.modify (·.filter fun _ r => now < r.expires)
-      let paths := (← routes.get).toList
-      -- A new group of leases gets fresh endpoint tokens.
-      if active && paths.isEmpty then salt ← IO.getRandomBytes 32
-      active := !paths.isEmpty
-      let origin := addressBytes peer
-      fields := fields ++ [← s.put (if side then fOne else fZero),
-        ← bytes ⟨bound.addr.octets.toArray⟩, ← bytes (net16 bound.port),
-        ← bytes ⟨target.addr.octets.toArray⟩, ← bytes (net16 target.port),
-        ← s.symbol (Store.hex (← mac salt origin)), ← bytes origin,
-        ← s.putRows (← paths.mapM fun (k,r) => do return (← bytes (addressBytes r.peer),k)),
-        ← s.putRows (← paths.mapM fun (k,r) => do return (← bytes r.value,k)),
-        ← bytes (net16 data.size.toUInt16)]
-    let input ← record s.access s.put fields
-    let effect : Nat → Nat → Nat → IO (Option Nat) := fun cap (_ : Nat) arg => do
-      let some (other,_,_,key) := grant | return none
-      let field : Nat → IO Nat := fun i => do
-        let [v] ← s.access.fibre arg (← s.put (fIndex i)) | throw (IO.userError "missing argument")
-        return v
-      let raw : Nat → IO ByteArray := fun i => do s.readByteRecord (← field i)
-      let word : Nat → IO Nat := fun i => do
-        let b ← raw i
-        unless b.size == 2 do throw (IO.userError "expected network-order uint16")
-        return 256*b[0]!.toNat + b[1]!.toNat
-      if cap == sign then return some (← bytes (← mac key (← s.readByteRecord arg)))
-      if cap == verify then
-        let expected ← mac key (← raw 0)
-        let supplied ← raw 1
-        unless supplied.size == expected.size do return none
-        let mut diff : UInt8 := 0
-        for i in [:expected.size] do diff := diff ||| (expected[i]! ^^^ supplied[i]!)
-        return if diff == 0 then some emptyNode else none
-      if cap == save && !side then
-        let slot ← field 0
-        let ttl ← word 1
-        let value ← raw 2
-        if slot == emptyNode then return none
-        let untilMs := (← IO.monoMsNow) + ttl*1000
-        routes.modify fun m => if ttl == 0 then m.erase slot else m.insert slot ⟨peer,untilMs,value⟩
-        return some emptyNode
-      if cap == send then
-        unless ← s.transferable arg do return none
-        let slot ← field 0
-        let pre ← raw 1
-        let bodyNode ← field 2
-        let body ← if bodyNode == packetBody then pure data else s.readByteRecord bodyNode
-        let start ← word 3
-        let size ← word 4
-        unless start + size == body.size && pre.size + size ≤ 65507 do return none
-        let out := pre ++ body.extract start body.size
-        if slot == emptyNode then (other.send out).block
-        else if let some r := (← routes.get)[slot]? then
-          if (← IO.monoMsNow) < r.expires then (sock.send out (some (.v4 r.peer))).block
-        return none
-      throw (IO.userError "ungranted datagram capability")
-    let request ← s.putRows [(input,program)]
-    discard <| serve s.access s.put request (fun event => do
-      unless side do
-        for reply in ← s.access.fibre event emptyNode do
-          unless ← s.transferable reply do continue
-          (sock.send (← s.readByteRecord reply) (some (.v4 peer))).block
-      return true) (fun msg => throw (IO.userError msg)) (some effect)
-    if grant.isSome && !(← routes.get).isEmpty then active := true
+    let sliceId ← if ephemeralMode then slices.put data else pure none
+    if ephemeralMode && sliceId.isNone then continue
+    try
+      let packetBody ← match sliceId with
+        | some id =>
+          let headNode ← bytes (data.extract 0 (min data.size peekBytes))
+          sliceNode s id data.size (some headNode)
+        | none => bytes data
+      let mut fields := [packetBody, ← bytes ⟨peer.addr.octets.toArray⟩, ← bytes (net16 peer.port)]
+      if let some (_,bound,target,_) := grant then
+        let now ← IO.monoMsNow
+        routes.modify (·.filter fun _ r => now < r.expires)
+        let paths := (← routes.get).toList
+        -- A new group of leases gets fresh endpoint tokens.
+        if active && paths.isEmpty then salt ← IO.getRandomBytes 32
+        active := !paths.isEmpty
+        let origin := addressBytes peer
+        fields := fields ++ [← s.put (if side then fOne else fZero),
+          ← bytes ⟨bound.addr.octets.toArray⟩, ← bytes (net16 bound.port),
+          ← bytes ⟨target.addr.octets.toArray⟩, ← bytes (net16 target.port),
+          ← s.symbol (Store.hex (← mac salt origin)), ← bytes origin,
+          ← s.putRows (← paths.mapM fun (k,r) => do return (← bytes (addressBytes r.peer),k)),
+          ← s.putRows (← paths.mapM fun (k,r) => do return (← bytes r.value,k)),
+          ← bytes (net16 data.size.toUInt16)]
+      let input ← record s.access s.put fields
+      let effect : Nat → Nat → Nat → IO (Option Nat) := fun cap (_ : Nat) arg => do
+        if cap == ephRead then return ← readSliceWindow slices s arg
+        let some (other,_,_,key) := grant | return none
+        let field : Nat → IO Nat := fun i => do
+          let [v] ← s.access.fibre arg (← s.put (fIndex i)) | throw (IO.userError "missing argument")
+          return v
+        let raw : Nat → IO ByteArray := fun i => do s.readByteRecord (← field i)
+        let word : Nat → IO Nat := fun i => do
+          let b ← raw i
+          unless b.size == 2 do throw (IO.userError "expected network-order uint16")
+          return 256*b[0]!.toNat + b[1]!.toNat
+        if cap == sign then return some (← bytes (← mac key (← s.readByteRecord arg)))
+        if cap == verify then
+          let expected ← mac key (← raw 0)
+          let supplied ← raw 1
+          unless supplied.size == expected.size do return none
+          let mut diff : UInt8 := 0
+          for i in [:expected.size] do diff := diff ||| (expected[i]! ^^^ supplied[i]!)
+          return if diff == 0 then some emptyNode else none
+        if cap == save && !side then
+          let slot ← field 0
+          let ttl ← word 1
+          let value ← raw 2
+          if slot == emptyNode then return none
+          let untilMs := (← IO.monoMsNow) + ttl*1000
+          routes.modify fun m => if ttl == 0 then m.erase slot else m.insert slot ⟨peer,untilMs,value⟩
+          return some emptyNode
+        if cap == send then
+          unless ← s.transferable arg do return none
+          let slot ← field 0
+          let pre ← raw 1
+          let bodyNode ← field 2
+          let body ← match ← resolveSlice slices s bodyNode with
+            | some rawSlice => pure rawSlice
+            | none => if bodyNode == packetBody then pure data else s.readByteRecord bodyNode
+          let start ← word 3
+          let size ← word 4
+          unless start + size == body.size && pre.size + size ≤ 65507 do return none
+          let out := pre ++ body.extract start body.size
+          if slot == emptyNode then (other.send out).block
+          else if let some r := (← routes.get)[slot]? then
+            if (← IO.monoMsNow) < r.expires then (sock.send out (some (.v4 r.peer))).block
+          return none
+        throw (IO.userError "ungranted datagram capability")
+      let request ← s.putRows [(input,program)]
+      discard <| serve s.access s.put request (fun event => do
+        unless side do
+          for reply in ← s.access.fibre event emptyNode do
+            unless ← s.transferable reply do continue
+            let out ← match ← resolveSlice slices s reply with
+              | some rawSlice => pure rawSlice
+              | none => s.readByteRecord reply
+            (sock.send out (some (.v4 peer))).block
+        return true) (fun msg => throw (IO.userError msg)) (some effect)
+      if grant.isSome && !(← routes.get).isEmpty then active := true
+    finally
+      if let some id := sliceId then slices.release id
 
 -- Publish related directory edits together, against the authenticated revision.
 private def stageDirectory (expected : Option Nat) (edit : Store.Directory → IO Unit) : IO Unit := do
@@ -771,6 +906,48 @@ private def header (headers : Header) (name : String) : IO String := do
   | [] => return ""
   | [(_,value)] => return value
   | _ => invalid
+
+-- Last value sent on the wire (headers are accumulated in reverse order).
+private def headerLast (headers : Header) (name : String) : String :=
+  match headers.find? (·.1 == name) with
+  | some (_, value) => value
+  | none => ""
+
+-- Extract the rightmost client token appended by a trusted local reverse proxy.
+private def forwardedClient (headers : Header) : Option String := do
+  let raw := headerLast headers "x-forwarded-for"
+  if raw.isEmpty then none
+  else
+    let parts := (raw.splitOn ",").filterMap fun s =>
+      let t := s.trimAscii.toString
+      if t.isEmpty then none else some t
+    let last ← parts.getLast?
+    if last.length ≤ 64 && last.toList.all (fun c => 33 ≤ c.toNat && c.toNat < 127) then
+      some last
+    else none
+
+private def parseByteRange (raw : String) (total : Nat) : Option (Except Unit (Nat × Nat)) := Id.run do
+  let trimmed := raw.trimAscii.toString
+  unless trimmed.startsWith "bytes=" do return none
+  let spec := (trimmed.drop 6).toString.trimAscii.toString
+  if spec.isEmpty || spec.contains ',' then return none
+  let [leftStr, rightStr] := spec.splitOn "-" | return none
+  let left := leftStr.trimAscii.toString
+  let right := rightStr.trimAscii.toString
+  if left.isEmpty then
+    let some n := right.toNat? | return none
+    if n == 0 || total == 0 then return some (Except.error ())
+    let start := if n ≥ total then 0 else total - n
+    return some (Except.ok (start, total - 1))
+  else if right.isEmpty then
+    let some s := left.toNat? | return none
+    if s ≥ total then return some (Except.error ())
+    return some (Except.ok (s, total - 1))
+  else
+    let some s := left.toNat? | return none
+    let some e := right.toNat? | return none
+    if s > e || s ≥ total then return some (Except.error ())
+    return some (Except.ok (s, min e (total - 1)))
 
 @[extern "graphlang_sha1"] private opaque sha1 (data : @& ByteArray) : IO ByteArray
 
@@ -1078,6 +1255,8 @@ private structure ResponseData where
   code : Nat
   mime : String := "text/plain; charset=utf-8"
   body : ByteArray := .empty
+  file : Option (System.FilePath × Nat) := none
+  rangeable : Bool := false
   location : String := ""
   cookie : String := ""
   stream : Option (String → (ByteArray → IO Unit) → IO Unit) := none
@@ -1124,7 +1303,11 @@ private structure Site where
   registry : Nat
   ports : Std.Mutex Ports
   state : Std.Mutex ServerState
+  slices : SlicePool
+  watchHub : WatchHub
   localOnly : Bool
+  trustProxy : Bool
+  maxBody : Nat
   assets : System.FilePath
   publicDir : Option System.FilePath
   types : Store.Constructors
@@ -1174,6 +1357,8 @@ private def response (site : Site) (host : String) (s : Store) (h : Nat) (binary
   let policy ← text "policy" ""
   unless [mime,location,policy].all (fun v => v.toList.all fun c => c.toNat ≥ 32 && c.toNat < 127) do invalid
   let mut body := ByteArray.empty
+  let mut fileRef : Option (System.FilePath × Nat) := none
+  let mut rangeable := false
   let mut node := none
   let mut stream := none
   let mut css := ""
@@ -1181,66 +1366,81 @@ private def response (site : Site) (host : String) (s : Store) (h : Nat) (binary
   let mut etag := ""
   if let some asset ← field s h "asset" then
     let name ← s.readSymbol asset
-    let some (bytes, tag) ← (try
+    let some hit ← (try
         let file ← assetFile site host name
         let info ← file.metadata
-        let cached ← site.state.atomically do
-          if let some c := (← get).assets[file]? then
-            if c.modified == info.modified && c.size == info.byteSize.toNat then
-              return some (c.bytes, c.etag)
-          return none
-        match cached with
-        | some hit => pure (some hit)
-        | none =>
-          let raw ← IO.FS.readBinFile file
-          let tag := "\"" ++ (← Store.digestHex raw) ++ "\""
-          if raw.size ≤ 4194304 then
+        let sz := info.byteSize.toNat
+        if sz > 4194304 then
+          let tag := s!"W/\"{sz}-{info.modified.sec}-{info.modified.nsec}\""
+          pure (some (ByteArray.empty, some (file, sz), tag))
+        else
+          let cached ← site.state.atomically do
+            if let some c := (← get).assets[file]? then
+              if c.modified == info.modified && c.size == sz then
+                return some (c.bytes, c.etag)
+            return none
+          match cached with
+          | some (bytes, tag) => pure (some (bytes, none, tag))
+          | none =>
+            let raw ← IO.FS.readBinFile file
+            let tag := "\"" ++ (← Store.digestHex raw) ++ "\""
             site.state.atomically do
               let mut assets := (← get).assets
               if assets.size ≥ 32 && !assets.contains file then assets := ∅
-              modify fun st => { st with assets := assets.insert file ⟨info.modified, info.byteSize.toNat, tag, raw⟩ }
-          pure (some (raw, tag))
+              modify fun st => { st with assets := assets.insert file ⟨info.modified, sz, tag, raw⟩ }
+            pure (some (raw, none, tag))
       catch _ => pure none) | return { code := 404 }
+    let (bytes, fRef, tag) := hit
     body := bytes
+    fileRef := fRef
+    rangeable := true
     if mime.isEmpty then mime := "application/octet-stream"
     etag := tag
   else if let some packet ← field s h "packet" then node := some (s,packet)
   else if let some model ← field s h "model" then node := some (s,← textModel s model)
   else if let some data ← field s h "body" then
-    let t := site.types
-    let codec : Store.Codec := ⟨s,t,fun i => s.put (fIndex i),s.symbol⟩
-    let kind := (← s.access.singleton? data).map Prod.fst
-    if kind == some t.blob then
-      body ← codec.decodeBlob data
+    if let some sliceBytes ← resolveSlice site.slices s data then
+      body := sliceBytes
+      rangeable := true
       if mime.isEmpty then mime := "application/octet-stream"
-    else if !binary && (kind == some t.list || kind == some t.string || kind == some t.integer ||
-        (← match kind with
-           | none => pure false
-           | some k => do pure ((← s.access.singleton? k).map Prod.fst == some t.named))) then
-      if mime.isEmpty && kind != some t.string && kind != some t.integer then mime := "text/html; charset=utf-8"
-      let html := (mime.splitOn ";").head!.trimAscii.toString.toLower == "text/html"
-      let page ← if html then codec.presentation data else pure {}
-      css := page.css.replace "\r\n" "\n" |>.replace "\r" "\n"
-      let mut script := ""
-      if !page.events.isEmpty then
-        let some client ← field s h "client" | invalid
-        let mut bindings := #[]
-        for (ref,event,key,prevent) in page.events do
-          let some program ← field s client key | invalid
-          bindings := bindings.push (← codec.record #[← s.symbol ref,← s.symbol event,program,
-            ← s.put (if prevent then fOne else fZero)])
-        -- Serialize only the programs actually referenced by this document.
-        let (_,bytes,_) ← encodeGraph s (← codec.record bindings) {}
-        script := "<script type=\"module\" src=\"/graphlang-wasm.mjs\" data-gl-dom=\"" ++
-          base64 bytes ++ "\"></script>"
-        interactive := true
-      stream := some fun styles => codec.writeBody data html page (styles ++ script)
-    else body ← s.readByteRecord data
+    else
+      let t := site.types
+      let codec : Store.Codec := ⟨s,t,fun i => s.put (fIndex i),s.symbol⟩
+      let kind := (← s.access.singleton? data).map Prod.fst
+      if kind == some t.blob then
+        body ← codec.decodeBlob data
+        rangeable := true
+        if mime.isEmpty then mime := "application/octet-stream"
+      else if !binary && (kind == some t.list || kind == some t.string || kind == some t.integer ||
+          (← match kind with
+             | none => pure false
+             | some k => do pure ((← s.access.singleton? k).map Prod.fst == some t.named))) then
+        if mime.isEmpty && kind != some t.string && kind != some t.integer then mime := "text/html; charset=utf-8"
+        let html := (mime.splitOn ";").head!.trimAscii.toString.toLower == "text/html"
+        let page ← if html then codec.presentation data else pure {}
+        css := page.css.replace "\r\n" "\n" |>.replace "\r" "\n"
+        let mut script := ""
+        if !page.events.isEmpty then
+          let some client ← field s h "client" | invalid
+          let mut bindings := #[]
+          for (ref,event,key,prevent) in page.events do
+            let some program ← field s client key | invalid
+            bindings := bindings.push (← codec.record #[← s.symbol ref,← s.symbol event,program,
+              ← s.put (if prevent then fOne else fZero)])
+          -- Serialize only the programs actually referenced by this document.
+          let (_,bytes,_) ← encodeGraph s (← codec.record bindings) {}
+          script := "<script type=\"module\" src=\"/graphlang-wasm.mjs\" data-gl-dom=\"" ++
+            base64 bytes ++ "\"></script>"
+          interactive := true
+        stream := some fun styles => codec.writeBody data html page (styles ++ script)
+      else
+        body ← s.readByteRecord data
+        rangeable := true
   let watch ← (← field s h "watch").mapM fun channel => s.named [("cron.output",channel)]
   if !binary then
     if let some (_,root) := node then body := (← s.exportRows root).toUTF8
   if mime.isEmpty then mime := "text/plain; charset=utf-8"
-  return { code,mime,body,location,node,listener := (← text "format" "") == "listener",graph := (← text "format" "") == "graph",watch,stream,etag,policy,css,interactive }
+  return { code,mime,body,file := fileRef,rangeable,location,node,listener := (← text "format" "") == "listener",graph := (← text "format" "") == "graph",watch,stream,etag,policy,css,interactive }
 
 private structure Exchange where
   site : Site
@@ -1366,6 +1566,7 @@ private def Exchange.update (x : Exchange) (s : Store) (value now : Nat) : IO Na
   let dest := x.site.writeStore
   let branch ← s.named [("web.data",← s.symbol x.host),("path",← s.symbol x.path)]
   dest.updateHead s x.site.lib branch value
+  x.site.watchHub.notify branch
   s.symbol "200"
 
 private def Exchange.invoke (x : Exchange) (method : String) (payload : ByteArray)
@@ -1477,7 +1678,11 @@ private def Exchange.invoke (x : Exchange) (method : String) (payload : ByteArra
           let dest := site.writeStore
           discard (dest.copyFrom s branch)
           discard (dest.copyFrom s next)
-          return some (← s.put (if ← dest.compareExchange branch prior next then fOne else fZero))
+          let ok ← dest.compareExchange branch prior next
+          if ok then site.watchHub.notify branch
+          return some (← s.put (if ok then fOne else fZero))
+    if cap == (← s.symbol "ephemeral.read") then
+      return ← readSliceWindow site.slices s args
     if cap == (← s.symbol "head.read") then
       let published ← match ← publicHead.get with
         | some value => pure value
@@ -1527,73 +1732,108 @@ private def Exchange.invoke (x : Exchange) (method : String) (payload : ByteArra
     return none
   let raw := Store.hex (← IO.getRandomBytes 32)
   let digest := fun value => do s.symbol (← Store.Directory.sha256Hex value)
-  let body ← match incoming with
-    | some packet => pure packet.root
-    | none => byteRecord s.access s.put payload
-  let z ← s.put fZero
-  let input ← s.named [("domains",registry.getD (← s.put fZero)),
-    ("domain",← s.symbol x.host),("method",← s.symbol method),("path",← s.symbol x.path),
-    ("query",← s.symbol x.query.toRawString),("body",body),("event",event.getD z),
-    ("operator",← s.put (if actor.isSome then fOne else fZero)),("stack",stack),("ticket",ticket),("fresh",← digest raw),
-    ("revision",rev),("now",← s.symbol (toString now))]
-  let program ← Wasm.resolve s.access s.put site.lib "http"
-  let result ← IO.mkRef none
-  discard <| serve s.access s.put (← s.putRows [(input,program)]) (fun event => do
-    if let [v] ← s.access.fibre event (← s.put fZero) then result.set (some v)
-    return false) (fun msg => throw (IO.userError msg)) (some effect) (pool := some s.scheduler)
-  if let some code ← rejected.get then
-    if incoming.isSome then return {code := 200, node := some (s,← s.symbol (toString code))}
-    return {code}
-  let some v ← result.get | return { code := 404, body := "Not found".toUTF8 }
-  let answer ← Wasm.resolve s.access s.put v "reply"
-  -- Check before formatting HTML, headers, client programs, or socket data.
-  unless ← s.transferable answer do return {code := 403}
-  let reply ← response site x.host s answer incoming.isSome
-  let some next ← field s v "after" | do
-    discard (site.publish s state.root stack)
-    -- Retain only the public representation, never the invocation's scratch store.
-    if eligible && reply.code == 200 && reply.etag.isEmpty && reply.node.isNone &&
-        reply.watch.isNone && !(← volatile.get) && (← field s answer "cache") == some (← s.symbol "public") then
-      let mut body := reply.body
-      if let some write := reply.stream then
-        let bytes ← IO.mkRef ByteArray.empty
-        write reply.styleTag fun part => bytes.modify fun acc =>
-          if acc.size > 1048576 then acc else acc ++ part.extract 0 (1048577 - acc.size)
-        body ← bytes.get
-      if body.size ≤ 1048576 then
-        let published ← match ← publicHead.get with
-          | some value => pure value
-          | none => s.head publicKey
-        let etag := "\"" ++ (← Store.digestHex body) ++ "\""
-        let page := {reply with stream := none,body,etag,shared := true}
-        site.state.atomically do
-          let mut pages := (← get).pages.filter fun _ old => old.expires > now
-          if pages.size ≥ 16 && !pages.contains pageKey then
-            let mut oldestKey : Option (String × String) := none
-            let mut oldestTime : Nat := now + 1
-            for (k, v) in pages do
-              if v.lastUsed < oldestTime then
-                oldestTime := v.lastUsed
-                oldestKey := some k
-            if let some k := oldestKey then pages := pages.erase k
-          modify fun st => {st with pages := pages.insert pageKey ⟨registry,published,modality,now+30000,now,page⟩}
-        return page
-    return reply
-  unless allow do return {code := 403}
-  let some age := (← s.readSymbol (← Wasm.resolve s.access s.put v "age")).toNat? | invalid
-  unless ← site.publish s state.root next do return {code := 409}
-  return {reply with cookie := s!"gl_session={if age == 0 then "" else raw}; Max-Age={age}"}
+  let sliceId ← if incoming.isNone && !payload.isEmpty then site.slices.put payload else pure none
+  if incoming.isNone && payload.size > 65535 && sliceId.isNone then
+    return { code := 413 }
+  try
+    let z ← s.put fZero
+    let sliceRef ← match sliceId with
+      | some id => sliceNode s id payload.size
+      | none => pure z
+    let body ← match incoming with
+      | some packet => pure packet.root
+      | none =>
+        if payload.size > 65535 then pure sliceRef
+        else byteRecord s.access s.put payload
+    let input ← s.named [("domains",registry.getD (← s.put fZero)),
+      ("domain",← s.symbol x.host),("method",← s.symbol method),("path",← s.symbol x.path),
+      ("query",← s.symbol x.query.toRawString),("body",body),("slice",sliceRef),("event",event.getD z),
+      ("operator",← s.put (if actor.isSome then fOne else fZero)),("stack",stack),("ticket",ticket),("fresh",← digest raw),
+      ("revision",rev),("now",← s.symbol (toString now))]
+    let program ← Wasm.resolve s.access s.put site.lib "http"
+    let result ← IO.mkRef none
+    discard <| serve s.access s.put (← s.putRows [(input,program)]) (fun event => do
+      if let [v] ← s.access.fibre event (← s.put fZero) then result.set (some v)
+      return false) (fun msg => throw (IO.userError msg)) (some effect) (pool := some s.scheduler)
+    if let some code ← rejected.get then
+      if incoming.isSome then return {code := 200, node := some (s,← s.symbol (toString code))}
+      return {code}
+    let some v ← result.get | return { code := 404, body := "Not found".toUTF8 }
+    let answer ← Wasm.resolve s.access s.put v "reply"
+    -- Check before formatting HTML, headers, client programs, or socket data.
+    unless ← s.transferable answer do return {code := 403}
+    let reply ← response site x.host s answer incoming.isSome
+    let some next ← field s v "after" | do
+      discard (site.publish s state.root stack)
+      -- Retain only the public representation, never the invocation's scratch store.
+      if eligible && reply.code == 200 && reply.etag.isEmpty && reply.node.isNone &&
+          reply.watch.isNone && reply.file.isNone && !(← volatile.get) && (← field s answer "cache") == some (← s.symbol "public") then
+        let mut body := reply.body
+        if let some write := reply.stream then
+          let bytes ← IO.mkRef ByteArray.empty
+          write reply.styleTag fun part => bytes.modify fun acc =>
+            if acc.size > 1048576 then acc else acc ++ part.extract 0 (1048577 - acc.size)
+          body ← bytes.get
+        if body.size ≤ 1048576 then
+          let published ← match ← publicHead.get with
+            | some value => pure value
+            | none => s.head publicKey
+          let etag := "\"" ++ (← Store.digestHex body) ++ "\""
+          let page := {reply with stream := none,body,etag,shared := true,rangeable := true}
+          site.state.atomically do
+            let mut pages := (← get).pages.filter fun _ old => old.expires > now
+            if pages.size ≥ 16 && !pages.contains pageKey then
+              let mut oldestKey : Option (String × String) := none
+              let mut oldestTime : Nat := now + 1
+              for (k, v) in pages do
+                if v.lastUsed < oldestTime then
+                  oldestTime := v.lastUsed
+                  oldestKey := some k
+              if let some k := oldestKey then pages := pages.erase k
+            modify fun st => {st with pages := pages.insert pageKey ⟨registry,published,modality,now+30000,now,page⟩}
+          return page
+      return reply
+    unless allow do return {code := 403}
+    let some age := (← s.readSymbol (← Wasm.resolve s.access s.put v "age")).toNat? | invalid
+    unless ← site.publish s state.root next do return {code := 409}
+    return {reply with cookie := s!"gl_session={if age == 0 then "" else raw}; Max-Age={age}"}
+  finally
+    if let some id := sliceId then site.slices.release id
 
-private def respond (socket : Client) (r : ResponseData) (headOnly := false) (validator := "") (keepAlive := false) : IO Bool := do
+private def sendFileRange (socket : Client) (file : System.FilePath) (start stop : Nat) : IO Unit := do
+  let fd ← IO.FS.Handle.mk file .read
+  let mut pos := start
+  while pos < stop do
+    let step := min 65536 (stop - pos)
+    let chunk ← preadSlice fd pos.toUInt64 step.toUInt64
+    (socket.send chunk).block
+    pos := pos + step
+
+private def respond (socket : Client) (r : ResponseData) (headOnly := false) (validator := "")
+    (keepAlive := false) (rangeHeader := "") (ifRange := "") : IO Bool := do
   unless 200 ≤ r.code && r.code ≤ 599 do invalid
   let cached := r.code == 200 && !r.etag.isEmpty && (validator.splitOn ",").any fun raw =>
     let tag := raw.trimAscii.toString
     tag == "*" || tag == r.etag || tag == "W/" ++ r.etag
-  let code := if cached then 304 else r.code
+  let totalLen := match r.file with | some (_, sz) => sz | none => r.body.size
+  let rangeAllowed := !cached && r.code == 200 && r.rangeable && r.stream.isNone && !rangeHeader.isEmpty &&
+    (ifRange.isEmpty || (!r.etag.isEmpty && ifRange.trimAscii.toString == r.etag))
+  let parsedRange := if rangeAllowed then parseByteRange rangeHeader totalLen else none
+  let code := if cached then 304 else match parsedRange with
+    | some (.error ()) => 416
+    | some (.ok _) => 206
+    | none => r.code
   let reason := ((Status.ofCode none code.toUInt16).map Status.reasonPhrase).getD ""
   let mut h := s!"HTTP/1.1 {code} {reason}\r\nContent-Type: {r.mime}\r\n"
-  if !cached then
-    h := h ++ (if r.stream.isSome then "Transfer-Encoding: chunked\r\n" else s!"Content-Length: {r.body.size}\r\n")
+  if r.rangeable && r.stream.isNone then h := h ++ "Accept-Ranges: bytes\r\n"
+  if code == 416 then
+    h := h ++ s!"Content-Range: bytes */{totalLen}\r\nContent-Length: 0\r\n"
+  else if !cached then
+    match parsedRange with
+    | some (.ok (s, e)) =>
+      h := h ++ s!"Content-Range: bytes {s}-{e}/{totalLen}\r\nContent-Length: {e - s + 1}\r\n"
+    | _ =>
+      h := h ++ (if r.stream.isSome then "Transfer-Encoding: chunked\r\n" else s!"Content-Length: {totalLen}\r\n")
   if !r.location.isEmpty then h := h ++ "Location: " ++ r.location ++ "\r\n"
   if !r.cookie.isEmpty then h := h ++ "Set-Cookie: " ++ r.cookie ++ "; Path=/; HttpOnly; SameSite=Strict\r\n"
   if r.etag.isEmpty || !r.cookie.isEmpty then h := h ++ "Cache-Control: no-store\r\n"
@@ -1607,11 +1847,23 @@ private def respond (socket : Client) (r : ResponseData) (headOnly := false) (va
     "; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
   let conn := if keepAlive then "keep-alive" else "close"
   h := h ++ "X-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: " ++ policy ++ s!"\r\nConnection: {conn}\r\n\r\n"
-  if cached || headOnly then
+  if cached || headOnly || code == 416 then
     (socket.send h.toUTF8).block
     return keepAlive
+  if let some (filePath, sz) := r.file then
+    let (start, stop) := match parsedRange with
+      | some (.ok (s, e)) => (s, e + 1)
+      | _ => (0, sz)
+    (socket.send h.toUTF8).block
+    try
+      sendFileRange socket filePath start stop
+      return keepAlive
+    catch _ => return false
   let some write := r.stream | do
-    (socket.sendAll #[h.toUTF8,r.body]).block
+    let slice := match parsedRange with
+      | some (.ok (s, e)) => r.body.extract s (e + 1)
+      | _ => r.body
+    (socket.sendAll #[h.toUTF8, slice]).block
     return keepAlive
   -- Hold headers until the first successful write. After a partial failure,
   -- close without the terminating chunk so clients detect a truncated body.
@@ -1661,6 +1913,10 @@ private def graphWebSocket (x : Exchange) (input : Input) (grant : ResponseData)
   let streams ← IO.mkRef (∅ : Std.HashMap Nat GraphStream)
   let high ← IO.mkRef 0
   let wake ← Std.Channel.new (α := Unit)
+  let watchDirty ← IO.mkRef false
+  let unsub ← match grant.watch with
+    | some key => x.site.watchHub.subscribe key watchDirty wake
+    | none => pure (pure ())
   -- A cancelled evaluation still occupies a worker until it actually exits.
   let draining ← IO.mkRef ([] : List (Task (Except IO.Error Delivery)))
   let run := fun (kind : String) (data : ByteArray) => do
@@ -1681,6 +1937,7 @@ private def graphWebSocket (x : Exchange) (input : Input) (grant : ResponseData)
       return true
     if flags == 4 && size == 0 && st.waiting then
       streams.set (table.insert id {st with waiting := false})
+      if grant.watch.isSome then watchDirty.set true
       return true
     if flags%8 != 1 || flags ≥ 32 || size == 0 || st.pending ||
         st.buffer.size + size > wireLimit || (flags ≥ 16 && !st.buffer.isEmpty) then return false
@@ -1697,8 +1954,10 @@ private def graphWebSocket (x : Exchange) (input : Input) (grant : ResponseData)
   let pump : IO Nat := do
     let now ← IO.monoMsNow
     let table ← streams.get
-    let poll := now ≥ (← nextPoll.get)
-    if poll then nextPoll.set (now+250)
+    let timedPoll := now ≥ (← nextPoll.get)
+    if timedPoll then nextPoll.set (now+500)
+    let triggered ← watchDirty.swap false
+    let poll := triggered || timedPoll
     let event ← match grant.watch with
       | some key => if poll || table.toList.any (fun p => p.2.pending) then x.site.store.head key else pure none
       | none => pure none
@@ -1749,32 +2008,37 @@ private def graphWebSocket (x : Exchange) (input : Input) (grant : ResponseData)
             discard <| wake.trySend ()
         st := {st with job := some job, pending := false, reset := false, buffer := .empty}
       streams.modify (·.insert id st)
-    return if grant.watch.isSome then 250 else 30000
+    return if grant.watch.isSome then 500 else 30000
   try websocket input run (some pump) (some wake)
   finally
+    unsub
     for (_,st) in ← streams.get do
       if let some job := st.job then IO.cancel job
 
 private def connection (site : Site) (socket : Client) (onUpgrade : IO Bool := pure true) : IO Unit := do
   let input : Input := ⟨socket,← IO.mkRef .empty⟩
-  let remote := match ← socket.getPeerName with
-    | .v4 source => toString source.addr
-    | .v6 source => toString source.addr
+  let (peerRemote, peerLoopback) := match ← socket.getPeerName with
+    | .v4 source => (toString source.addr, source.addr.octets[0] == 127)
+    | .v6 source => (toString source.addr, toString source.addr == "::1")
+  let trustedProxy := site.trustProxy && site.localOnly && peerLoopback
   let mut served := 0
   repeat
     let some (head,headers) ← input.headers? (if served == 0 then 30000 else 15000) | return
     let .originForm path _ := head.uri | invalid
     let authority := (← header headers "host").toLower
     let host ← domainName authority
+    let forwardedHttps := trustedProxy && (headerLast headers "x-forwarded-proto").trimAscii.toString.toLower == "https"
+    let remote := if trustedProxy then (forwardedClient headers).getD peerRemote else peerRemote
     let origin := (← header headers "origin").toLower
-    let same := origin == "http://" ++ authority || origin == "https://" ++ authority
+    let same := if forwardedHttps then origin == "https://" ++ authority
+      else origin == "http://" ++ authority || origin == "https://" ++ authority
     if !origin.isEmpty && !same then
       discard (respond socket {code := 403})
       return
     if headers.any (fun h => h.1 == "transfer-encoding" || h.1 == "expect") then invalid
     let length ← header headers "content-length"
     let some size := if length.isEmpty then some 0 else length.toNat? | invalid
-    if size > 65535 then
+    if size > site.maxBody then
       discard (respond socket {code := 413})
       return
     let cookie ← header headers "cookie"
@@ -1846,10 +2110,12 @@ private def connection (site : Site) (socket : Client) (onUpgrade : IO Bool := p
         !(connHeader.splitOn ",").any (fun k => k.trimAscii == "close")
       let result ← x.invoke (if method == "HEAD" then "GET" else method) (← input.take size)
       x.note method result.code
-      let secure := origin.startsWith "https://" && !result.cookie.isEmpty
+      let secure := (origin.startsWith "https://" || forwardedHttps) && !result.cookie.isEmpty
+      let rangeHdr := if method == "GET" then headerLast headers "range" else ""
+      let ifRangeHdr := if method == "GET" then headerLast headers "if-range" else ""
       let keep ← respond socket (if secure then {result with cookie := result.cookie ++ "; Secure"} else result)
         (method == "HEAD") (← if method == "GET" || method == "HEAD" then header headers "if-none-match" else pure "")
-        wantKeepAlive
+        wantKeepAlive rangeHdr ifRangeHdr
       served := served + 1
       unless keep do return
 
@@ -1863,7 +2129,12 @@ private def openSite (localOnly : Bool) : IO Site := do
   let resolve := Wasm.resolve base.access base.put
   let registry ← resolve (← resolve lib "domainRegistry") "branch"
   let publicDir := (← IO.getEnv "GRAPHLANG_PUBLIC").map System.FilePath.mk
-  return ⟨base,writeStore,lib,registry,← Std.Mutex.new ∅,state,localOnly,assets.getD (root / "wasm" / "dist"),publicDir,
+  let trustProxy := localOnly && ((← IO.getEnv "GRAPHLANG_TRUST_PROXY") == some "1")
+  let maxBody := match (← IO.getEnv "GRAPHLANG_MAX_BODY").bind String.toNat? with
+    | some n => min (max n 65535) 67108864
+    | none => 16777216
+  return ⟨base,writeStore,lib,registry,← Std.Mutex.new ∅,state,← SlicePool.new,← WatchHub.new,
+    localOnly,trustProxy,maxBody,assets.getD (root / "wasm" / "dist"),publicDir,
     ← base.constructors lib base.symbol⟩
 
 def exportSite (authority : String) (dest : System.FilePath) (paths : List String) : IO Unit := do
@@ -1901,6 +2172,13 @@ def exportSite (authority : String) (dest : System.FilePath) (paths : List Strin
         else IO.FS.writeBinFile file data
     IO.FS.withFile out .write fun handle => do
       if let some write := reply.stream then write styles handle.write
+      else if let some (srcFile, sz) := reply.file then
+        let fd ← IO.FS.Handle.mk srcFile .read
+        let mut pos := 0
+        while pos < sz do
+          let step := min 65536 (sz - pos)
+          handle.write (← preadSlice fd pos.toUInt64 step.toUInt64)
+          pos := pos + step
       else handle.write reply.body
 
 def listen (host port : String) : IO Unit := do
@@ -1909,7 +2187,7 @@ def listen (host port : String) : IO Unit := do
   let server ← TCP.Socket.Server.mk
   server.bind (.v4 addr)
   server.listen 64
-  let _worker ← IO.asTask (cron Store.default) .dedicated
+  let _worker ← IO.asTask (cron Store.default site.watchHub.notify) .dedicated
   IO.println s!"HTTP {← server.getSockName}"
   (← IO.getStdout).flush
   -- Separate short-lived HTTP request slots (64) from long-lived WebSockets (512)

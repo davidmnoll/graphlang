@@ -139,6 +139,24 @@ LEAN_EXPORT lean_obj_res graphlang_read_record(b_lean_obj_arg handle, uint64_t i
   return lean_io_result_mk_ok(row);
 }
 
+LEAN_EXPORT lean_obj_res graphlang_pread_slice(b_lean_obj_arg handle, uint64_t offset, uint64_t length) {
+  int fd = fileno((FILE *)lean_get_external_data(handle));
+  size_t len = (size_t)length;
+  lean_object *buf = lean_alloc_sarray(1, len, len);
+  size_t done = 0;
+  while (done < len) {
+    ssize_t n = pread(fd, lean_sarray_cptr(buf) + done, len - done, (off_t)(offset + done));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) {
+      int err = n ? errno : EIO;
+      lean_dec(buf);
+      return lean_io_result_mk_error(lean_decode_io_error(err, NULL));
+    }
+    done += (size_t)n;
+  }
+  return lean_io_result_mk_ok(buf);
+}
+
 LEAN_EXPORT lean_obj_res graphlang_sync(b_lean_obj_arg path, uint8_t full) {
   int fd = open(lean_string_cstr(path), O_RDONLY | O_CLOEXEC);
   if (fd < 0) return lean_io_result_mk_error(lean_decode_io_error(errno, NULL));

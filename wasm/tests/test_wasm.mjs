@@ -509,17 +509,54 @@ if (process.argv[2] === '--http') {
     for (const [path,type] of [['style.css','text/css'],['font.woff2','font/woff2'],['image.png','image/png']]) {
       const asset=await siteGet('/'+path)
       assert.equal(asset.headers['content-type'],type)
+      assert.equal(asset.headers['accept-ranges'],'bytes')
       assert.deepEqual(asset.body,readFileSync(cwd+'/built/'+path))
       assert.equal((await siteGet('/'+path,'GET',{'if-none-match':asset.headers.etag})).status,304)
+    }
+    // Cached asset HTTP Range support (RFC 9110: prefix, suffix, open-ended, 416, If-Range).
+    {
+      const fullCss=readFileSync(cwd+'/built/style.css')
+      const r1=await siteGet('/style.css','GET',{range:'bytes=0-5'})
+      assert.equal(r1.status,206)
+      assert.equal(r1.headers['content-range'],`bytes 0-5/${fullCss.length}`)
+      assert.deepEqual(r1.body,fullCss.subarray(0,6))
+      const r2=await siteGet('/style.css','GET',{range:'bytes=-6'})
+      assert.equal(r2.status,206)
+      assert.deepEqual(r2.body,fullCss.subarray(fullCss.length-6))
+      const r3=await siteGet('/style.css','GET',{range:'bytes=5-'})
+      assert.equal(r3.status,206)
+      assert.deepEqual(r3.body,fullCss.subarray(5))
+      const r4=await siteGet('/style.css','GET',{range:'bytes=99999-'})
+      assert.equal(r4.status,416)
+      assert.equal(r4.headers['content-range'],`bytes */${fullCss.length}`)
+      assert.equal(r4.body.length,0)
+      const r5=await siteGet('/style.css','GET',{range:'bytes=0-5','if-range':'"stale-etag"'})
+      assert.equal(r5.status,200)
+      assert.deepEqual(r5.body,fullCss)
     }
     for (const path of ['/bad','/outside','/missing']) assert.equal((await siteGet(path)).status,404)
     const wasm=await fetch(base+'/graphlang.wasm')
     const bytes=await wasm.arrayBuffer()
     assert.equal(wasm.headers.get('cache-control'),'private, no-cache')
+    assert.equal(wasm.headers.get('accept-ranges'),'bytes')
     const unchanged=await fetch(base+'/graphlang.wasm',{headers:{'if-none-match':wasm.headers.get('etag')}})
     assert.equal(unchanged.status,304)
     assert.equal((await unchanged.arrayBuffer()).byteLength,0)
-    assert.deepEqual(Buffer.from(bytes),readFileSync(new URL('../dist/graphlang.wasm',import.meta.url)))
+    const diskWasm=readFileSync(new URL('../dist/graphlang.wasm',import.meta.url))
+    assert.deepEqual(Buffer.from(bytes),diskWasm)
+    // Large (>4 MiB) uncached file streaming via preadSlice + HTTP Range.
+    {
+      const off=Math.min(4500000,diskWasm.length-64)
+      const partial=await fetch(base+'/graphlang.wasm',{headers:{range:`bytes=${off}-${off+63}`}})
+      assert.equal(partial.status,206)
+      assert.equal(partial.headers.get('content-range'),`bytes ${off}-${off+63}/${diskWasm.length}`)
+      assert.deepEqual(Buffer.from(await partial.arrayBuffer()),diskWasm.subarray(off,off+64))
+      const tail=await fetch(base+'/graphlang.wasm',{headers:{range:'bytes=-32'}})
+      assert.equal(tail.status,206)
+      assert.deepEqual(Buffer.from(await tail.arrayBuffer()),diskWasm.subarray(diskWasm.length-32))
+      const oob=await fetch(base+'/graphlang.wasm',{headers:{range:`bytes=${diskWasm.length}-`}})
+      assert.equal(oob.status,416)
+    }
     assert.match(await (await fetch(base+'/graphlang-wasm.mjs')).text(),/export async function webPage/)
     assert.match(await webPage(new URL(base+'/'),{bytes}),/Your site is online/)
     assert.equal((await fetch(base+'/demo')).status,404)
@@ -920,9 +957,85 @@ if (process.argv[2] === '--http') {
     }
     cli('domain set 127.0.0.1 webEcho')
     assert.match(await (await fetch(base+'/')).text(),/Graphlang echo/)
+    // Large HTTP body (>65,535 bytes) routed zero-copy via @ephemeral slice.
+    {
+      const bigPayload=Buffer.alloc(131072)
+      for (let i=0;i<bigPayload.length;i++) bigPayload[i]=(i*31+7)&255
+      const echoed=await fetch(base+'/',{method:'POST',body:bigPayload,headers:{'content-type':'application/octet-stream'}})
+      assert.equal(echoed.status,200)
+      assert.equal(echoed.headers.get('accept-ranges'),'bytes')
+      assert.deepEqual(Buffer.from(await echoed.arrayBuffer()),bigPayload)
+    }
+    // Trusted loopback reverse proxy (GRAPHLANG_TRUST_PROXY=1):
+    // X-Forwarded-Proto: https enforces HTTPS Origin & Secure cookies;
+    // X-Forwarded-For isolates per-client rate limits using the rightmost hop.
+    {
+      cli('domain set 127.0.0.1 index')
+      const proxySrv=spawn(exe,['--http','127.0.0.1','0'],
+        {cwd,env:{...envSite,GRAPHLANG_TRUST_PROXY:'1'},stdio:['ignore','pipe','inherit']})
+      try {
+        let pHost
+        for await (const line of createInterface({input:proxySrv.stdout})) {
+          if (line.startsWith('HTTP ')) { pHost=line.slice(5); break }
+        }
+        assert.ok(pHost)
+        const pBase='http://'+pHost
+        const pPost=(fields,origin,extra={})=>fetch(pBase+'/_admin/login',{
+          method:'POST',body:new URLSearchParams(fields),
+          headers:{origin,'x-forwarded-proto':'https',...extra},redirect:'manual'
+        })
+        // Behind HTTPS proxy, plain-http Origin is rejected.
+        assert.equal((await pPost(alice,'http://'+pHost,{'x-forwarded-for':'198.51.100.10'})).status,403)
+        // Matching https:// Origin succeeds and emits a Secure cookie.
+        const okLogin=await pPost(alice,'https://'+pHost,{'x-forwarded-for':'203.0.113.1, 198.51.100.10'})
+        assert.equal(okLogin.status,303)
+        assert.match(okLogin.headers.get('set-cookie'),/;\s*Secure\b/)
+        // Exhaust 10 login attempts for 198.51.100.11 (spoofed left IP ignored).
+        for (let i=0;i<10;i++) {
+          const r=await pPost({...alice,password:'wrong'},'https://'+pHost,{'x-forwarded-for':`10.0.0.${i}, 198.51.100.11`})
+          assert.equal(r.status,403)
+        }
+        // 198.51.100.11 is now rate-limited even with valid credentials...
+        assert.equal((await pPost(alice,'https://'+pHost,{'x-forwarded-for':'10.0.0.99, 198.51.100.11'})).status,403)
+        // ...while a distinct client IP (198.51.100.12) is unaffected.
+        assert.equal((await pPost(alice,'https://'+pHost,{'x-forwarded-for':'10.0.0.99, 198.51.100.12'})).status,303)
+      } finally {
+        if (proxySrv.kill()) await once(proxySrv,'exit')
+      }
+    }
+    // Native UDP @ephemeral zero-copy handler (bypasses full byteRecord DAG on 4 KiB frame).
+    {
+      const gEph=await load({bytes,name:cwd+'/.graphlang'})
+      let ephSpec
+      try {
+        const tmpl=await gEph.lookup(gEph.stdlib,'template')
+        const echoField0=await callId(gEph,'input',{key:await gEph.index(0)},{scope:tmpl})
+        ephSpec=await gEph.named({handler:echoField0,ephemeral:await gEph.index(1),peek:await gEph.symbol('16')})
+        await gEph.store.save(ephSpec)
+      } finally { await gEph.close() }
+      const udpSrv=spawn(exe,['--udp','127.0.0.1','0',ephSpec],{cwd,stdio:['ignore','pipe','inherit']})
+      const sock=createSocket('udp4')
+      try {
+        let uPort
+        for await (const line of createInterface({input:udpSrv.stdout})) {
+          uPort=Number(line.split(':')[1])
+          if (uPort) break
+        }
+        assert.ok(uPort)
+        const frame=Buffer.alloc(4096)
+        for (let i=0;i<frame.length;i++) frame[i]=(i*17+3)&255
+        const replyWait=once(sock,'message')
+        sock.send(frame,uPort,'127.0.0.1')
+        const [got]=await replyWait
+        assert.deepEqual(got,frame)
+      } finally {
+        sock.close()
+        if (udpSrv.kill()) await once(udpSrv,'exit')
+      }
+    }
     cli('domain remove 127.0.0.1')
     assert.equal((await fetch(base+'/')).status,421)
-    console.log('Concurrent HTTP, WebSocket, STUN, domain routing and admin access passed')
+    console.log('Concurrent HTTP, WebSocket, STUN, Range, @ephemeral, proxy and admin access passed')
   } finally {
     clearTimeout(timeout)
     ws?.close()
