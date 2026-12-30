@@ -1191,26 +1191,16 @@ private def randomHex (nBytes : Nat) : IO String := do
   unless bytes.size == nBytes do throw (IO.userError "short random read")
   return hex bytes
 
-/-- Argon2id (`m=19456, t=2, p=1, len=32`) via OpenSSL KDF, byte-for-byte identical to
-    Node's `crypto.argon2('argon2id', ...)` in `graphlang-wasm.mjs`. -/
+@[extern "graphlang_argon2id"]
+private opaque argon2idBytes (pass salt : @& ByteArray) : IO ByteArray
+
+/-- Argon2id (`m=19456, t=2, p=1, len=32`) via native RFC 9106 C implementation in `shim.c`,
+    byte-for-byte identical to Node's `crypto.argon2('argon2id', ...)` in `graphlang-wasm.mjs`. -/
 private def argon2idHex (password salt : String) : IO String := do
   if password.isEmpty || password.length > 1024 then
     throw (IO.userError "Account request denied")
-  let passHex := hex password.toUTF8
-  let saltHex := hex salt.toUTF8
-  let result ← IO.Process.output {
-    cmd := "openssl"
-    args := #["kdf","-keylen","32",
-      s!"-kdfopt",s!"hexpass:{passHex}",
-      s!"-kdfopt",s!"hexsalt:{saltHex}",
-      "-kdfopt","memcost:19456","-kdfopt","iter:2","-kdfopt","lanes:1",
-      "ARGON2ID"]
-    stdin := .null }
-  unless result.exitCode == 0 do
-    throw (IO.userError s!"Argon2id KDF failed: {result.stderr.trimAscii.toString}")
-  let clean := (result.stdout.trimAscii.toString.replace ":" "").toLower
-  unless clean.length == 64 do throw (IO.userError "invalid Argon2id digest")
-  return clean
+  let digest ← argon2idBytes password.toUTF8 salt.toUTF8
+  return hex digest
 
 private def normalizeUsername (raw : String) : IO String := do
   let name := raw.trimAscii.toString.toLower
