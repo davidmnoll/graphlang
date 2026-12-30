@@ -2,7 +2,7 @@ import Lake
 open Lake DSL System
 
 package graphlang where
-  version := v!"0.2.0"
+  version := v!"0.2.1"
   moreLinkArgs := if System.Platform.isOSX then #[] else #["-lcrypto"]
 
 target shim.o pkg : FilePath := do
