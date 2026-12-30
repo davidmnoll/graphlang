@@ -280,6 +280,34 @@ tools/local/graphlang --open-from alice.pem --cert bob.pem --key bob.key <packet
 
 Mount `services.mailbox` at a term with an authenticated grant. Import the sealed pack with `put`. Post `{recipient, message}` through the `post` port. The message is the encrypted node. Subscribe to `subpeer({parent: term, role: recipient})` to receive pending nodes, export each with `get`, and acknowledge `{message}` through `ack` after successful delivery. See `check_offline` in [the tests](wasm/test.sh). The relay sees routing metadata, packet sizes and timing. Acknowledgment removes the pending binding. It cannot erase retained copies or prevent replay by a malicious relay.
 
+### Native role submissions
+
+On the server's durable directory store, use `let lib ← s.ensureLibrary` and
+`let mount ← s.mountPort lib domain path slot branch handler`. The site's
+directory app is named by the host without its port. Assign the role to
+`{user, client}` using the directory user ID and credential client name as
+symbols. Use the branch as the template resource and the path as its thread.
+Pass `(some mount)` as the last argument to replace the handler.
+
+The copy needs the role term and a directory credential for that host.
+
+```lean
+let reply ← copy.submit url credential.token slot (some expectedHead) input
+```
+
+Use `none` for an absent head. The client uses curl over HTTPS or IPv4
+loopback HTTP. Run `graphlang --http` on loopback, behind a TLS proxy for
+remote use. Each request and reply carries a closed binary graph of at most
+1 MiB, 65,536 nodes and 131,072 rows. There is no automatic pull or chunking.
+
+The host assumes the role for the request and releases it on completion.
+The mounted graph program receives `{current, expected, input, member, grant}`.
+`current` is the head value or the empty node. `expected` is a CID symbol
+or `new`. Return `{reply}` for a report or `{reply, next}` to publish.
+Publication checks the head, directory, mount and group journal atomically.
+HTTP 409 means a snapshot changed or the expected head was stale. HTTP 403
+includes denied requests and invalid packets. See `checkPort` in [the native tests](wasm/test.sh).
+
 ### Directory programs
 
 See `check_directory` in [the native CLI tests](wasm/test.sh) for the graph inputs. Invoke programs with `{scope, input}` and supply an authenticated `actor.user` for privileged edits. Keep the directory private. Only trusted setup code may call `bootstrapAdmin` or create the first site account. Apply each returned edit with `change` and compare-exchange the head, retrying the whole operation on conflict.

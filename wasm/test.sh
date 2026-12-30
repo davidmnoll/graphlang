@@ -127,6 +127,107 @@ def checkDelegation (s : Store) (lib : Nat) (root : System.FilePath) : IO Unit :
   assert! (← resolve c) == empty
   IO.println "Passed native group role assignment and roster removal"
 
+def checkPort (root : System.FilePath) : IO Unit := do
+  let host := "127.0.0.1"
+  let path := "/publish"
+  let dir := root / "port"
+  IO.FS.createDirAll dir
+  let s := Store.directory (dir / ".graphlang") true
+  let lib ← s.ensureLibrary
+  let get := Wasm.resolve s.access s.put
+  let auth := s.directoryAuth lib
+  let owner ← auth.register "alice" "alice scratch password"
+  let other ← auth.register "bob" "bob scratch password"
+  auth.createApp owner host "Site"
+  auth.grantApp owner host other
+  let alice ← auth.addClient owner "copy" (some host)
+  let bob ← auth.addClient other "copy" (some host)
+  let group ← s.symbol "editors"
+  let name ← s.symbol "publish"
+  let branch ← s.symbol "articles"
+  let member ← s.named [("user",← s.symbol owner),("client",← s.symbol "copy")]
+  let team ← s.deviceGroup lib group (some (root / "b.pem"))
+  let roles ← get (← get lib "group") "roles"
+  let run := fun scope name args => do
+    let some value ← s.query? scope name (← s.named args) | throw (IO.userError "missing graph result")
+    return value
+  let role := [("name",name),("author",team.author)]
+  let slot ← run roles "term" (("group",group)::role)
+  let key ← run roles "key" role
+  let mode ← get (← get lib "modality") "linear"
+  let template ← run roles "template" [("modality",mode),("resource",branch),("thread",← s.symbol path)]
+  discard <| team.create member (← s.putRows [(template,key)])
+  let t ← get lib "template"
+  let input ← run t "input" [("key",← s.symbol "input")]
+  let handler ← run t "record" [("fields",← s.named [("next",input),("reply",input)])]
+  let mount ← s.mountPort lib host path slot branch handler
+  let copy := Store.directory (root / "client") true
+  discard (copy.copyFrom s slot)
+  let content ← copy.named [("post",← copy.symbol "only the copy has this")]
+  let exe := (← IO.currentDir) / ".lake/build/bin/graphlang"
+  let server ← IO.Process.spawn {cmd := exe.toString, args := #["--http",host,"0"],cwd := some dir,stdout := .piped}
+  try
+    let line ← server.stdout.getLine
+    unless line.startsWith "HTTP " do throw (IO.userError "HTTP listener failed")
+    let url := "http://" ++ (line.drop 5).toString.trimAscii.toString ++ path
+    let send := fun token expected => copy.submit url token slot expected content
+    let refuse := fun token expected code => do
+      let failed ← try
+        discard (send token expected)
+        pure false
+      catch e => pure (e.toString.contains ("HTTP " ++ code))
+      unless failed do throw (IO.userError ("expected " ++ code))
+    refuse bob.token none "403"
+    assert! (← s.head branch).isNone
+    assert! (← send alice.token none) == content
+    assert! (← s.head branch) == some content
+    refuse bob.token none "403"
+    refuse alice.token none "409"
+    assert! (← send alice.token (some content)) == content
+    let guarded ← s.publisher (← s.putRows [(slot,branch)]) (some content) [(branch,none)]
+    assert! !(← guarded branch slot)
+    let report ← run t "record" [("fields",← s.named [("reply",input)])]
+    let mount2 ← s.mountPort lib host path slot branch report (some mount)
+    assert! (← copy.submit url alice.token slot (some content) slot) == slot
+    assert! (← s.head branch) == some content
+    -- Server-owned `modality.private` scopes persist in `next` while blocked in `reply`.
+    let modScope ← get lib "modality"
+    let privMode ← get modScope "private"
+    let sessMode ← get modScope "session"
+    let formsPriv ← run modScope "annotate" [("value",← s.named [("lead",← s.symbol "secret")]),("mode",privMode)]
+    let nextWithPriv ← run t "record" [("fields",← s.named [("post",input),("forms",← run t "literal" [("value",formsPriv)])])]
+    let privHandler ← run t "record" [("fields",← s.named [("next",nextWithPriv),("reply",input)])]
+    let mount3 ← s.mountPort lib host path slot branch privHandler (some mount2)
+    let pubPost ← copy.symbol "published post"
+    assert! (← copy.submit url alice.token slot (some content) pubPost) == pubPost
+    let some persisted ← s.head branch | throw (IO.userError "missing published head")
+    assert! (← Wasm.resolve s.access s.put persisted "forms") == formsPriv
+    -- Returning a `modality.private` node in `reply` is rejected (HTTP 403).
+    let leakHandler ← run t "record" [("fields",← s.named [("reply",← run t "literal" [("value",formsPriv)])])]
+    let mount4 ← s.mountPort lib host path slot branch leakHandler (some mount3)
+    refuse alice.token (some persisted) "403"
+    -- Persisting a `modality.session` node in `next` is rejected (HTTP 403).
+    let sessVal ← run modScope "annotate" [("value",← s.symbol "ephemeral"),("mode",sessMode)]
+    let sessHandler ← run t "record" [("fields",← s.named [("next",← run t "literal" [("value",sessVal)]),("reply",input)])]
+    discard <| s.mountPort lib host path slot branch sessHandler (some mount4)
+    refuse alice.token (some persisted) "403"
+    assert! (← s.head branch) == some persisted
+    -- Client refuses to transmit a `modality.private` input before sending.
+    let copyPriv ← copy.query? (← Wasm.resolve copy.access copy.put (← copy.ensureLibrary) "modality") "annotate"
+      (← copy.named [("value",← copy.symbol "local secret"),("mode",← Wasm.resolve copy.access copy.put (← Wasm.resolve copy.access copy.put (← copy.ensureLibrary) "modality") "private")])
+    let blocked ← try
+      discard (copy.submit url alice.token slot (some persisted) copyPriv.get!)
+      pure false
+    catch e => pure (e.toString.contains "private graph")
+    assert! blocked
+    auth.revokeApp owner host owner
+    refuse alice.token (some persisted) "403"
+    assert! (← s.head branch) == some persisted
+    IO.println "Passed native directory, role lease, node transfer, private persist and expected-head submission"
+  finally
+    server.kill
+    discard server.wait
+
 def checkInputs (s : Store) (lib : Nat) : IO Unit := do
   let tx ← Wasm.resolve s.access s.put lib "transaction"
   let strings ← Wasm.resolve s.access s.put lib "string"
@@ -268,6 +369,7 @@ def main (args : List String) : IO Unit := do
   checkIndexes dest
   checkInputs dest lib
   checkDelegation dest lib root
+  checkPort root
   let catalog ← dest.putRows [(← dest.symbol path.toString, ← dest.symbol "scl")]
   let live ← dest.importNode lib "scl" (.inl "section")
   let post ← dest.putRows [(live,← dest.symbol "slot")]

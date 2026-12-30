@@ -21,6 +21,8 @@ structure Store where
   putRows : List (Nat × Nat) → IO Nat
   head : Nat → IO (Option Nat)
   compareExchange : Nat → Option Nat → Nat → IO Bool
+  /-- Optional atomic read dependencies for publication on a mutable store. -/
+  guardedExchange : Option (List (Nat × Option Nat) → Nat → Option Nat → Nat → IO Bool) := none
   /-- In-memory rows in the same order as the corresponding range cursor. -/
   loaded : Option (Nat → Option Nat → IO (Option (List (Nat × Nat)))) := none
   /-- Scratch views can reuse an already interned row set in their own ancestry. -/
@@ -169,6 +171,15 @@ def directory (path : System.FilePath) (syncOnPublish : Bool := false) : Store :
     let some root ← decodeHead digest key bytes | throw (IO.userError "damaged root or wrong reference namespace")
     discard (locateInPack pack root)
     return some root
+  let exchange := fun (guards : List (Nat × Option Nat)) key expected next => locked path do
+    unless (← readHead key) == expected do return false
+    for (dependency,prior) in guards do
+      unless (← readHead dependency) == prior do return false
+    verify key
+    verify next
+    sync pack.toString true
+    publish path (ref key) (← encodeHead digest key next) true
+    return true
   { addressRows := fun rows => Prod.fst <$> tree digest rows letters false
     range := openTree pack
     putRows := fun rows => do
@@ -206,13 +217,8 @@ def directory (path : System.FilePath) (syncOnPublish : Bool := false) : Store :
           if fresh then sync path.toString true
       return h
     head := readHead
-    compareExchange := fun key expected next => locked path do
-      unless (← readHead key) == expected do return false
-      verify key
-      verify next
-      sync pack.toString true
-      publish path (ref key) (← encodeHead digest key next) true
-      return true }
+    compareExchange := exchange []
+    guardedExchange := some exchange }
 
 def flushPack (path : System.FilePath) : IO Unit := do
   let pack := path / "graph.pack"
@@ -230,22 +236,23 @@ end
 def address (s : Store) (node : FNode) : IO Nat :=
   put { s with putRows := s.addressRows } node
 
-private initialize modalityKeys : Nat × Nat × Nat × Nat ← do
+private initialize modalityKeys : Nat × Nat × Nat × Nat × Nat ← do
   let s := directory ".graphlang"
   let key := Wasm.symbol {s.access with make := s.addressRows} s.address
-  return (← key "graphlang.private",← key "modality",← key "transfer",← s.address fOne)
+  return (← key "graphlang.private",← key "modality",← key "transfer",← key "persist",← s.address fOne)
 
-private initialize forbiddenCache : Std.Mutex (Std.HashMap (List Nat) (Option (Std.HashSet Nat)))
+private initialize forbiddenCache : Std.Mutex (Std.HashMap (Nat × List Nat) (Option (Std.HashSet Nat)))
   ← Std.Mutex.new ∅
 
 def modalityHead (s : Store) : IO (Option Nat) := s.head modalityKeys.1
 
-def transferable (s : Store) (root : Nat) : IO Bool := do
-  let (_,key,operation,one) := modalityKeys
+private def modalityAllowed (s : Store) (operation root : Nat) : IO Bool := do
+  let (_,key,_,_,one) := modalityKeys
   let scopes := (← s.modalityHead).toList ++ s.restrictions
   if scopes.isEmpty then
     return ← Wasm.transferableWithForbidden s.access key operation one ∅ root
-  let cached ← forbiddenCache.atomically do return (← get)[scopes]?
+  let cacheKey := (operation, scopes)
+  let cached ← forbiddenCache.atomically do return (← get)[cacheKey]?
   let forbidden? ← match cached with
     | some entry => pure entry
     | none => do
@@ -253,10 +260,16 @@ def transferable (s : Store) (root : Nat) : IO Bool := do
       forbiddenCache.atomically do
         let mut m ← get
         if m.size ≥ 64 then m := ∅
-        set (m.insert scopes computed)
+        set (m.insert cacheKey computed)
       pure computed
   let some forbidden := forbidden? | return false
   Wasm.transferableWithForbidden s.access key operation one forbidden root
+
+def transferable (s : Store) (root : Nat) : IO Bool :=
+  s.modalityAllowed modalityKeys.2.2.1 root
+
+def persistable (s : Store) (root : Nat) : IO Bool :=
+  s.modalityAllowed modalityKeys.2.2.2.1 root
 
 def checkTransfer (s : Store) (root : Nat) : IO Unit := do
   unless ← s.transferable root do throw (IO.userError "private graph")
@@ -403,10 +416,13 @@ partial def get (s : Store) (root : Nat) : IO FNode := do
       return n
   visit root
 
-def publisher (s : Store) (grant : Nat) (expected : Option Nat) : IO (Nat → Nat → IO Bool) := do
+def publisher (s : Store) (grant : Nat) (expected : Option Nat)
+    (guards : List (Nat × Option Nat) := []) : IO (Nat → Nat → IO Bool) := do
   return fun branch root => do
     unless (← s.access.fibre grant branch).contains root do return false
-    s.compareExchange branch expected root
+    if guards.isEmpty then return ← s.compareExchange branch expected root
+    let some exchange := s.guardedExchange | throw (IO.userError "atomic read dependencies unavailable")
+    exchange guards branch expected root
 
 /-- A shallow native view. Children stay in the store until requested. -/
 abbrev Value := Wasm.ValueView Nat
@@ -610,6 +626,7 @@ private partial def staging (s : Store) (library := false) : IO (Store × (Nat �
         if row.2 != k then break
         found := row :: found
       return some found.reverse
+    guardedExchange := none
     compareExchange := fun _ _ _ => throw (IO.userError "read-only graph")
     putRows := fun rows => do
       let ordered := (canonicalPairs rows).map Prod.swap
@@ -633,6 +650,92 @@ private partial def staging (s : Store) (library := false) : IO (Store × (Nat �
   return (← view.interning,retain)
 
 def scratch (s : Store) : IO Store := do return (← s.staging).1
+
+namespace Wire
+
+private def badFrame {α : Type} : IO α := throw (IO.userError "invalid graph frame")
+
+-- Graph frames: stream id, flags, payload length. All integers are canonical
+-- unsigned base-128, least significant group first. References are scoped to
+-- one direction of one stream, never supplied as store addresses by a peer.
+def putVar (out : ByteArray) (n : Nat) : ByteArray := Id.run do
+  let mut v := n
+  let mut buf := out
+  while v ≥ 128 do
+    buf := buf.push (128 + v%128).toUInt8
+    v := v/128
+  return buf.push v.toUInt8
+
+def getVar (data : ByteArray) (pos : IO.Ref Nat) : IO Nat := do
+  let mut i ← pos.get
+  let mut n := 0
+  for j in [:5] do
+    if i ≥ data.size then badFrame
+    let b := data[i]!.toNat
+    i := i+1
+    n := n + (b%128) * 2^(7*j)
+    if b < 128 then
+      if (b == 0 && j > 0) || n > 2147483647 then badFrame
+      pos.set i
+      return n
+  badFrame
+
+def chunkSize := 16384
+def wireLimit := 1048576
+
+structure Dictionary where
+  ids : Std.HashMap Nat Nat := ∅
+  edges : Nat := 0
+
+structure Received where
+  store : Store
+  nodes : Array Nat := #[]
+  edges : Nat := 0
+  root : Nat := 0
+  owned : Std.HashSet Nat := ∅
+
+def receiveGraph (base : Store) (prior : Option Received) (data : ByteArray) : IO Received := do
+  if data.size > wireLimit then badFrame
+  let state ← match prior with
+    | some r => pure r
+    | none => do pure {store := ← base.scratch : Received}
+  let pos ← IO.mkRef 0
+  let count ← getVar data pos
+  if count + state.nodes.size > 65536 then badFrame
+  let mut nodes := state.nodes
+  let mut edges := state.edges
+  let mut owned := state.owned
+  for _ in [:count] do
+    if ← IO.checkCanceled then badFrame
+    let size ← getVar data pos
+    edges := edges + size
+    if edges > 131072 then badFrame
+    let mut rows := []
+    for _ in [:size] do
+      let some v := nodes[← getVar data pos]? | badFrame
+      let some k := nodes[← getVar data pos]? | badFrame
+      rows := (v,k) :: rows
+    let h ← state.store.putRows rows
+    nodes := nodes.push h
+    owned := owned.insert h
+  let some root := nodes[← getVar data pos]? | badFrame
+  unless (← pos.get) == data.size do badFrame
+  return {state with nodes,edges,root,owned}
+
+def encodeGraph (s : Store) (root : Nat) (prior : Dictionary) :
+    IO (Dictionary × ByteArray × Bool) := do
+  let reset := prior.ids.size > 32768 || prior.edges > 65536
+  let old : Dictionary := if reset then {} else prior
+  let (ids,rows,edges) ← s.postorder root old.ids (some (65536-old.ids.size,131072-old.edges))
+  let mut out := putVar .empty rows.size
+  for pairs in rows do
+    out := putVar out pairs.size
+    for (v,k) in pairs do out := putVar (putVar out v) k
+  out := putVar out ids[root]!
+  if out.size > wireLimit then badFrame
+  return (⟨ids,old.edges+edges⟩,out,reset)
+
+end Wire
 
 /-- Load the library in a local build view. Use copyFrom on the published
     root to persist just its reachable nodes, including any library parts. -/
@@ -824,28 +927,19 @@ def group (s : Store) (lib term author : Nat)
 
 /-- Publish only the reachable edit and receipt. Competing journal writes
     re-run the graph with the new scope and the original observed head. -/
-def Group.call (g : Group) (operation : String) (input : Nat) : IO Nat := do
-  let store := g.store
+private def editScope (store : Store) (lib : Nat)
+    (step : Store → Nat → IO (Nat × Nat)) : IO Nat := do
   let journal ← store.symbol "graphlang.rewrites"
-  let command ← Wasm.resolve store.access store.put g.actions operation
   repeat
-    let (s,retain) ← store.staging
+    let (s,retain) ← store.staging true
     let run := fun name arg => do
-      let some result ← s.query? g.lib name arg | invalid s!"missing {name} result"
+      let some result ← s.query? lib name arg | invalid s!"missing {name} result"
       return result
     let tip ← store.head journal
     let scope ← match tip with
       | some head => run "state" head
       | none => s.putRows []
-    let found ← IO.mkRef none
-    discard <| Wasm.groupStep s.access s.put command g.term scope g.author input
-      (fun v => do
-        if (← found.get).isSome then invalid "ambiguous group result"
-        found.set (some v)
-        return true)
-      (fun msg => throw (IO.userError msg)) (g.handler s)
-    let some edit ← found.get | invalid "unresolved group command"
-    let receipt ← Wasm.resolve s.access s.put edit "receipt"
+    let (edit,receipt) ← step s scope
     let mut fields := [("node",scope)]
     for name in ["before","after"] do
       match ← s.access.fibre edit (← s.symbol name) with
@@ -862,6 +956,19 @@ def Group.call (g : Group) (operation : String) (input : Nat) : IO Nat := do
     retain receipt store
     return receipt
   throw (IO.userError "group publication interrupted")
+
+def Group.call (g : Group) (operation : String) (input : Nat) : IO Nat := do
+  let command ← Wasm.resolve g.store.access g.store.put g.actions operation
+  g.store.editScope g.lib fun s scope => do
+    let found ← IO.mkRef none
+    discard <| Wasm.groupStep s.access s.put command g.term scope g.author input
+      (fun v => do
+        if (← found.get).isSome then invalid "ambiguous group result"
+        found.set (some v)
+        return true)
+      (fun msg => throw (IO.userError msg)) (g.handler s)
+    let some edit ← found.get | invalid "unresolved group command"
+    return (edit, ← Wasm.resolve s.access s.put edit "receipt")
 
 def Group.read (g : Group) : IO Nat := do g.call "read" (← g.store.putRows [])
 
@@ -1368,6 +1475,118 @@ def resetPassword (d : Directory) (actor username password : String) : IO Unit :
       ("generation",← s.symbol (← randomHex 16))]) (some actor)
 
 end Directory
+
+/-- Native peer calls use the same bounded, address-free graph packet as a
+    fresh WebSocket stream. Only the source can install a continuation. -/
+def graphMedia := "application/vnd.graphlang"
+
+private def portKey (s : Store) (domain path : String) (slot : Nat) : IO Nat := do
+  s.named [("graph.port",slot),("domain",← s.symbol domain.toLower),("path",← s.symbol path)]
+
+private def portEdit (store : Store) (lib port : Nat) (op : String) (actor : Nat) : IO Unit := do
+  discard <| store.editScope lib fun s scope => do
+    let program ← Wasm.resolve s.access s.put lib "transport"
+    let args ← s.named [("scope",scope),("actor",actor),("port",port)]
+    let some edit ← s.query? program op args | invalid "unavailable role"
+    if edit == (← s.put fZero) then invalid "unavailable role"
+    return (edit,← s.put fZero)
+
+/-- Install a trusted handler for a group role and one host-owned head.
+    Run on the durable store. Replacing the handler requires the previous mount. -/
+def mountPort (s : Store) (lib : Nat) (domain path : String) (slot branch handler : Nat)
+    (prior : Option Nat := none) : IO Nat := do
+  let key ← s.portKey domain path slot
+  let port ← s.named [("slot",slot),("branch",branch),("handler",handler)]
+  unless (← s.head key) == prior do invalid "port changed"
+  if prior.isNone then s.portEdit lib port "offer" (← s.put fZero)
+  unless ← s.compareExchange key prior port do invalid "port changed"
+  return port
+
+/-- Authenticate before accepting the packet. Lease operations use the same
+    rewrite journal as the group. Neither the branch nor the code is taken
+    from the incoming graph. -/
+def servePacket (store : Store) (domain path token : String) (body : ByteArray)
+    (notify : Nat → IO Unit := fun _ => pure ()) : IO (Nat × ByteArray) := do
+  let denied := (403,ByteArray.empty)
+  let stale := (409,ByteArray.empty)
+  let some id := Directory.decodeCredential? token | return denied
+  if id.app.any (· != domain) then return denied
+  let (base,lib) ← store.withLibrary
+  let directory := base.directoryAuth lib
+  let revision ← directory.root
+  let site ← Wasm.resolve base.access base.put (← Wasm.resolve base.access base.put lib "directory") "site"
+  let user ← base.symbol id.user
+  let client ← base.symbol id.client
+  let auth ← base.named [("user",user),("client",client),("app",← base.symbol domain),
+    ("verifier",← base.symbol (← Directory.sha256Hex token))]
+  let some _ ← base.query? site "check" (← base.named [("scope",revision),("input",auth)]) | return denied
+  let packet ← Wire.receiveGraph base none body
+  let s := packet.store
+  let get := Wasm.resolve s.access s.put
+  let key ← s.portKey domain path (← get packet.root "slot")
+  let some port ← store.head key | return denied
+  let branch ← get port "branch"
+  let actor ← store.named [("user",← store.symbol id.user),("client",← store.symbol id.client),
+    ("session",← store.symbol (hex (← IO.getRandomBytes 32)))]
+  store.portEdit lib port "assume" actor
+  try
+    let expected ← store.head branch
+    let version ← s.symbol (expected.map cid |>.getD "new")
+    unless (← get packet.root "expected") == version do return stale
+    let journal ← s.symbol "graphlang.rewrites"
+    let some tip ← store.head journal | return denied
+    let some scope ← s.query? lib "state" tip | return denied
+    let args ← s.named [("scope",scope),("actor",actor),("term",← s.symbol path),("port",port),
+      ("current",expected.getD (← s.put fZero)),("version",version),("request",packet.root)]
+    let some answer ← s.query? (← get lib "transport") "run" args | return denied
+    let reply ← get answer "reply"
+    let (_,data,_) ← Wire.encodeGraph s reply {}
+    let next ← s.access.fibre answer (← s.symbol "next")
+    let guards := [(← s.symbol directory.branch,some revision),(key,some port),(journal,some tip)]
+    match next with
+    | [] =>
+      for (key,prior) in (branch,expected)::guards do
+        unless (← store.head key) == prior do return stale
+    | [root] =>
+      unless ← s.persistable root do return denied
+      discard (store.copyRows s root)
+      let publish ← store.publisher (← store.putRows [(root,branch)]) expected guards
+      unless ← publish branch root do return stale
+      notify branch
+    | _ => return denied
+    return (200,data)
+  finally
+    store.portEdit lib port "close" actor
+
+/-- Submit a closed graph to a mounted role over HTTP. The native HTTPS
+    adapter reads the bearer header from stdin, never from process arguments. -/
+def submit (s : Store) (url token : String) (slot : Nat) (expected : Option Nat) (input : Nat) : IO Nat := do
+  let loopback := (url.splitOn "/").take 3
+  let localHTTP := match loopback with
+    | ["http:","",authority] => match authority.splitOn ":" with
+      | ["127.0.0.1",port] => port.toNat?.isSome && port.all Char.isDigit
+      | ["127.0.0.1"] => true
+      | _ => false
+    | _ => false
+  unless localHTTP || url.startsWith "https://" do invalid "use HTTPS or IPv4 loopback"
+  unless (Directory.decodeCredential? token).isSome && token.all (fun c => c.isAlphanum || c == '.') do
+    invalid "invalid credential"
+  let view ← s.scratch
+  let request ← view.named [("slot",slot),("expected",← view.symbol (expected.map cid |>.getD "new")),("input",input)]
+  let (_,data,_) ← Wire.encodeGraph view request {}
+  IO.FS.withTempDir fun dir => do
+    let file := dir / "request"
+    let reply := dir / "reply"
+    IO.FS.writeBinFile file data
+    let result ← IO.Process.output {cmd := "curl", args := #["-q","--silent","--noproxy","*","--globoff","--proto",
+      if localHTTP then "=http" else "=https","--max-time","120","--max-filesize",toString Wire.wireLimit,
+      "--header","@-","--header","Content-Type: " ++ graphMedia,"--header","Expect:",
+      "--data-binary","@" ++ file.toString,"--output",reply.toString,"--write-out","%{response_code}",
+      "--url",url]} (some ("Authorization: Bearer " ++ token ++ "\n"))
+    unless result.exitCode == 0 do throw (IO.userError s!"graph transport failed ({result.exitCode})")
+    unless result.stdout == "200" do throw (IO.userError s!"graph submission HTTP {result.stdout}")
+    let answer ← Wire.receiveGraph s none (← IO.FS.readBinFile reply)
+    s.copyFrom answer.store answer.root
 
 def importKey (s : Store) (lib : Nat) (alias : String) (origin : Option String := none) : IO Nat := do
   let role ← s.symbol alias

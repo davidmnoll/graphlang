@@ -838,6 +838,7 @@ private def stageDirectory (expected : Option Nat) (edit : Store.Directory → I
     head := fun k => do
       unless k == key do throw (IO.userError "unexpected directory branch")
       pending.get
+    guardedExchange := none
     compareExchange := fun k old next => do
       unless k == key && old == (← pending.get) do return false
       pending.set (some next)
@@ -981,88 +982,11 @@ private def frame (socket : Client) (opcode : UInt8) (payload : ByteArray) : IO 
     else ByteArray.mk #[128+opcode,126] ++ net16 n.toUInt16
   (socket.sendAll #[h,payload]).block
 
--- Graph frames: stream id, flags, payload length. All integers are canonical
--- unsigned base-128, least significant group first. References are scoped to
--- one direction of one stream, never supplied as store addresses by a peer.
-private def putVar (out : ByteArray) (n : Nat) : ByteArray := Id.run do
-  let mut v := n
-  let mut buf := out
-  while v ≥ 128 do
-    buf := buf.push (128 + v%128).toUInt8
-    v := v/128
-  return buf.push v.toUInt8
-
-private def getVar (data : ByteArray) (pos : IO.Ref Nat) : IO Nat := do
-  let mut i ← pos.get
-  let mut n := 0
-  for j in [:5] do
-    if i ≥ data.size then invalid
-    let b := data[i]!.toNat
-    i := i+1
-    n := n + (b%128) * 2^(7*j)
-    if b < 128 then
-      if (b == 0 && j > 0) || n > 2147483647 then invalid
-      pos.set i
-      return n
-  invalid
-
-private def chunkSize := 16384
-private def wireLimit := 1048576
+open Store.Wire
 
 private def sendChunk (socket : Client) (id flags : Nat) (data : ByteArray := .empty) : IO Unit := do
   let header := putVar ((putVar .empty id).push flags.toUInt8) data.size
   frame socket 2 (header ++ data)
-
-private structure Dictionary where
-  ids : Std.HashMap Nat Nat := ∅
-  edges : Nat := 0
-
-private structure Received where
-  store : Store
-  nodes : Array Nat := #[]
-  edges : Nat := 0
-  root : Nat := 0
-  owned : Std.HashSet Nat := ∅
-
-private def receiveGraph (base : Store) (prior : Option Received) (data : ByteArray) : IO Received := do
-  let state ← match prior with
-    | some r => pure r
-    | none => do pure {store := ← base.scratch : Received}
-  let pos ← IO.mkRef 0
-  let count ← getVar data pos
-  if count + state.nodes.size > 65536 then invalid
-  let mut nodes := state.nodes
-  let mut edges := state.edges
-  let mut owned := state.owned
-  for _ in [:count] do
-    if ← IO.checkCanceled then invalid
-    let size ← getVar data pos
-    edges := edges + size
-    if edges > 131072 then invalid
-    let mut rows := []
-    for _ in [:size] do
-      let some v := nodes[← getVar data pos]? | invalid
-      let some k := nodes[← getVar data pos]? | invalid
-      rows := (v,k) :: rows
-    let h ← state.store.putRows rows
-    nodes := nodes.push h
-    owned := owned.insert h
-  let some root := nodes[← getVar data pos]? | invalid
-  unless (← pos.get) == data.size do invalid
-  return {state with nodes,edges,root,owned}
-
-private def encodeGraph (s : Store) (root : Nat) (prior : Dictionary) :
-    IO (Dictionary × ByteArray × Bool) := do
-  let reset := prior.ids.size > 32768 || prior.edges > 65536
-  let old : Dictionary := if reset then {} else prior
-  let (ids,rows,edges) ← s.postorder root old.ids (some (65536-old.ids.size,131072-old.edges))
-  let mut out := putVar .empty rows.size
-  for pairs in rows do
-    out := putVar out pairs.size
-    for (v,k) in pairs do out := putVar (putVar out v) k
-  out := putVar out ids[root]!
-  if out.size > wireLimit then invalid
-  return (⟨ids,old.edges+edges⟩,out,reset)
 
 private def websocket (input : Input) (run : String → ByteArray → IO Bool)
     (tick : Option (IO Nat)) (wake : Option (Std.Channel Unit) := none) : IO Unit := do
@@ -2048,6 +1972,20 @@ private def connection (site : Site) (socket : Client) (onUpgrade : IO Bool := p
     let ticket := if let [v] := tickets then v else ""
     let mime := ((← header headers "content-type").splitOn ";").head!.trimAscii.toString.toLower
     let form := mime == "application/x-www-form-urlencoded"
+    if mime == Store.graphMedia then
+      let auth ← header headers "authorization"
+      unless head.method == .post && (peerLoopback || forwardedHttps) && auth.startsWith "Bearer " do
+        discard (respond socket {code := 403})
+        return
+      if size > wireLimit then
+        discard (respond socket {code := 413})
+        return
+      let packet ← input.take size
+      let (code,body) ← try
+          site.writeStore.servePacket host (toString path) (auth.drop 7).toString packet site.watchHub.notify
+        catch _ => pure (403,ByteArray.empty)
+      discard (respond socket {code,body,mime := Store.graphMedia})
+      return
     if form && size > 4096 then
       discard (respond socket {code := 413})
       return

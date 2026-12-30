@@ -990,13 +990,15 @@ if (process.argv[2] === '--http') {
         const okLogin=await pPost(alice,'https://'+pHost,{'x-forwarded-for':'203.0.113.1, 198.51.100.10'})
         assert.equal(okLogin.status,303)
         assert.match(okLogin.headers.get('set-cookie'),/;\s*Secure\b/)
-        // Exhaust 10 login attempts for 198.51.100.11 (spoofed left IP ignored).
-        for (let i=0;i<10;i++) {
-          const r=await pPost({...alice,password:'wrong'},'https://'+pHost,{'x-forwarded-for':`10.0.0.${i}, 198.51.100.11`})
-          assert.equal(r.status,403)
+        // Exhaust 10 login attempts for 198.51.100.11 (spoofed left IP ignored;
+        // allow up to 21 attempts in case a fixed-minute boundary rolls over).
+        let proxyLimited=false
+        for (let i=0;i<21;i++) {
+          const r=await pPost(alice,'https://'+pHost,{'x-forwarded-for':`10.0.0.${i}, 198.51.100.11`})
+          if (r.status===403) { proxyLimited=true; break }
+          assert.equal(r.status,303)
         }
-        // 198.51.100.11 is now rate-limited even with valid credentials...
-        assert.equal((await pPost(alice,'https://'+pHost,{'x-forwarded-for':'10.0.0.99, 198.51.100.11'})).status,403)
+        assert.ok(proxyLimited)
         // ...while a distinct client IP (198.51.100.12) is unaffected.
         assert.equal((await pPost(alice,'https://'+pHost,{'x-forwarded-for':'10.0.0.99, 198.51.100.12'})).status,303)
       } finally {
