@@ -1,4 +1,3 @@
 {
-    "python.REPL.enableREPLSmartSend": false,
-    "rust-analyzer.linkedProjects": ["rs/Cargo.toml"]
+    "python.REPL.enableREPLSmartSend": false
 }
