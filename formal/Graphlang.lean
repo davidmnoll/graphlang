@@ -205,7 +205,7 @@ def directory (path : System.FilePath) (syncOnPublish : Bool := false) : Store :
                 if known.contains child then continue
                 unless child < 2^256 && (← find child).isSome do
                   throw (IO.userError s!"unknown child {child}")
-                if packed then known := known.insert child
+                known := known.insert child
             let delta ← appendBlock digest (fun i => readRecord fd i.toUInt64) size h bytes
               (throw (IO.userError "damaged pack index"))
             out.write delta
@@ -735,6 +735,84 @@ def encodeGraph (s : Store) (root : Nat) (prior : Dictionary) :
   if out.size > wireLimit then badFrame
   return (⟨ids,old.edges+edges⟩,out,reset)
 
+def batchByteLimit := 524288
+
+def putCid (out : ByteArray) (h : Nat) : ByteArray := Id.run do
+  let mut buf := out
+  for i in [:32] do
+    buf := buf.push ((h >>> (248 - 8 * i)) % 256).toUInt8
+  return buf
+
+def getCid (data : ByteArray) (pos : IO.Ref Nat) : IO Nat := do
+  let i ← pos.get
+  if i + 32 > data.size then badFrame
+  pos.set (i + 32)
+  let mut n := 0
+  for j in [:32] do
+    n := n * 256 + data[i + j]!.toNat
+  return n
+
+def putStr (out : ByteArray) (s : String) : ByteArray :=
+  let b := s.toUTF8
+  putVar out b.size ++ b
+
+def getStr (data : ByteArray) (pos : IO.Ref Nat) : IO String := do
+  let len ← getVar data pos
+  let i ← pos.get
+  if len > 256 || i + len > data.size then badFrame
+  pos.set (i + len)
+  let some text := String.fromUTF8? (data.extract i (i + len)) | badFrame
+  return text
+
+def encodeBlocks (out : ByteArray) (blocks : Array (Nat × List (Nat × Nat))) : ByteArray := Id.run do
+  let mut table : Array Nat := #[]
+  let mut index : Std.HashMap Nat Nat := ∅
+  let add := fun (c : Nat) (t : Array Nat) (idx : Std.HashMap Nat Nat) =>
+    match idx[c]? with
+    | some i => (i, t, idx)
+    | none => (t.size, t.push c, idx.insert c t.size)
+  let mut encoded : Array (Nat × Array (Nat × Nat)) := Array.emptyWithCapacity blocks.size
+  for (h, rows) in blocks do
+    let (hi, t1, i1) := add h table index
+    table := t1; index := i1
+    let mut rs := Array.emptyWithCapacity rows.length
+    for (l, r) in rows do
+      let (li, t2, i2) := add l table index
+      let (ri, t3, i3) := add r t2 i2
+      table := t3; index := i3
+      rs := rs.push (li, ri)
+    encoded := encoded.push (hi, rs)
+  let mut buf := putVar out table.size
+  for c in table do buf := putCid buf c
+  buf := putVar buf encoded.size
+  for (hi, rs) in encoded do
+    buf := putVar (putVar buf hi) rs.size
+    for (li, ri) in rs do
+      buf := putVar (putVar buf li) ri
+  return buf
+
+def decodeBlocks (data : ByteArray) (pos : IO.Ref Nat) : IO (Array (Nat × List (Nat × Nat))) := do
+  let tableCount ← getVar data pos
+  if tableCount > 65536 then badFrame
+  let mut table := Array.emptyWithCapacity tableCount
+  for _ in [:tableCount] do table := table.push (← getCid data pos)
+  let count ← getVar data pos
+  if count > 65536 then badFrame
+  let mut out := Array.emptyWithCapacity count
+  let mut totalEdges := 0
+  for _ in [:count] do
+    let some h := table[← getVar data pos]? | badFrame
+    let n ← getVar data pos
+    totalEdges := totalEdges + n
+    if totalEdges > 131072 then badFrame
+    let mut rows := []
+    for _ in [:n] do
+      let some l := table[← getVar data pos]? | badFrame
+      let some r := table[← getVar data pos]? | badFrame
+      rows := (l, r) :: rows
+    out := out.push (h, rows.reverse)
+  return out
+
 end Wire
 
 /-- Load the library in a local build view. Use copyFrom on the published
@@ -1008,18 +1086,34 @@ def Group.prepare (g : Group) (snapshot id result types values : Nat) : IO Nat :
 
 /-- For two locally accessible stores. Each missing block is checked before
     insertion. A network provider must separately authenticate possession. -/
-private partial def copyRows (s source : Store) (h : Nat) : IO Nat := do
-  try
-    discard <| s.range h 0 0
-    return h
-  catch e =>
-    unless (match e with | .noFileOrDirectory .. => true | _ => false) || e.toString.startsWith "unknown node " do throw e
-  let rows ← source.getRows h
-  unless (← s.addressRows rows) == h do invalid "unverified source rows"
-  for (v,k) in rows do
-    discard (s.copyRows source v)
-    discard (s.copyRows source k)
-  s.putRows rows
+private def copyRows (s source : Store) (root : Nat) : IO Nat := do
+  let mut copied : Std.HashSet Nat := ∅
+  let mut stack : List (Nat × Option (List (Nat × Nat))) := [(root, none)]
+  while let (h, ready) :: rest := stack do
+    stack := rest
+    if copied.contains h then continue
+    match ready with
+    | none =>
+      let existsLocally ← try
+          discard <| s.range h 0 0
+          pure true
+        catch e =>
+          if (match e with | .noFileOrDirectory .. => true | _ => false) ||
+              e.toString.startsWith "unknown node " then pure false
+          else throw e
+      if existsLocally then
+        copied := copied.insert h
+      else
+        let rows ← source.getRows h
+        unless (← s.addressRows rows) == h do invalid "unverified source rows"
+        stack := (h, some rows) :: stack
+        for (v, k) in rows.reverse do
+          if !copied.contains k then stack := (k, none) :: stack
+          if !copied.contains v then stack := (v, none) :: stack
+    | some rows =>
+      discard (s.putRows rows)
+      copied := copied.insert h
+  return root
 
 def copyFrom (s source : Store) (h : Nat) : IO Nat := do
   source.checkTransfer h
@@ -1466,104 +1560,462 @@ def resetPassword (d : Directory) (actor username password : String) : IO Unit :
 
 end Directory
 
-/-- Native peer calls use the same bounded, address-free graph packet as a
-    fresh WebSocket stream. Only the source can install a continuation. -/
+/-- Native peer calls use either a single closed graph packet (1-RTT fast path)
+    or `0x00`-prefixed incremental/chunked frontier transfer packets over the same
+    authenticated endpoint. Only the source can install a continuation. -/
 def graphMedia := "application/vnd.graphlang"
 
-private def portKey (s : Store) (domain path : String) (slot : Nat) : IO Nat := do
-  s.named [("graph.port",slot),("domain",← s.symbol domain.toLower),("path",← s.symbol path)]
+private def portKey (s : Store) (domain path : String) (role : Nat) : IO Nat := do
+  s.named [("graph.port",role),("domain",← s.symbol domain.toLower),("path",← s.symbol path)]
 
-private def portEdit (store : Store) (lib port : Nat) (op : String) (actor : Nat) : IO Unit := do
-  discard <| store.editScope lib fun s scope => do
-    let program ← Wasm.resolve s.access s.put lib "transport"
-    let args ← s.named [("scope",scope),("actor",actor),("port",port)]
-    let some edit ← s.query? program op args | invalid "unavailable role"
-    if edit == (← s.put fZero) then invalid "unavailable role"
-    return (edit,← s.put fZero)
+private structure UploadSession where
+  owner : String × String × String × String × Nat -- (domain, path, user, client, role)
+  store : Store
+  uploaded : Std.HashSet Nat
+  baseAllowed : Option (Std.HashSet Nat) := none
+  branch : Nat
+  expires : Nat
+  nodes : Nat := 0
+  edges : Nat := 0
 
-/-- Install a trusted handler for a group role and one host-owned head.
+private structure DownloadSession where
+  owner : String × String × String × String -- (domain, path, user, client)
+  store : Store
+  allowed : Std.HashSet Nat
+  expires : Nat
+
+private structure PortRuntime where
+  linearActive : Std.HashSet Nat := ∅
+  uploads : Std.HashMap String UploadSession := ∅
+  downloads : Std.HashMap String DownloadSession := ∅
+  deriving Inhabited
+
+private initialize portRuntime : Std.Mutex PortRuntime ← Std.Mutex.new {}
+
+private def hasNode (s : Store) (h : Nat) : IO Bool := do
+  try
+    discard (← s.range h 0 1)
+    return true
+  catch _ => return false
+
+/-- Collect the transferable closure of `root` on `s` without descending into
+    any `modality.private` / `modality.session` subtrees. Used to validate
+    external CID references during delta uploads with zero oracle leak. -/
+private def transferableClosure (s : Store) (root : Nat) : IO (Std.HashSet Nat) := do
+  let (_, key, operation, _, one) := modalityKeys
+  let scopes := (← s.modalityHead).toList ++ s.restrictions
+  let forbidden ← if scopes.isEmpty then pure (∅ : Std.HashSet Nat) else do
+    match ← Wasm.forbiddenSet s.access key operation one (Wasm.encodingAtom (← letters 8)) scopes with
+    | some f => pure f
+    | none => return ∅
+  let permits := fun mode => do
+    let counts ← s.access.fibre mode operation
+    return counts.isEmpty || counts.contains one
+  let mut allowed : Std.HashSet Nat := ∅
+  let mut blocked : Std.HashSet Nat := forbidden
+  let mut stack : List Nat := [root]
+  while let h :: rest := stack do
+    stack := rest
+    if allowed.contains h || blocked.contains h then continue
+    let rows ← s.getRows h
+    let mut ok := true
+    for (v, k) in rows do
+      if k == key then
+        unless ← permits v do
+          ok := false
+          break
+    if !ok then
+      blocked := blocked.insert h
+      continue
+    allowed := allowed.insert h
+    for (l, r) in rows do
+      if !allowed.contains l && !blocked.contains l then stack := l :: stack
+      if !allowed.contains r && !blocked.contains r then stack := r :: stack
+  return allowed
+
+/-- Resolve an authenticated directory `{user, client}` against the live group
+    snapshot in `scope` (`graphlang.rewrites` state). Works for both role-level
+    mounts `roles.role({group, name})` (serving all members holding that role)
+    and pinned single-device slots `roles.term({group, name, author})`. -/
+private def resolvePortRole (s : Store) (lib scope role branch pathSym : Nat)
+    (member : Nat) : IO (Option (Nat × Nat × Nat × Bool)) := do
+  let get := Wasm.resolve s.access s.put
+  let [group] ← s.access.fibre role (← s.symbol "group") | return none
+  let [name] ← s.access.fibre role (← s.symbol "name") | return none
+  let pinnedAuthors ← s.access.fibre role (← s.symbol "author")
+  let grpMod ← get lib "group"
+  let roles ← get grpMod "roles"
+  let readCmd ← get (← get (← get (← get grpMod "replica") "sdk") "actions") "read"
+  let empty ← s.put fZero
+  let snapRef ← IO.mkRef (none : Option Nat)
+  discard <| Wasm.groupStep s.access s.put readCmd group scope empty empty
+    (fun edit => do
+      let r ← get edit "receipt"
+      snapRef.set (some r)
+      return false)
+    (fun _ => pure false)
+    (fun _ _ _ => pure none)
+  let some snapshot ← snapRef.get | return none
+  let root ← get snapshot "root"
+  let keys ← get root "keys"
+  let mut candidates : List Nat := []
+  for (m, author) in ← s.getRows keys do
+    if m == member then
+      if pinnedAuthors.isEmpty || pinnedAuthors.contains author then
+        candidates := author :: candidates
+  let modScope ← get lib "modality"
+  let linearMode ← get modScope "linear"
+  for author in candidates do
+    let some slot ← s.query? roles "term" (← s.named [("group", group), ("name", name), ("author", author)])
+      | continue
+    let some binding ← s.query? roles "resolve" (← s.named [("slot", slot), ("snapshot", snapshot)])
+      | continue
+    if binding == empty then continue
+    if (← s.access.fibre binding (← s.symbol "member")) != [member] then continue
+    if (← s.access.fibre binding (← s.symbol "resource")) != [branch] then continue
+    let threadRows ← s.access.fibre binding (← s.symbol "thread")
+    if !threadRows.isEmpty && threadRows != [pathSym] then continue
+    let isLinear := (← s.access.fibre binding (← s.symbol "modality")) == [linearMode]
+    let some grant ← s.query? roles "grant" (← s.named [("group", group), ("name", name), ("resource", branch)])
+      | continue
+    return some (author, slot, grant, isLinear)
+  return none
+
+/-- Install a trusted handler for a group role (`roles.role({group, name})` or
+    single-device `roles.term({group, name, author})`) and one host-owned head.
     Run on the durable store. Replacing the handler requires the previous mount. -/
-def mountPort (s : Store) (lib : Nat) (domain path : String) (slot branch handler : Nat)
+def mountPort (s : Store) (_lib : Nat) (domain path : String) (role branch handler : Nat)
     (prior : Option Nat := none) : IO Nat := do
-  let key ← s.portKey domain path slot
-  let port ← s.named [("slot",slot),("branch",branch),("handler",handler)]
+  let key ← s.portKey domain path role
+  let port ← s.named [("role",role),("branch",branch),("handler",handler)]
   unless (← s.head key) == prior do invalid "port changed"
-  if prior.isNone then s.portEdit lib port "offer" (← s.put fZero)
   unless ← s.compareExchange key prior port do invalid "port changed"
   return port
 
-/-- Authenticate before accepting the packet. Lease operations use the same
-    rewrite journal as the group. Neither the branch nor the code is taken
-    from the incoming graph. -/
+/-- Execute a mounted role continuation once auth, role, and input graph are ready.
+    The handler receives `{current, version, expected, input, member, author, role, grant}`
+    and decides on-graph whether to serve a read, merge, reject stale `expected`, or publish.
+    The host enforces role authorization, linear exclusivity, `persistable next`,
+    `transferable reply`, and atomic multi-head CAS at publication time. -/
+private def executePort (store s : Store) (lib directoryBranch revision : Nat)
+    (domain path user client : String) (role reqExpected reqInput : Nat)
+    (notify : Nat → IO Unit) : IO (Nat × ByteArray) := do
+  let denied := (403, ByteArray.empty)
+  let stale := (409, ByteArray.empty)
+  let get := Wasm.resolve s.access s.put
+  let key ← s.portKey domain path role
+  let some port ← store.head key | return denied
+  let branch ← get port "branch"
+  let handler ← get port "handler"
+  let journal ← s.symbol "graphlang.rewrites"
+  let some tip ← store.head journal | return denied
+  let some scope ← s.query? lib "state" tip | return denied
+  let member ← s.named [("user", ← s.symbol user), ("client", ← s.symbol client)]
+  let pathSym ← s.symbol path
+  let some (author, slot, grant, isLinear) ← resolvePortRole s lib scope role branch pathSym member
+    | return denied
+  if isLinear then
+    let claimed ← portRuntime.atomically do
+      let rt ← MonadState.get
+      if rt.linearActive.contains slot then return false
+      set { rt with linearActive := rt.linearActive.insert slot }
+      return true
+    unless claimed do return stale
+  try
+    let currentOpt ← store.head branch
+    let version ← s.symbol (currentOpt.map cid |>.getD "new")
+    let empty ← s.put fZero
+    let args ← s.named [
+      ("current", currentOpt.getD empty),
+      ("version", version),
+      ("expected", reqExpected),
+      ("input", reqInput),
+      ("member", member),
+      ("author", author),
+      ("role", role),
+      ("grant", grant)]
+    let answerOpt ← try
+        s.query? (← s.putRows [(handler, ← s.symbol "run")]) "run" args
+      catch _ => pure none
+    let some answer := answerOpt
+      | return if reqExpected != version then stale else denied
+    let statusCode ← match ← s.access.fibre answer (← s.symbol "status") with
+      | [] => pure 200
+      | [st] =>
+        let some code := (← s.readSymbol st).toNat? | return denied
+        unless 200 ≤ code && code ≤ 599 do return denied
+        pure code
+      | _ => return denied
+    let replyOpt ← match ← s.access.fibre answer (← s.symbol "reply") with
+      | [] => pure none
+      | [r] => pure (some r)
+      | _ => return denied
+    let next ← s.access.fibre answer (← s.symbol "next")
+    let guards := [(directoryBranch, some revision), (key, some port), (journal, some tip)]
+    -- Encode reply (or open a Merkle frontier download session if > 1 MiB / 65,536 nodes).
+    let mut downloadId : Option String := none
+    let data ← match replyOpt with
+      | none => pure ByteArray.empty
+      | some reply =>
+        unless ← s.transferable reply do return denied
+        try
+          let (_, bytes, _) ← Wire.encodeGraph s reply {}
+          pure bytes
+        catch _ =>
+          -- Large reply: pin transferable snapshot for incremental Merkle frontier pull.
+          let dlId := hex (← IO.getRandomBytes 16)
+          let now ← IO.monoMsNow
+          let ok ← portRuntime.atomically do
+            let rt ← MonadState.get
+            let live := rt.downloads.filter fun _ d => d.expires > now
+            if live.size ≥ 64 then return false
+            let sess : DownloadSession := {
+              owner := (domain, path, user, client),
+              store := s,
+              allowed := (∅ : Std.HashSet Nat).insert reply,
+              expires := now + 300000 }
+            set { rt with downloads := live.insert dlId sess }
+            return true
+          unless ok do return (503, ByteArray.empty)
+          downloadId := some dlId
+          let out := ByteArray.mk #[0, 3]
+          pure (Wire.putCid (Wire.putStr out dlId) reply)
+    let releaseDl := do
+      if let some dlId := downloadId then
+        portRuntime.atomically do
+          modify fun rt => { rt with downloads := rt.downloads.erase dlId }
+    match next with
+    | [] =>
+      for (gKey, prior) in guards do
+        unless (← store.head gKey) == prior do
+          releaseDl
+          return stale
+    | [root] =>
+      unless statusCode == 200 do
+        releaseDl
+        return denied
+      unless ← s.persistable root do
+        releaseDl
+        return denied
+      discard (store.copyRows s root)
+      let publish ← store.publisher (← store.putRows [(root, branch)]) currentOpt guards
+      unless ← publish branch root do
+        releaseDl
+        return stale
+      notify branch
+    | _ =>
+      releaseDl
+      return denied
+    return (statusCode, data)
+  finally
+    if isLinear then
+      portRuntime.atomically do
+        modify fun rt => { rt with linearActive := rt.linearActive.erase slot }
+
+/-- Authenticate before accepting any packet (closed fast path or `0x00` incremental
+    frontier upload/download). Neither the branch nor the handler is ever taken
+    from the incoming packet. -/
 def servePacket (store : Store) (domain path token : String) (body : ByteArray)
     (notify : Nat → IO Unit := fun _ => pure ()) : IO (Nat × ByteArray) := do
-  let denied := (403,ByteArray.empty)
-  let stale := (409,ByteArray.empty)
+  let denied := (403, ByteArray.empty)
   let some id := Directory.decodeCredential? token | return denied
   if id.app.any (· != domain) then return denied
-  let (base,lib) ← store.withLibrary
+  let (base, lib) ← store.withLibrary
   let directory := base.directoryAuth lib
   let revision ← directory.root
   let site ← Wasm.resolve base.access base.put (← Wasm.resolve base.access base.put lib "directory") "site"
   let user ← base.symbol id.user
   let client ← base.symbol id.client
-  let auth ← base.named [("user",user),("client",client),("app",← base.symbol domain),
-    ("verifier",← base.symbol (← Directory.sha256Hex token))]
-  let some _ ← base.query? site "check" (← base.named [("scope",revision),("input",auth)]) | return denied
+  let auth ← base.named [("user", user), ("client", client), ("app", ← base.symbol domain),
+    ("verifier", ← base.symbol (← Directory.sha256Hex token))]
+  let some _ ← base.query? site "check" (← base.named [("scope", revision), ("input", auth)]) | return denied
+  let dirBranch ← base.symbol directory.branch
+  -- Dispatch `0x00`-prefixed incremental frontier packets vs closed 1-RTT `Wire.encodeGraph`.
+  if body.size ≥ 2 && body[0]! == 0 then
+    let op := body[1]!
+    let pos ← IO.mkRef 2
+    let now ← IO.monoMsNow
+    if op == 1 then
+      -- Push batch: 0x00 0x01, transferId, roleCid, blocks
+      let transferId ← Wire.getStr body pos
+      let roleCid ← Wire.getCid body pos
+      let blocks ← Wire.decodeBlocks body pos
+      unless (← pos.get) == body.size do return denied
+      let owner := (domain, path, id.user, id.client, roleCid)
+      let key ← base.portKey domain path roleCid
+      let some port ← store.head key | return denied
+      let branch ← Wasm.resolve base.access base.put port "branch"
+      let journal ← base.symbol "graphlang.rewrites"
+      let some tip ← store.head journal | return denied
+      let some scope ← base.query? lib "state" tip | return denied
+      let member ← base.named [("user", user), ("client", client)]
+      let some _ ← resolvePortRole base lib scope roleCid branch (← base.symbol path) member | return denied
+      let existing ← portRuntime.atomically do
+        let rt ← MonadState.get
+        let live := rt.uploads.filter fun _ u => u.expires > now
+        match live[transferId]? with
+        | some u =>
+          unless u.owner == owner do return Except.error 403
+          set { rt with uploads := live }
+          return Except.ok (some u)
+        | none =>
+          if live.size ≥ 64 then return Except.error 503
+          set { rt with uploads := live }
+          return Except.ok none
+      let mut sess ← match existing with
+        | .error code => return (code, ByteArray.empty)
+        | .ok (some u) => pure u
+        | .ok none =>
+          pure { owner, store := ← base.scratch, uploaded := ∅, branch, expires := now + 300000 }
+      -- Verify every external child reference belongs either to this upload
+      -- or to the port's transferable `current` head (zero oracle leak).
+      let mut missing : Array Nat := #[]
+      let mut missingSet : Std.HashSet Nat := ∅
+      let mut seenBatch : Std.HashSet Nat := sess.uploaded
+      let mut baseAllowed := sess.baseAllowed
+      for (expectedH, rows) in blocks do
+        for (l, r) in rows do
+          for c in [l, r] do
+            if seenBatch.contains c then continue
+            let allowed ← match baseAllowed with
+              | some set => pure set
+              | none =>
+                let set ← match ← store.head sess.branch with
+                  | some cur => transferableClosure base cur
+                  | none => pure ∅
+                baseAllowed := some set
+                pure set
+            unless allowed.contains c do
+              unless missingSet.contains c do
+                missingSet := missingSet.insert c
+                missing := missing.push c
+        seenBatch := seenBatch.insert expectedH
+      unless missing.isEmpty do
+        portRuntime.atomically do
+          modify fun rt => { rt with uploads := rt.uploads.insert transferId { sess with baseAllowed, expires := now + 300000 } }
+        let mut out := Wire.putVar (ByteArray.mk #[0, 6]) missing.size
+        for c in missing do out := Wire.putCid out c
+        return (200, out)
+      let mut uploaded := sess.uploaded
+      let mut nodes := sess.nodes
+      let mut edges := sess.edges
+      for (expectedH, rows) in blocks do
+        nodes := nodes + 1
+        edges := edges + rows.length
+        if nodes > 500000 || edges > 2000000 then return (413, ByteArray.empty)
+        let actual ← sess.store.putRows rows
+        unless actual == expectedH do return denied
+        uploaded := uploaded.insert actual
+      let updatedSess := { sess with uploaded, baseAllowed, nodes, edges, expires := now + 300000 }
+      portRuntime.atomically do
+        modify fun rt => { rt with uploads := rt.uploads.insert transferId updatedSess }
+      return (200, Wire.putStr (ByteArray.mk #[0, 1]) transferId)
+    else if op == 2 then
+      -- Push commit/invoke: 0x00 0x02, transferId, rootCid, roleCid, expectedStr
+      let transferId ← Wire.getStr body pos
+      let rootCid ← Wire.getCid body pos
+      let roleCid ← Wire.getCid body pos
+      let expectedStr ← Wire.getStr body pos
+      unless (← pos.get) == body.size do return denied
+      let owner := (domain, path, id.user, id.client, roleCid)
+      let taken ← portRuntime.atomically do
+        let rt ← MonadState.get
+        match rt.uploads[transferId]? with
+        | some u =>
+          unless u.owner == owner && u.expires > now do return none
+          set { rt with uploads := rt.uploads.erase transferId }
+          return some u
+        | none => return none
+      let some sess := taken | return denied
+      let okRoot ← if sess.uploaded.contains rootCid then pure true else do
+        let allowed ← match sess.baseAllowed with
+          | some set => pure set
+          | none =>
+            match ← store.head sess.branch with
+            | some cur => transferableClosure base cur
+            | none => pure ∅
+        pure (allowed.contains rootCid)
+      unless okRoot do return denied
+      let reqExpected ← sess.store.symbol expectedStr
+      return ← executePort store sess.store lib dirBranch revision domain path id.user id.client
+        roleCid reqExpected rootCid notify
+    else if op == 4 then
+      -- Pull batch: 0x00 0x04, downloadId, wantCount, wantCids...
+      let dlId ← Wire.getStr body pos
+      let wantCount ← Wire.getVar body pos
+      if wantCount > 4096 then return denied
+      let mut wants := Array.emptyWithCapacity wantCount
+      for _ in [:wantCount] do wants := wants.push (← Wire.getCid body pos)
+      unless (← pos.get) == body.size do return denied
+      let owner := (domain, path, id.user, id.client)
+      let dlOpt ← portRuntime.atomically do
+        let rt ← MonadState.get
+        let live := rt.downloads.filter fun _ d => d.expires > now
+        set { rt with downloads := live }
+        match live[dlId]? with
+        | some d =>
+          unless d.owner == owner do return none
+          return some d
+        | none => return none
+      let some dl := dlOpt | return denied
+      let mut allowed := dl.allowed
+      let mut packed : Array (Nat × List (Nat × Nat)) := #[]
+      let mut batchCids : Std.HashSet Nat := ∅
+      let mut batchEdges := 0
+      let mut approxBytes := 16
+      for h in wants do
+        unless allowed.contains h do return denied
+        let rows ← dl.store.getRows h
+        let mut newCids := if batchCids.contains h then 0 else 1
+        let mut nextCids := batchCids.insert h
+        for (l, r) in rows do
+          if !nextCids.contains l then
+            newCids := newCids + 1
+            nextCids := nextCids.insert l
+          if !nextCids.contains r then
+            newCids := newCids + 1
+            nextCids := nextCids.insert r
+        let est := 8 + 32 * newCids + 6 * rows.length
+        if !packed.isEmpty && (approxBytes + est > Wire.batchByteLimit ||
+            batchEdges + rows.length > 65536 || nextCids.size > 32768) then break
+        packed := packed.push (h, rows)
+        batchCids := nextCids
+        batchEdges := batchEdges + rows.length
+        approxBytes := approxBytes + est
+        for (l, r) in rows do
+          allowed := (allowed.insert l).insert r
+      portRuntime.atomically do
+        modify fun rt =>
+          if let some cur := rt.downloads[dlId]? then
+            { rt with downloads := rt.downloads.insert dlId { cur with allowed, expires := now + 300000 } }
+          else rt
+      return (200, Wire.encodeBlocks (ByteArray.mk #[0, 4]) packed)
+    else if op == 5 then
+      -- Pull close: 0x00 0x05, downloadId
+      let dlId ← Wire.getStr body pos
+      unless (← pos.get) == body.size do return denied
+      let owner := (domain, path, id.user, id.client)
+      portRuntime.atomically do
+        let rt ← MonadState.get
+        if let some d := rt.downloads[dlId]? then
+          if d.owner == owner then
+            set { rt with downloads := rt.downloads.erase dlId }
+      return (200, ByteArray.empty)
+    else return denied
+  -- Fast path: single closed `Wire.encodeGraph` packet.
   let packet ← Wire.receiveGraph base none body
   let s := packet.store
   let get := Wasm.resolve s.access s.put
-  let key ← s.portKey domain path (← get packet.root "slot")
-  let some port ← store.head key | return denied
-  let branch ← get port "branch"
-  let actor ← store.named [("user",← store.symbol id.user),("client",← store.symbol id.client),
-    ("session",← store.symbol (hex (← IO.getRandomBytes 32)))]
-  store.portEdit lib port "assume" actor
-  try
-    let expected ← store.head branch
-    let version ← s.symbol (expected.map cid |>.getD "new")
-    unless (← get packet.root "expected") == version do return stale
-    let journal ← s.symbol "graphlang.rewrites"
-    let some tip ← store.head journal | return denied
-    let some scope ← s.query? lib "state" tip | return denied
-    let args ← s.named [("scope",scope),("actor",actor),("term",← s.symbol path),("port",port),
-      ("current",expected.getD (← s.put fZero)),("version",version),("request",packet.root)]
-    let some answer ← s.query? (← get lib "transport") "run" args | return denied
-    let reply ← get answer "reply"
-    let (_,data,_) ← Wire.encodeGraph s reply {}
-    let next ← s.access.fibre answer (← s.symbol "next")
-    let guards := [(← s.symbol directory.branch,some revision),(key,some port),(journal,some tip)]
-    match next with
-    | [] =>
-      for (key,prior) in (branch,expected)::guards do
-        unless (← store.head key) == prior do return stale
-    | [root] =>
-      unless ← s.persistable root do return denied
-      discard (store.copyRows s root)
-      let publish ← store.publisher (← store.putRows [(root,branch)]) expected guards
-      unless ← publish branch root do return stale
-      notify branch
+  let role ← match ← s.access.fibre packet.root (← s.symbol "role") with
+    | [r] => pure r
+    | [] => get packet.root "slot"
     | _ => return denied
-    return (200,data)
-  finally
-    store.portEdit lib port "close" actor
+  let reqExpected ← get packet.root "expected"
+  let reqInput ← get packet.root "input"
+  executePort store s lib dirBranch revision domain path id.user id.client
+    role reqExpected reqInput notify
 
-/-- Submit a closed graph to a mounted role over HTTP. The native HTTPS
-    adapter reads the bearer header from stdin, never from process arguments. -/
-def submit (s : Store) (url token : String) (slot : Nat) (expected : Option Nat) (input : Nat) : IO Nat := do
-  let loopback := (url.splitOn "/").take 3
-  let localHTTP := match loopback with
-    | ["http:","",authority] => match authority.splitOn ":" with
-      | ["127.0.0.1",port] => port.toNat?.isSome && port.all Char.isDigit
-      | ["127.0.0.1"] => true
-      | _ => false
-    | _ => false
-  unless localHTTP || url.startsWith "https://" do invalid "use HTTPS or IPv4 loopback"
-  unless (Directory.decodeCredential? token).isSome && token.all (fun c => c.isAlphanum || c == '.') do
-    invalid "invalid credential"
-  let view ← s.scratch
-  let request ← view.named [("slot",slot),("expected",← view.symbol (expected.map cid |>.getD "new")),("input",input)]
-  let (_,data,_) ← Wire.encodeGraph view request {}
+private def postGraphPacket (url token : String) (localHTTP : Bool) (data : ByteArray) : IO ByteArray := do
   IO.FS.withTempDir fun dir => do
     let file := dir / "request"
     let reply := dir / "reply"
@@ -1575,7 +2027,229 @@ def submit (s : Store) (url token : String) (slot : Nat) (expected : Option Nat)
       "--url",url]} (some ("Authorization: Bearer " ++ token ++ "\n"))
     unless result.exitCode == 0 do throw (IO.userError s!"graph transport failed ({result.exitCode})")
     unless result.stdout == "200" do throw (IO.userError s!"graph submission HTTP {result.stdout}")
-    let answer ← Wire.receiveGraph s none (← IO.FS.readBinFile reply)
+    IO.FS.readBinFile reply
+
+/-- Collect all CIDs reachable from `root` in local store `s`. -/
+private def collectReachable (s : Store) (root : Nat) : IO (Std.HashSet Nat) := do
+  let mut seen : Std.HashSet Nat := ∅
+  let mut stack : List Nat := [root]
+  while let h :: rest := stack do
+    stack := rest
+    if seen.contains h then continue
+    if !(← hasNode s h) then continue
+    seen := seen.insert h
+    for (l, r) in ← s.getRows h do
+      if !seen.contains l then stack := l :: stack
+      if !seen.contains r then stack := r :: stack
+  return seen
+
+/-- Collect postorder `(cid, rows)` blocks for `roots`, skipping anything in `skip`. -/
+private def collectDeltaBlocks (s : Store) (roots : List Nat) (skip : Std.HashSet Nat) :
+    IO (Array (Nat × List (Nat × Nat)) × Std.HashSet Nat) := do
+  let mut done := skip
+  let mut blocks : Array (Nat × List (Nat × Nat)) := #[]
+  let mut stack : List (Option (List (Nat × Nat)) × Nat) := roots.map (none, ·)
+  while let (ready, h) :: rest := stack do
+    stack := rest
+    if done.contains h then continue
+    match ready with
+    | some rows =>
+      done := done.insert h
+      blocks := blocks.push (h, rows)
+    | none =>
+      let rows ← s.getRows h
+      stack := (some rows, h) :: stack
+      for (l, r) in rows do
+        if !done.contains r then stack := (none, r) :: stack
+        if !done.contains l then stack := (none, l) :: stack
+  return (blocks, done)
+
+/-- Pull a large or incremental reply via Merkle frontier batches (`0x00 0x04`),
+    skipping any subtrees already present locally and verifying every SHA-256 hash
+    bottom-up before returning `rootCid`. -/
+private def pullFrontier (s : Store) (url token : String) (localHTTP : Bool)
+    (dlId : String) (rootCid : Nat) : IO Nat := do
+  let closeDl := do
+    try
+      discard (postGraphPacket url token localHTTP (Wire.putStr (ByteArray.mk #[0, 5]) dlId))
+    catch _ => pure ()
+  try
+    if ← hasNode s rootCid then return rootCid
+    let mut pending : Std.HashMap Nat (List (Nat × Nat)) := ∅
+    let mut haveLocal : Std.HashSet Nat := ∅
+    let mut queued : Std.HashSet Nat := (∅ : Std.HashSet Nat).insert rootCid
+    let mut frontier : Array Nat := #[rootCid]
+    while !frontier.isEmpty do
+      let mut want : Array Nat := #[]
+      let mut remaining : Array Nat := #[]
+      for h in frontier do
+        if pending.contains h || haveLocal.contains h then continue
+        if ← hasNode s h then
+          haveLocal := haveLocal.insert h
+          continue
+        if want.size < 512 then want := want.push h
+        else remaining := remaining.push h
+      if want.isEmpty then
+        frontier := remaining
+        continue
+      let mut req := Wire.putVar (Wire.putStr (ByteArray.mk #[0, 4]) dlId) want.size
+      for h in want do req := Wire.putCid req h
+      let resp ← postGraphPacket url token localHTTP req
+      let pos ← IO.mkRef 0
+      unless resp.size ≥ 2 && resp[0]! == 0 && resp[1]! == 4 do invalid "invalid pull response"
+      pos.set 2
+      let blocks ← Wire.decodeBlocks resp pos
+      unless (← pos.get) == resp.size do invalid "trailing pull bytes"
+      let mut got : Std.HashSet Nat := ∅
+      for (h, rows) in blocks do
+        pending := pending.insert h rows
+        got := got.insert h
+        for (l, r) in rows do
+          for c in [l, r] do
+            if !queued.contains c && !pending.contains c && !haveLocal.contains c then
+              if ← hasNode s c then
+                haveLocal := haveLocal.insert c
+              else
+                queued := queued.insert c
+                remaining := remaining.push c
+      for h in want do
+        unless got.contains h do remaining := remaining.push h
+      if blocks.isEmpty && !want.isEmpty then invalid "stalled frontier pull"
+      frontier := remaining
+    -- Persist downloaded blocks bottom-up, verifying every SHA-256 CID.
+    let mut persisted : Std.HashSet Nat := haveLocal
+    let mut stack : List (Bool × Nat) := [(false, rootCid)]
+    while let (expanded, h) :: rest := stack do
+      stack := rest
+      if persisted.contains h then continue
+      let some rows := pending[h]? | do
+        persisted := persisted.insert h
+        continue
+      if expanded then
+        let actual ← s.putRows rows
+        unless actual == h do invalid "corrupt pulled block"
+        persisted := persisted.insert h
+      else
+        stack := (true, h) :: stack
+        for (l, r) in rows do
+          if pending.contains r && !persisted.contains r then stack := (false, r) :: stack
+          if pending.contains l && !persisted.contains l then stack := (false, l) :: stack
+    return rootCid
+  finally
+    closeDl
+
+/-- Submit a graph to a mounted role over HTTP. Automatically uses a single
+    1-RTT closed packet for small inputs, delta/chunked uploads when `known`
+    is supplied or `input` exceeds `wireLimit`, and Merkle frontier pulls when
+    the server's reply exceeds `wireLimit`. -/
+def submit (s : Store) (url token : String) (role : Nat) (expected : Option Nat) (input : Nat)
+    (known : Option Nat := expected) : IO Nat := do
+  let loopback := (url.splitOn "/").take 3
+  let localHTTP := match loopback with
+    | ["http:","",authority] => match authority.splitOn ":" with
+      | ["127.0.0.1",port] => port.toNat?.isSome && port.all Char.isDigit
+      | ["127.0.0.1"] => true
+      | _ => false
+    | _ => false
+  unless localHTTP || url.startsWith "https://" do invalid "use HTTPS or IPv4 loopback"
+  unless (Directory.decodeCredential? token).isSome && token.all (fun c => c.isAlphanum || c == '.') do
+    invalid "invalid credential"
+  let view ← s.scratch
+  view.checkTransfer input
+  let expectedStr := expected.map cid |>.getD "new"
+  -- Try fast 1-RTT closed packet when `known` is none (or small input fits easily).
+  let fastData? : Option ByteArray ← if known.isSome then pure none else do
+    try
+      let request ← view.named [("role", role), ("expected", ← view.symbol expectedStr), ("input", input)]
+      let (_, data, _) ← Wire.encodeGraph view request {}
+      pure (some data)
+    catch _ => pure none
+  let resp ← match fastData? with
+    | some data => postGraphPacket url token localHTTP data
+    | none =>
+      -- Incremental delta / chunked upload path.
+      let transferId := hex (← IO.getRandomBytes 16)
+      let skip : Std.HashSet Nat ← match known with
+        | some k => do pure ((← collectReachable view k).erase input)
+        | none => pure ∅
+      let (initialBlocks, _) ← collectDeltaBlocks view [input] skip
+      let sendBatch := fun (batch : Array (Nat × List (Nat × Nat))) => do
+        let header := Wire.putCid (Wire.putStr (ByteArray.mk #[0, 1]) transferId) role
+        postGraphPacket url token localHTTP (Wire.encodeBlocks header batch)
+      let mut queue : List (Array (Nat × List (Nat × Nat))) := []
+      let packBatches := fun (blocks : Array (Nat × List (Nat × Nat))) => Id.run do
+        let mut batches : List (Array (Nat × List (Nat × Nat))) := []
+        let mut cur : Array (Nat × List (Nat × Nat)) := #[]
+        let mut batchCids : Std.HashSet Nat := ∅
+        let mut batchEdges := 0
+        let mut est := 80
+        for (h, rows) in blocks do
+          let mut newCids := if batchCids.contains h then 0 else 1
+          let mut nextCids := batchCids.insert h
+          for (l, r) in rows do
+            if !nextCids.contains l then
+              newCids := newCids + 1
+              nextCids := nextCids.insert l
+            if !nextCids.contains r then
+              newCids := newCids + 1
+              nextCids := nextCids.insert r
+          let sz := 8 + 32 * newCids + 6 * rows.length
+          if !cur.isEmpty && (est + sz > Wire.batchByteLimit ||
+              batchEdges + rows.length > 65536 || nextCids.size > 32768) then
+            batches := cur :: batches
+            cur := #[]
+            batchCids := ∅
+            batchEdges := 0
+            est := 80
+            newCids := 1
+            nextCids := (∅ : Std.HashSet Nat).insert h
+            for (l, r) in rows do
+              if !nextCids.contains l then
+                newCids := newCids + 1
+                nextCids := nextCids.insert l
+              if !nextCids.contains r then
+                newCids := newCids + 1
+                nextCids := nextCids.insert r
+            est := 80 + 8 + 32 * newCids + 6 * rows.length
+          else
+            est := est + sz
+          cur := cur.push (h, rows)
+          batchCids := nextCids
+          batchEdges := batchEdges + rows.length
+        if !cur.isEmpty then batches := cur :: batches
+        return batches.reverse
+      queue := packBatches initialBlocks
+      let mut uploaded : Std.HashSet Nat := ∅
+      if queue.isEmpty then
+        -- Even if `input` is already in `known`, initialize transfer session with 0 blocks.
+        discard (sendBatch #[])
+      else
+        while let batch :: rest := queue do
+          queue := rest
+          let r ← sendBatch batch
+          if r.size ≥ 2 && r[0]! == 0 && r[1]! == 6 then
+            -- Server doesn't have some skipped `known` CIDs; upload just those subtrees and retry batch.
+            let pos ← IO.mkRef 2
+            let mCount ← Wire.getVar r pos
+            let mut missing : List Nat := []
+            for _ in [:mCount] do missing := (← Wire.getCid r pos) :: missing
+            let (backfill, _) ← collectDeltaBlocks view missing.reverse uploaded
+            if backfill.isEmpty then invalid "stalled delta backfill"
+            queue := packBatches backfill ++ (batch :: queue)
+          else
+            for (h, _) in batch do uploaded := uploaded.insert h
+      -- Commit / invoke mounted handler on `input`.
+      let commitReq := Wire.putStr (Wire.putCid (Wire.putCid (Wire.putStr (ByteArray.mk #[0, 2]) transferId) input) role) expectedStr
+      postGraphPacket url token localHTTP commitReq
+  -- Handle either closed reply or `0x00 0x03` Merkle frontier pull descriptor.
+  if resp.size ≥ 2 && resp[0]! == 0 && resp[1]! == 3 then
+    let pos ← IO.mkRef 2
+    let dlId ← Wire.getStr resp pos
+    let rootCid ← Wire.getCid resp pos
+    unless (← pos.get) == resp.size do invalid "invalid pull descriptor"
+    pullFrontier s url token localHTTP dlId rootCid
+  else
+    let answer ← Wire.receiveGraph s none resp
     s.copyFrom answer.store answer.root
 
 def importKey (s : Store) (lib : Nat) (alias : String) (origin : Option String := none) : IO Nat := do

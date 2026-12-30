@@ -283,30 +283,38 @@ Mount `services.mailbox` at a term with an authenticated grant. Import the seale
 ### Native role submissions
 
 On the server's durable directory store, use `let lib ← s.ensureLibrary` and
-`let mount ← s.mountPort lib domain path slot branch handler`. The site's
-directory app is named by the host without its port. Assign the role to
-`{user, client}` using the directory user ID and credential client name as
-symbols. Use the branch as the template resource and the path as its thread.
-Pass `(some mount)` as the last argument to replace the handler.
+`let mount ← s.mountPort lib domain path role branch handler`, where `role` is
+`group.roles.role({group, name})` (serving all members holding that role in the
+group; a single-device `group.roles.term({group, name, author})` is also
+accepted). The site's directory app is named by the host without its port.
+Assign roles in the group state to `{user, client}` with `resource = branch` and
+optional `thread = path`. Adding or removing members in the group immediately
+grants or revokes access with no extra `mountPort` calls. Pass `(some mount)`
+to replace the handler.
 
-The copy needs the role term and a directory credential for that host.
+A copy needs the role term and a directory credential for that host.
 
 ```lean
-let reply ← copy.submit url credential.token slot (some expectedHead) input
+let reply ← copy.submit url credential.token role (some expectedHead) input
 ```
 
-Use `none` for an absent head. The client uses curl over HTTPS or IPv4
-loopback HTTP. Run `graphlang --http` on loopback, behind a TLS proxy for
-remote use. Each request and reply carries a closed binary graph of at most
-1 MiB, 65,536 nodes and 131,072 rows. There is no automatic pull or chunking.
+Use `none` for an absent head or read request. Small inputs use a single 1-RTT
+closed packet; large (>1 MiB) graphs or delta pushes (`known := some base`)
+automatically stream in 512 KiB content-addressed batches, and large replies
+automatically pull via verified Merkle frontier batches skipping subtrees
+already present in `copy`. The client uses `curl` over HTTPS or IPv4 loopback
+HTTP. Run `graphlang --http` on loopback, behind a TLS proxy for remote use.
 
-The host assumes the role for the request and releases it on completion.
-The mounted graph program receives `{current, expected, input, member, grant}`.
-`current` is the head value or the empty node. `expected` is a CID symbol
-or `new`. Return `{reply}` for a report or `{reply, next}` to publish.
-Publication checks the head, directory, mount and group journal atomically.
-HTTP 409 means a snapshot changed or the expected head was stale. HTTP 403
-includes denied requests and invalid packets. See `checkPort` in [the native tests](wasm/test.sh).
+The mounted graph program receives `{current, version, expected, input, member,
+author, role, grant}` and decides on-graph whether to serve a read, run a
+3-way merge (`mergeReport`), or enforce `expected == version` (e.g. via
+`stdlib.bind`). Return `{reply}` (optional `status`) for a read/report or
+`{reply, next}` to publish. The host enforces directory auth, live role
+membership, in-flight exclusivity for `modality.linear` roles, `persistable` on
+`next` (allowing server-owned `modality.private` scopes while blocking
+`modality.session`), `transferable` on `reply` and client `input`, and atomic
+CAS over the branch head, directory, mount and group journal. See `checkPort`
+in [the native tests](wasm/test.sh).
 
 ### Directory programs
 

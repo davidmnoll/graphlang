@@ -127,6 +127,52 @@ def checkDelegation (s : Store) (lib : Nat) (root : System.FilePath) : IO Unit :
   assert! (← resolve c) == empty
   IO.println "Passed native group role assignment and roster removal"
 
+def checkPortLarge (s copy copyB : Store) (url token : String) (roleNode branch persisted lib : Nat)
+    (host path : String) (casHandler readHandler bigMount : Nat) : IO Nat := do
+  -- Build a >131k-edge / >8 MiB frontier graph (exceeds single-packet Wire.encodeGraph limits).
+  let mut keys : Array Nat := #[]
+  let mut vals : Array Nat := #[]
+  for j in [:200] do
+    keys := keys.push (← copy.symbol s!"k-{j}")
+    vals := vals.push (← copy.symbol s!"v-{j}")
+  let mut bigRows : List (Nat × Nat) := []
+  for i in [:700] do
+    let mut itemRows : List (Nat × Nat) := []
+    for j in [:190] do
+      let v := vals[(i + j * 3) % vals.size]!
+      itemRows := (v, keys[j]!) :: itemRows
+    let item ← copy.putRows ((← copy.symbol s!"p-{i}", keys[190]!) :: itemRows)
+    bigRows := (item, ← copy.symbol s!"post-{i}") :: bigRows
+  let bigRoot ← copy.putRows bigRows
+  -- Confirm `bigRoot` truly exceeds single-packet `Wire.encodeGraph` (1 MiB / 131k edges).
+  let tooBigForOne ← try
+    discard (Store.Wire.encodeGraph copy bigRoot {})
+    pure false
+  catch _ => pure true
+  assert! tooBigForOne
+  -- 1. Chunked >1 MiB upload (`0x00 0x01`/`0x00 0x02`) + >1 MiB Merkle frontier reply (`0x00 0x03`/`0x04`/`0x05`).
+  assert! (← copy.submit url token roleNode (some persisted) bigRoot (known := none)) == bigRoot
+  assert! (← s.head branch) == some bigRoot
+  -- 2. Fresh copyB pulls the >1 MiB graph via readHandler (Merkle frontier pull).
+  let bigReadMount ← s.mountPort lib host path roleNode branch readHandler (some bigMount)
+  let pulled ← copyB.submit url token roleNode none (← copyB.put fZero)
+  assert! (← Wasm.resolve copyB.access copyB.put pulled "content") == bigRoot
+  -- 3. Edit 1 post out of 400 in copyB and delta-push with `known := some bigRoot`.
+  let editMount ← s.mountPort lib host path roleNode branch casHandler (some bigReadMount)
+  let post0Key ← copyB.symbol "post-0"
+  let editedPost ← copyB.named [("k-0", ← copyB.symbol "edited-single-post")]
+  let editedRows := (editedPost, post0Key) :: (← copyB.getRows bigRoot).filter (·.2 != post0Key)
+  let editedRoot ← copyB.putRows editedRows
+  assert! (← copyB.submit url token roleNode (some bigRoot) editedRoot (known := some bigRoot)) == editedRoot
+  assert! (← s.head branch) == some editedRoot
+  -- 4. Delta push whose `known` base is NOT on the server triggers `0x00 0x06` missing-CID backfill automatically!
+  let _ := editMount
+  let localOnlyBase ← copyB.named [("unseen", ← copyB.symbol "only-on-client-b")]
+  let withUnseen ← copyB.named [("base", localOnlyBase), ("extra", ← copyB.symbol "second-edit")]
+  assert! (← copyB.submit url token roleNode (some editedRoot) withUnseen (known := some localOnlyBase)) == withUnseen
+  assert! (← s.head branch) == some withUnseen
+  return withUnseen
+
 def checkPort (root : System.FilePath) : IO Unit := do
   let host := "127.0.0.1"
   let path := "/publish"
@@ -138,31 +184,52 @@ def checkPort (root : System.FilePath) : IO Unit := do
   let auth := s.directoryAuth lib
   let owner ← auth.register "alice" "alice scratch password"
   let other ← auth.register "bob" "bob scratch password"
+  let outsider ← auth.register "carol" "carol scratch password"
   auth.createApp owner host "Site"
   auth.grantApp owner host other
+  auth.grantApp owner host outsider
   let alice ← auth.addClient owner "copy" (some host)
   let bob ← auth.addClient other "copy" (some host)
+  let carol ← auth.addClient outsider "copy" (some host)
   let group ← s.symbol "editors"
   let name ← s.symbol "publish"
   let branch ← s.symbol "articles"
-  let member ← s.named [("user",← s.symbol owner),("client",← s.symbol "copy")]
+  let memberA ← s.named [("user",← s.symbol owner),("client",← s.symbol "copy")]
+  let memberB ← s.named [("user",← s.symbol other),("client",← s.symbol "copy")]
   let team ← s.deviceGroup lib group (some (root / "b.pem"))
-  let roles ← get (← get lib "group") "roles"
+  let (authorB, _) ← s.signatures lib (some (root / "c.pem"))
+  let grpMod ← get lib "group"
+  let roles ← get grpMod "roles"
   let run := fun scope name args => do
     let some value ← s.query? scope name (← s.named args) | throw (IO.userError "missing graph result")
     return value
-  let role := [("name",name),("author",team.author)]
-  let slot ← run roles "term" (("group",group)::role)
-  let key ← run roles "key" role
+  -- Mount ONCE per `(group, roleName)` (not per member/author!).
+  let roleNode ← run roles "role" [("group",group),("name",name)]
+  let keyA ← run roles "key" [("name",name),("author",team.author)]
+  let keyB ← run roles "key" [("name",name),("author",authorB)]
   let mode ← get (← get lib "modality") "linear"
   let template ← run roles "template" [("modality",mode),("resource",branch),("thread",← s.symbol path)]
-  discard <| team.create member (← s.putRows [(template,key)])
+  discard <| team.create memberA (← s.putRows [(template,keyA)])
+  -- Switch to 1-of-N owner consensus so owner can add/kick editors unilaterally.
+  let snap0 ← team.read
+  discard <| team.consensus snap0 (← get grpMod "anyApproval")
   let t ← get lib "template"
+  let z ← s.put fZero
   let input ← run t "input" [("key",← s.symbol "input")]
-  let handler ← run t "record" [("fields",← s.named [("next",input),("reply",input)])]
-  let mount ← s.mountPort lib host path slot branch handler
+  let expIn ← run t "input" [("key",← s.symbol "expected")]
+  let verIn ← run t "input" [("key",← s.symbol "version")]
+  let curIn ← run t "input" [("key",← s.symbol "current")]
+  -- On-graph strict CAS check (`expected == version` via idempotent `stdlib.bind`).
+  let scopeVer ← run t "field" [("key",z),("value",verIn),("base",← get t "empty")]
+  let bindExp ← run t "field" [("key",z),("value",expIn),("base",← get t "empty")]
+  let bindArgs ← run t "record" [("fields",← s.named [("scope",scopeVer),("binding",bindExp)])]
+  let checkEq ← run t "call" [("fn",← get lib "bind"),("args",bindArgs)]
+  let casHandler ← run t "record" [("fields",← s.named [("next",input),("reply",input),("checked",checkEq)])]
+  let mount ← s.mountPort lib host path roleNode branch casHandler
   let copy := Store.directory (root / "client") true
-  discard (copy.copyFrom s slot)
+  let copyB := Store.directory (root / "client-b") true
+  discard (copy.copyFrom s roleNode)
+  discard (copyB.copyFrom s roleNode)
   let content ← copy.named [("post",← copy.symbol "only the copy has this")]
   let exe := (← IO.currentDir) / ".lake/build/bin/graphlang"
   let server ← IO.Process.spawn {cmd := exe.toString, args := #["--http",host,"0"],cwd := some dir,stdout := .piped}
@@ -170,25 +237,46 @@ def checkPort (root : System.FilePath) : IO Unit := do
     let line ← server.stdout.getLine
     unless line.startsWith "HTTP " do throw (IO.userError "HTTP listener failed")
     let url := "http://" ++ (line.drop 5).toString.trimAscii.toString ++ path
-    let send := fun token expected => copy.submit url token slot expected content
-    let refuse := fun token expected code => do
+    let send := fun (st : Store) token expected payload => st.submit url token roleNode expected payload
+    let refuse := fun (st : Store) token expected payload code => do
       let failed ← try
-        discard (send token expected)
+        discard (send st token expected payload)
         pure false
       catch e => pure (e.toString.contains ("HTTP " ++ code))
       unless failed do throw (IO.userError ("expected " ++ code))
-    refuse bob.token none "403"
+    -- Bob does not hold the role yet; Carol never holds it.
+    refuse copy bob.token none content "403"
+    refuse copy carol.token none content "403"
     assert! (← s.head branch).isNone
-    assert! (← send alice.token none) == content
+    assert! (← send copy alice.token none content) == content
     assert! (← s.head branch) == some content
-    refuse bob.token none "403"
-    refuse alice.token none "409"
-    assert! (← send alice.token (some content)) == content
-    let guarded ← s.publisher (← s.putRows [(slot,branch)]) (some content) [(branch,none)]
-    assert! !(← guarded branch slot)
-    let report ← run t "record" [("fields",← s.named [("reply",input)])]
-    let mount2 ← s.mountPort lib host path slot branch report (some mount)
-    assert! (← copy.submit url alice.token slot (some content) slot) == slot
+    -- Stale expected head rejected on-graph via `stdlib.bind` guard -> HTTP 409.
+    refuse copy alice.token none content "409"
+    assert! (← send copy alice.token (some content) content) == content
+    -- Invite Bob and grant him the publish role in the group (ZERO extra mountPort calls!).
+    let snap1 ← team.read
+    discard <| team.invite snap1 memberB authorB
+    let snap2 ← team.read
+    discard <| team.propose snap2 (← s.putRows [(template,keyA),(template,keyB)])
+    let fromBob ← copyB.named [("post",← copyB.symbol "written by bob")]
+    discard (copyB.copyFrom s content)
+    assert! (← send copyB bob.token (some content) fromBob) == fromBob
+    assert! (← s.head branch) == some fromBob
+    -- Kick Bob from the group: immediately refused while Alice still publishes.
+    let snap3 ← team.read
+    discard <| team.kick snap3 authorB
+    refuse copyB bob.token (some fromBob) fromBob "403"
+    discard (copy.copyFrom s fromBob)
+    assert! (← send copy alice.token (some fromBob) content) == content
+    let guarded ← s.publisher (← s.putRows [(roleNode,branch)]) (some content) [(branch,none)]
+    assert! !(← guarded branch roleNode)
+    -- On-graph read handler works with `expected = none` even after head has moved!
+    let readPayload ← run t "record" [("fields",← s.named [("content",curIn),("version",verIn)])]
+    let readHandler ← run t "record" [("fields",← s.named [("reply",readPayload)])]
+    let mount2 ← s.mountPort lib host path roleNode branch readHandler (some mount)
+    let readAns ← copyB.submit url alice.token roleNode none (← copyB.put fZero)
+    assert! (← Wasm.resolve copyB.access copyB.put readAns "content") == content
+    assert! (← copyB.readSymbol (← Wasm.resolve copyB.access copyB.put readAns "version")) == Store.cid content
     assert! (← s.head branch) == some content
     -- Server-owned `modality.private` scopes persist in `next` while blocked in `reply`.
     let modScope ← get lib "modality"
@@ -197,33 +285,40 @@ def checkPort (root : System.FilePath) : IO Unit := do
     let formsPriv ← run modScope "annotate" [("value",← s.named [("lead",← s.symbol "secret")]),("mode",privMode)]
     let nextWithPriv ← run t "record" [("fields",← s.named [("post",input),("forms",← run t "literal" [("value",formsPriv)])])]
     let privHandler ← run t "record" [("fields",← s.named [("next",nextWithPriv),("reply",input)])]
-    let mount3 ← s.mountPort lib host path slot branch privHandler (some mount2)
+    let mount3 ← s.mountPort lib host path roleNode branch privHandler (some mount2)
     let pubPost ← copy.symbol "published post"
-    assert! (← copy.submit url alice.token slot (some content) pubPost) == pubPost
+    assert! (← copy.submit url alice.token roleNode (some content) pubPost) == pubPost
     let some persisted ← s.head branch | throw (IO.userError "missing published head")
     assert! (← Wasm.resolve s.access s.put persisted "forms") == formsPriv
     -- Returning a `modality.private` node in `reply` is rejected (HTTP 403).
     let leakHandler ← run t "record" [("fields",← s.named [("reply",← run t "literal" [("value",formsPriv)])])]
-    let mount4 ← s.mountPort lib host path slot branch leakHandler (some mount3)
-    refuse alice.token (some persisted) "403"
+    let mount4 ← s.mountPort lib host path roleNode branch leakHandler (some mount3)
+    refuse copy alice.token (some persisted) content "403"
     -- Persisting a `modality.session` node in `next` is rejected (HTTP 403).
     let sessVal ← run modScope "annotate" [("value",← s.symbol "ephemeral"),("mode",sessMode)]
     let sessHandler ← run t "record" [("fields",← s.named [("next",← run t "literal" [("value",sessVal)]),("reply",input)])]
-    discard <| s.mountPort lib host path slot branch sessHandler (some mount4)
-    refuse alice.token (some persisted) "403"
+    let mount5 ← s.mountPort lib host path roleNode branch sessHandler (some mount4)
+    refuse copy alice.token (some persisted) content "403"
     assert! (← s.head branch) == some persisted
     -- Client refuses to transmit a `modality.private` input before sending.
-    let copyPriv ← copy.query? (← Wasm.resolve copy.access copy.put (← copy.ensureLibrary) "modality") "annotate"
-      (← copy.named [("value",← copy.symbol "local secret"),("mode",← Wasm.resolve copy.access copy.put (← Wasm.resolve copy.access copy.put (← copy.ensureLibrary) "modality") "private")])
+    let copyLib ← copy.ensureLibrary
+    let copyMod ← Wasm.resolve copy.access copy.put copyLib "modality"
+    let copyPrivMode ← Wasm.resolve copy.access copy.put copyMod "private"
+    let copyPriv ← copy.query? copyMod "annotate"
+      (← copy.named [("value",← copy.symbol "local secret"),("mode",copyPrivMode)])
     let blocked ← try
-      discard (copy.submit url alice.token slot (some persisted) copyPriv.get!)
+      discard (copy.submit url alice.token roleNode (some persisted) copyPriv.get!)
       pure false
     catch e => pure (e.toString.contains "private graph")
     assert! blocked
+    -- Large (>1 MiB) chunked push, Merkle frontier pull, delta-only push, and missing-CID backfill.
+    let bigMount ← s.mountPort lib host path roleNode branch casHandler (some mount5)
+    let bigRoot ← checkPortLarge s copy copyB url alice.token roleNode branch persisted lib host path casHandler readHandler bigMount
+    -- Revoke Alice's app membership: refused with HTTP 403.
     auth.revokeApp owner host owner
-    refuse alice.token (some persisted) "403"
-    assert! (← s.head branch) == some persisted
-    IO.println "Passed native directory, role lease, node transfer, private persist and expected-head submission"
+    refuse copy alice.token (some bigRoot) content "403"
+    assert! (← s.head branch) == some bigRoot
+    IO.println "Passed native role-level mount, multi-member invite/kick, on-graph expected/read, private persist, and >1 MiB frontier sync"
   finally
     server.kill
     discard server.wait
